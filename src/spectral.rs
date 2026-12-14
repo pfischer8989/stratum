@@ -25,7 +25,11 @@
 //! from the cycle before to the new one in a straight line over the next
 //! period, so a moving amount or position glides rather than steps. While
 //! nothing changes, a note makes its cycle once, when it starts. A change of
-//! level (a legato note, or unison copies retuned) is made at once unless a
+//! level (a legato note, or unison copies retuned) is made at once. To fewer
+//! harmonics, as for a higher note, it remakes the cycles being read in
+//! place, each from what it was made from, so none it reads keeps harmonics
+//! the new level drops, even mid-crossfade, and a crossfade under way goes
+//! on. To more harmonics, it crossfades as any other change, once no
 //! crossfade is under way. The clocks of the voices and slots are spread
 //! across the period, so they do not all make their cycles in one sample.
 //!
@@ -181,6 +185,8 @@ pub struct Cycles {
     /// What the cycle made last was made from: none before the first, or once
     /// forgotten.
     made: Option<Recipe>,
+    /// What the cycle before was made from, while it is crossfaded from.
+    before: Recipe,
     /// Samples until its clock next lets it make a cycle.
     countdown: u32,
     /// Samples left of the crossfade from the cycle before, and how much of
@@ -198,6 +204,7 @@ impl Cycles {
             lens: [MAX_LEVEL_LEN; 2],
             now: 0,
             made: None,
+            before: Recipe { playing: 0, leaving: 0, leaving_share: 0.0, position: 0.0, exponent: 1.0, level: 0 },
             countdown: 0,
             fading: 0,
             before_share: 0.0,
@@ -221,24 +228,38 @@ impl Cycles {
 
     /// Readies it to be read this sample, for a voice whose cycle is made as
     /// `recipe` says, its clock going round every `period` samples. With no
-    /// cycle made, it makes one at once. Otherwise, once no crossfade is under
-    /// way, it makes a new one if the recipe has changed, when its clock says
-    /// or, for a change of level, at once, and crossfades to it over the next
-    /// `period` samples. Then it moves its clock and the crossfade on a sample.
+    /// cycle made, it makes one at once. Otherwise, a level with fewer
+    /// harmonics remakes the cycles being read in place at once, each from its
+    /// own recipe at that level, leaving any crossfade under way as it is.
+    /// Then, once no crossfade is under way, it makes a new one if the recipe
+    /// has changed, when its clock says or, for a level with more harmonics,
+    /// at once, and crossfades to it over the next `period` samples. Then it
+    /// moves its clock and the crossfade on a sample.
     pub fn follow(&mut self, recipe: &Recipe, resynth: &mut Resynth, tables: &[Wavetable], period: u32) {
         let period = period.max(1);
         let tick = self.countdown == 0;
         if tick {
             self.countdown = period;
         }
-        let make = match &self.made {
+        let make = match self.made {
             None => {
                 self.fading = 0;
                 true
             }
-            Some(made) => {
+            Some(mut made) => {
+                if recipe.level > made.level {
+                    made.level = recipe.level;
+                    self.remake(self.now, &made, resynth, tables);
+                    self.made = Some(made);
+                }
+                if self.fading > 0 && recipe.level > self.before.level {
+                    self.before.level = recipe.level;
+                    let before = self.before;
+                    self.remake(self.now ^ 1, &before, resynth, tables);
+                }
                 let due = self.fading == 0 && (tick || made.level != recipe.level) && !made.same(recipe);
                 if due {
+                    self.before = made;
                     self.now ^= 1;
                     self.fading = period;
                 }
@@ -246,14 +267,17 @@ impl Cycles {
             }
         };
         if make {
-            let now = self.now;
-            let len = resynth.make(tables, recipe, &mut self.buffers[now]);
-            self.lens[now] = len;
+            self.remake(self.now, recipe, resynth, tables);
             self.made = Some(*recipe);
         }
         self.before_share = (self.fading as f32 / period as f32).min(1.0);
         self.countdown -= 1;
         self.fading = self.fading.saturating_sub(1);
+    }
+
+    /// Makes the cycle `recipe` says in buffer `buffer`.
+    fn remake(&mut self, buffer: usize, recipe: &Recipe, resynth: &mut Resynth, tables: &[Wavetable]) {
+        self.lens[buffer] = resynth.make(tables, recipe, &mut self.buffers[buffer]);
     }
 
     /// `osc`'s wave now, one of the voice's unison copies, in its cycles, as
@@ -435,9 +459,11 @@ mod tests {
 
     /// A voice makes its first cycle at once; then a change waits for its
     /// clock, and crossfades in a straight line over a period; a change
-    /// during a crossfade waits for the next tick after it; a change of
-    /// level is made at once, once no crossfade is under way; and forgetting
-    /// starts afresh, with nothing to crossfade from.
+    /// during a crossfade waits for the next tick after it; a level with fewer
+    /// harmonics remakes the cycles in place at once, even mid-crossfade,
+    /// which goes on; a level with more is made at once, once no crossfade is
+    /// under way; and forgetting starts afresh, with nothing to crossfade
+    /// from.
     #[test]
     fn cycles_are_made_on_their_clock_and_crossfaded() {
         let tables = sine_and_inverse();
@@ -481,11 +507,26 @@ mod tests {
         let held = play(&mut cycles, &up, 10);
         assert_eq!((cycles.now, cycles.fading, cycles.before_share), (made_before, 0, 0.0));
         assert!(held.iter().all(|wave| (wave - 1.0).abs() < 1e-4), "{held:?}");
-        // Sample 29, not a tick: a change of level is made at once.
-        let finer = Recipe { level: 3, ..up };
-        let wave = play(&mut cycles, &finer, 1)[0];
-        assert_eq!((cycles.lens[cycles.now], cycles.before_share), (level_len(3), 1.0));
+        // Sample 29, not a tick: fewer harmonics, remade in place at once,
+        // with no crossfade.
+        let coarser = Recipe { level: 3, ..up };
+        let wave = play(&mut cycles, &coarser, 1)[0];
+        assert_eq!((cycles.now, cycles.lens[cycles.now], cycles.before_share), (made_before, level_len(3), 0.0));
         assert!((wave - 1.0).abs() < 1e-4, "{wave}");
+
+        // Sample 30, not a tick: more harmonics, and the position, made at
+        // once and crossfaded to.
+        let wave = play(&mut cycles, &down, 1)[0];
+        let now = cycles.now;
+        assert_eq!((now, cycles.lens[now], cycles.before_share), (made_before ^ 1, level_len(0), 1.0));
+        assert!((wave - 1.0).abs() < 1e-4, "{wave}");
+        // Mid-crossfade, fewer harmonics: both cycles remade at once at that
+        // level, and the crossfade goes on as it was.
+        let heard = play(&mut cycles, &Recipe { level: 5, ..down }, 3);
+        assert_eq!((cycles.now, cycles.lens), (now, [level_len(5); 2]));
+        for (got, want) in heard.iter().zip([0.75, 0.5, 0.25]) {
+            assert!((got - want).abs() < 1e-4, "{heard:?}");
+        }
 
         // Forgotten, it makes its next cycle at once, with no crossfade.
         cycles.forget();
