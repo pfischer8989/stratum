@@ -175,26 +175,7 @@ impl Oscillator {
     #[inline]
     #[must_use]
     fn read_level(place: &Place<'_>, phase: f32, level: usize) -> f32 {
-        let (from, to, morph) = (level_of(place.from, level), level_of(place.to, level), place.morph);
-        // The same length as `from`, every level's is the same in each
-        // frame: one check here lets the compiler drop the one per sample.
-        let to = &to[..from.len()];
-
-        let x = phase * from.len() as f32;
-        let i = x as usize;
-        let t = x - i as f32;
-        // Adding `wrap` steps back one sample.
-        let wrap = from.len() - 1;
-        let sample = |offset| {
-            let i = (i + offset) & wrap;
-            from[i] + (to[i] - from[i]) * morph
-        };
-        // The cubic curve through the two samples on either side.
-        let (a, b, c, d) = (sample(wrap), sample(0), sample(1), sample(2));
-        let c1 = c - a / 3.0 - b / 2.0 - d / 6.0;
-        let c2 = (a + c) / 2.0 - b;
-        let c3 = (d - a) / 6.0 + (b - c) / 2.0;
-        ((c3 * t + c2) * t + c1) * t + b
+        Self::read_level_sloped(place, phase, level).0
     }
 
     /// The wave now as `warp` reads it, at a `position` in the table from 0
@@ -269,17 +250,21 @@ impl Oscillator {
     #[inline]
     fn read_level_sloped(place: &Place<'_>, phase: f32, level: usize) -> (f32, f32) {
         let (from, to, morph) = (level_of(place.from, level), level_of(place.to, level), place.morph);
+        // The same length as `from`, every level's is the same in each
+        // frame: one check here lets the compiler drop the one per sample.
         let to = &to[..from.len()];
 
         let len = from.len() as f32;
         let x = phase * len;
         let i = x as usize;
         let t = x - i as f32;
+        // Adding `wrap` steps back one sample.
         let wrap = from.len() - 1;
         let sample = |offset| {
             let i = (i + offset) & wrap;
             from[i] + (to[i] - from[i]) * morph
         };
+        // The cubic curve through the two samples on either side.
         let (a, b, c, d) = (sample(wrap), sample(0), sample(1), sample(2));
         let c1 = c - a / 3.0 - b / 2.0 - d / 6.0;
         let c2 = (a + c) / 2.0 - b;
@@ -834,25 +819,32 @@ mod tests {
         assert_eq!(levels(20.0), (LEVELS - 1, 0.0));
     }
 
-    /// The most Sync's and FM's aliasing on a saw at C7 is let by, in dB, at
-    /// every amount: about 8 and 10 dB above what a model of this code
-    /// measured, -33.1 and -39.3 dB. Before Sync's read was slowed short of
-    /// the Nyquist frequency and its jump smoothed over four samples, its
-    /// model measured -25.6 dB up to an amount of 0.75 and -2.0 dB at 1. The
+    /// The most Sync's and FM's aliasing on a saw at C7 is let by, in dB, up
+    /// to Sync's amount of 0.75: about 8 and 10 dB above what a model of this
+    /// code measured, -33.5 and -39.3 dB. Before Sync's jump was smoothed over
+    /// four samples, its model measured -25.6 dB up to an amount of 0.75. The
     /// proposed limit for the plain oscillator is -60 dB, which hard sync
     /// does not reach on a note this high.
     const SYNC_LIMIT: f32 = -25.0;
     const FM_LIMIT: f32 = -30.0;
+    /// The most Sync's aliasing on the same note is let by, in dB, at amounts
+    /// above 0.75, where its read is slowed short of the Nyquist frequency:
+    /// about 7 dB above what a model of this code measured, -22.3 dB at an
+    /// amount of 1. Before Sync's read was slowed smoothly rather than capped
+    /// at the Nyquist frequency, it measured -2.0 dB there and was not held
+    /// to a limit.
+    const SYNC_TOP_LIMIT: f32 = -15.0;
 
     /// Sync and FM on a saw at C7 (2093 Hz) at 48 kHz, FM's modulator a
     /// sine at the same pitch, as Osc B on the first frame of the first
     /// table would be: how loud the aliases are against the harmonics, at
     /// amounts from 0.1 to 1, printed to CI's log. Sync's ratio is a whole
-    /// number at amounts of 0.25 and 0.5 (2 and 4 times as fast), where it
-    /// has no jump and barely aliases; between them, and from about 0.55 on,
-    /// where its read is slowed on this note (see `sync_ratio`), its smoothed
-    /// jump aliases a little. At an amount of 1 its read is slowed from 16
-    /// times as fast to about 6.5.
+    /// number at amounts of 0.25, 0.5 and 0.75 (2, 4 and 8 times as fast),
+    /// where it has no jump and barely aliases; between them, its smoothed
+    /// jump aliases a little. From an amount of about 0.8 its read is slowed
+    /// on this note (see `sync_ratio`): at an amount of 1, from 16 times as
+    /// fast to about 10.2, where the old cap at the Nyquist frequency left it
+    /// at about 11.5, so its smoothed jump aliases more there.
     #[test]
     fn sync_and_fm_aliasing_on_a_high_note_is_measured() {
         let tables = factory_tables();
@@ -882,10 +874,11 @@ mod tests {
             let _ = writeln!(
                 std::io::stderr(),
                 "a saw at {hz:.0} Hz at {sample_rate} Hz, warp amount {amount}: aliasing with Sync {sync:.1} dB, \
-                 with FM {fm:.1} dB (unwarped {plain:.1} dB; test fails above {SYNC_LIMIT} dB for Sync, above \
-                 {FM_LIMIT} dB for FM)"
+                 with FM {fm:.1} dB (unwarped {plain:.1} dB; test fails above {SYNC_LIMIT} dB for Sync up to an \
+                 amount of 0.75, above {SYNC_TOP_LIMIT} dB for Sync above it, above {FM_LIMIT} dB for FM)"
             );
-            assert!(sync < SYNC_LIMIT, "Sync at {amount}: {sync} dB");
+            let sync_limit = if amount <= 0.75 { SYNC_LIMIT } else { SYNC_TOP_LIMIT };
+            assert!(sync < sync_limit, "Sync at {amount}: {sync} dB");
             assert!(fm < FM_LIMIT, "FM at {amount}: {fm} dB");
         }
     }

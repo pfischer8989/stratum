@@ -39,12 +39,10 @@
 //! A warp can read the cycle faster than the note's pitch does, which would
 //! bring harmonics past the Nyquist frequency. The oscillator reads a table
 //! level with fewer harmonics as the read speeds up, blending smoothly
-//! between levels (see `Oscillator::levels`). Sync, whose jumps spread each
-//! harmonic around it, eases that level's margin in twice as fast as the
-//! amount rises from 0. What is left aliases: what is left of hard sync's
-//! jump, Quantize's steps, and FM on the highest notes, where even a sine is
-//! too much. A test measures and prints Sync's and FM's aliasing on a high
-//! note.
+//! between levels (see `Oscillator::levels`). What is left aliases: what is
+//! left of hard sync's jump, Quantize's steps, and FM on the highest notes,
+//! where even a sine is too much. A test measures and prints Sync's and
+//! FM's aliasing on a high note.
 //!
 //! In granular mode the warp does nothing: grains read their table or sample
 //! as they always have. While a slot crossfades between the two modes, the
@@ -80,11 +78,12 @@ pub const BEND_OCTAVES: f32 = 3.0;
 /// Sync reads the cycle up to 2 to the [`SYNC_OCTAVES`] times as fast.
 pub const SYNC_OCTAVES: f32 = 4.0;
 /// How fast Sync's sped-up read goes before it is slowed, in cycles of the
-/// wave a sample, and how fast it can never quite reach: 0.2 and 0.3 are
-/// 9.6 and 14.4 kHz at 48 kHz, below the Nyquist frequency's 0.5, with room
-/// for the harmonics each jump spreads around the read's own.
-pub const SYNC_KNEE: f32 = 0.2;
-pub const SYNC_TOP: f32 = 0.3;
+/// wave a sample, and how fast it can never quite reach: 0.4 and 0.45 are
+/// 19.2 and 21.6 kHz at 48 kHz, just below the Nyquist frequency's 0.5, so
+/// only the highest notes are slowed, where the read used to be capped at
+/// the Nyquist frequency.
+pub const SYNC_KNEE: f32 = 0.4;
+pub const SYNC_TOP: f32 = 0.45;
 /// Formant squeezes the cycle into as little as 1 over 2 to the
 /// [`FORMANT_OCTAVES`] of the note's cycle.
 pub const FORMANT_OCTAVES: f32 = 3.0;
@@ -114,8 +113,7 @@ pub enum Shape {
 
 /// A warp, ready to read with: its shape, and how many octaves faster than
 /// the note it reads the cycle at most, for picking the table level. Sync's
-/// adds some margin at small amounts, and is how fast its read would go
-/// before high notes slow it.
+/// is how fast its read would go before high notes slow it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Warp {
     pub shape: Shape,
@@ -155,14 +153,7 @@ impl Warp {
         let octaves = match shape {
             Shape::Off | Shape::Quantize(_) => 0.0,
             Shape::Bend(_) => BEND_OCTAVES * amount,
-            // `Oscillator::levels` eases an octave's margin in over the first
-            // octave a warp speeds the read up by. Sync's jumps spread each
-            // harmonic over the ones around it, so its margin comes in over
-            // the first half octave instead: the same from an octave up.
-            Shape::Sync(_) => {
-                let octaves = SYNC_OCTAVES * amount;
-                octaves + ((2.0 * octaves).min(1.0) - octaves.min(1.0))
-            }
+            Shape::Sync(_) => SYNC_OCTAVES * amount,
             Shape::Formant(..) => FORMANT_OCTAVES * amount,
             // A sine modulator at the note's pitch speeds the read up by as
             // much as 1 + 2π times the depth.
@@ -428,22 +419,16 @@ mod tests {
         }
     }
 
-    /// Sync's table level eases its margin in over the first half octave of
-    /// its speed-up, and is its speed-up, to the bit, from an octave up. Every
-    /// other mode picks its level as it did before Sync's was changed.
+    /// Every mode picks its table level as it did before Sync's smoothing:
+    /// Sync's is its speed-up before high notes slow it, to the bit, 0 at an
+    /// amount of 0, as Off's is.
     #[test]
-    fn only_syncs_level_eases_in_faster() {
-        assert_eq!(Warp::new(2, 1.0 / 16.0).octaves, 0.5);
-        assert_eq!(Warp::new(2, 1.0 / 8.0).octaves, 1.0);
+    fn each_mode_picks_its_level_as_before() {
+        assert_eq!(Warp::new(2, 0.0).octaves, 0.0);
+        assert_eq!(Warp::new(2, 0.0).octaves, Warp::new(0, 0.0).octaves);
         for i in 0..=100u8 {
             let amount = f32::from(i) / 100.0;
-            let sync = Warp::new(2, amount).octaves;
-            if amount >= 0.25 {
-                assert_eq!(sync, SYNC_OCTAVES * amount, "amount {amount}");
-            } else {
-                let octaves = SYNC_OCTAVES * amount;
-                assert!((octaves..=3.0 * octaves).contains(&sync), "amount {amount}: {sync}");
-            }
+            assert_eq!(Warp::new(2, amount).octaves, SYNC_OCTAVES * amount, "amount {amount}");
             assert_eq!(Warp::new(1, amount).octaves, BEND_OCTAVES * amount);
             let formant = if amount == 0.0 { 0.0 } else { FORMANT_OCTAVES * amount };
             assert_eq!(Warp::new(3, amount).octaves, formant);
