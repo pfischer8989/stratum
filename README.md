@@ -114,8 +114,8 @@ build at 48 kHz, once with both slots as wavetables, once with both warped
 (Osc A by FM, Osc B by Sync, against the wavetable budget), once with both at
 8 unison copies (against the wavetable budget), and once with both granular at
 their most grains (32 a note in each slot), with 1 and with 8 unison copies,
-and prints the share of one core they take. Each has its own budget, set in `src/lib.rs`
-(`CPU_BUDGET` and `GRANULAR_CPU_BUDGET`) and stated in
+and prints the share of one core they take. Each has its own budget, set in
+`src/lib.rs` (`CPU_BUDGET` and `GRANULAR_CPU_BUDGET`) and stated in
 [vision.md](vision.md) under "CPU budgets".
 
 ## Faceplate
