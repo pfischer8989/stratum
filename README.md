@@ -80,12 +80,16 @@ until the host next activates the plugin; closing that gap fully needs a
 change in AURA.
 
 Phase 3 has begun with warps (`src/warp.rs`). Each wavetable oscillator has a
-Warp Mode (Off, Bend, Sync, Formant, FM or Quantize; Osc A's at ID 112, Osc
-B's at 162) and a Warp Amount from 0 to 1 (113 and 163), which bend the way
-it reads its cycle: Bend reads it along a curve, Sync is hard sync up to 16
-times as fast, Formant squeezes the cycle into part of the note's, FM moves
-the read by the other oscillator's plain wave (Osc A by Osc B's, Osc B by Osc
-A's, whatever that one's level or mode), and Quantize reads it in steps. Both
+Warp Mode (Off, Bend, Sync, Formant, FM, Quantize or Spectral; Osc A's at ID
+112, Osc B's at 162) and a Warp Amount from 0 to 1 (113 and 163), which bend
+the way it reads its cycle: Bend reads it along a curve, Sync is hard sync up
+to 16 times as fast, Formant squeezes the cycle into part of the note's, FM
+moves the read by the other oscillator's plain wave (Osc A by Osc B's, Osc B
+by Osc A's, whatever that one's level or mode), and Quantize reads it in
+steps. Spectral stretches the spectrum instead, moving harmonic k to k^(1 +
+amount) at the same pitch: each voice makes its own stretched cycle from the
+table's spectra (`src/spectral.rs`), remade and crossfaded every 10 ms while
+the amount, position or table moves. Both
 start off, so a new instance, every factory preset and earlier projects sound
 exactly as they did; a mode change under a held note crossfades over 20 ms.
 A warp that reads the cycle faster reads a table level with fewer harmonics,

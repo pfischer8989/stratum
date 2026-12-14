@@ -1,5 +1,7 @@
 //! Wavetables: single-cycle waves ("frames") for an oscillator to play and
-//! morph between, each with band-limited copies for higher notes.
+//! morph between, each with band-limited copies for higher notes, and its
+//! spectrum, for Spectral warp to make stretched cycles from
+//! (`crate::spectral`).
 
 #![allow(clippy::cast_precision_loss)]
 
@@ -32,6 +34,13 @@ const LEVEL_STARTS: [usize; LEVELS + 1] = {
 /// Samples a frame takes up with all its levels.
 const FRAME_STRIDE: usize = LEVEL_STARTS[LEVELS];
 
+/// Harmonics in a frame's spectrum, from 0, the DC offset, which is always 0,
+/// up to [`level_harmonics`]`(0)`, the highest any level keeps.
+pub const SPECTRUM_LEN: usize = FRAME_LEN / 2;
+
+/// The longest level: the most samples a cycle made from a spectrum takes.
+pub const MAX_LEVEL_LEN: usize = LEVEL_LENS[0];
+
 const _: () = assert!(FRAME_LEN <= LEVEL_LENS[0] && LEVEL_LENS[0] <= fft::MAX_LEN);
 
 /// One level's cycle of a frame's levels, as [`Wavetable::frame_levels`]
@@ -40,6 +49,14 @@ const _: () = assert!(FRAME_LEN <= LEVEL_LENS[0] && LEVEL_LENS[0] <= fft::MAX_LE
 #[must_use]
 pub fn level_of(frame_levels: &[f32], level: usize) -> &[f32] {
     &frame_levels[LEVEL_STARTS[level]..LEVEL_STARTS[level + 1]]
+}
+
+/// How many samples `level`'s cycle has: a power of two, at least 8 for every
+/// cycle of its highest harmonic.
+#[inline]
+#[must_use]
+pub const fn level_len(level: usize) -> usize {
+    LEVEL_LENS[level]
 }
 
 /// The highest harmonic in `level`: 1023, 512, 256 and so on down to 1.
@@ -57,6 +74,9 @@ pub const fn level_harmonics(level: usize) -> usize {
 pub struct Wavetable {
     /// Frame after frame, each with its levels one after another.
     samples: Vec<f32>,
+    /// Frame after frame, the real parts of its spectrum's [`SPECTRUM_LEN`]
+    /// harmonics, then the imaginary parts: see [`Wavetable::spectrum`].
+    spectra: Vec<f32>,
 }
 
 impl Wavetable {
@@ -73,6 +93,7 @@ impl Wavetable {
 
         let fft = Fft::new();
         let mut samples = Vec::with_capacity(chunks.len() * FRAME_STRIDE);
+        let mut spectra = Vec::with_capacity(chunks.len() * 2 * SPECTRUM_LEN);
         // A frame's spectrum, and the part of it that one level keeps.
         let (mut all_re, mut all_im) = (vec![0.0; FRAME_LEN], vec![0.0; FRAME_LEN]);
         let (mut re, mut im) = (vec![0.0; LEVEL_LENS[0]], vec![0.0; LEVEL_LENS[0]]);
@@ -80,6 +101,13 @@ impl Wavetable {
             all_re.copy_from_slice(frame);
             all_im.fill(0.0);
             fft.forward(&mut all_re, &mut all_im);
+            // Scaled as the levels are below, so a cycle made from it matches
+            // them; the DC offset dropped, as there.
+            let scale = 2.0 / FRAME_LEN as f32;
+            for parts in [&all_re, &all_im] {
+                let kept = parts[..SPECTRUM_LEN].iter().enumerate();
+                spectra.extend(kept.map(|(h, part)| if h == 0 { 0.0 } else { part * scale }));
+            }
             for (level, len) in LEVEL_LENS.into_iter().enumerate() {
                 let (re, im) = (&mut re[..len], &mut im[..len]);
                 re.fill(0.0);
@@ -93,17 +121,21 @@ impl Wavetable {
                 samples.extend(re.iter().map(|sample| sample * 2.0 / FRAME_LEN as f32));
             }
         }
-        Some(Self { samples })
+        Some(Self { samples, spectra })
     }
 
     /// Brings every frame to the same peak: the loudest of its levels just
-    /// reaches full scale.
+    /// reaches full scale. Each frame's spectrum is scaled with it.
     pub fn normalize(&mut self) {
-        for frame in self.samples.chunks_exact_mut(FRAME_STRIDE) {
+        let frames = self.samples.chunks_exact_mut(FRAME_STRIDE);
+        for (frame, spectrum) in frames.zip(self.spectra.chunks_exact_mut(2 * SPECTRUM_LEN)) {
             let peak = frame.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
             if peak > 0.0 {
                 for sample in frame {
                     *sample /= peak;
+                }
+                for part in spectrum {
+                    *part /= peak;
                 }
             }
         }
@@ -130,6 +162,17 @@ impl Wavetable {
     #[must_use]
     pub fn frame_levels(&self, frame: usize) -> &[f32] {
         &self.samples[frame * FRAME_STRIDE..][..FRAME_STRIDE]
+    }
+
+    /// The spectrum of `frame`: the real and the imaginary parts of each of
+    /// its [`SPECTRUM_LEN`] harmonics, from 0, the DC offset, which is 0.
+    /// Harmonic `h`'s parts, as `re + i im`, in an inverse transform
+    /// ([`Fft::inverse`]) of a level's length, at `h` alone, give that level's
+    /// cycle of the frame in the real part, to within float rounding.
+    #[inline]
+    #[must_use]
+    pub fn spectrum(&self, frame: usize) -> (&[f32], &[f32]) {
+        self.spectra[frame * 2 * SPECTRUM_LEN..][..2 * SPECTRUM_LEN].split_at(SPECTRUM_LEN)
     }
 
     /// The table as [`Frames`], for reading it in many places in one sample.
@@ -199,6 +242,38 @@ mod tests {
                 assert!(in_source, "the saw has no harmonic {h}, so the test proves little");
                 let want = if (1..=top).contains(&h) { source[h] } else { 0.0 };
                 assert!((got - want).abs() < 1e-5, "level {level}, harmonic {h}: {got}, not {want}");
+            }
+        }
+    }
+
+    /// Each frame's spectrum, kept up to a level's highest harmonic and
+    /// transformed back at the level's length, is that level's cycle, before
+    /// and after normalizing.
+    #[test]
+    fn the_spectrum_remakes_every_level() {
+        let mut samples = saw();
+        samples.extend(saw().iter().map(|sample| -0.3 * sample));
+        let mut table = Wavetable::new(&samples).expect("a valid table");
+        let fft = Fft::new();
+        for normalized in [false, true] {
+            if normalized {
+                table.normalize();
+            }
+            for frame in 0..table.frames() {
+                let (spectrum_re, spectrum_im) = table.spectrum(frame);
+                assert_eq!((spectrum_re.len(), spectrum_im[0]), (SPECTRUM_LEN, 0.0));
+                for level in 0..LEVELS {
+                    let len = level_len(level);
+                    let (mut re, mut im) = (vec![0.0; len], vec![0.0; len]);
+                    let kept = 1..=level_harmonics(level);
+                    re[kept.clone()].copy_from_slice(&spectrum_re[kept.clone()]);
+                    im[kept.clone()].copy_from_slice(&spectrum_im[kept]);
+                    fft.inverse(&mut re, &mut im);
+                    for (i, (got, want)) in re.iter().zip(table.cycle(frame, level)).enumerate() {
+                        let what = format!("normalized {normalized}, frame {frame}, level {level}, sample {i}");
+                        assert!((got - want).abs() < 1e-5, "{what}: {got}, not {want}");
+                    }
+                }
             }
         }
     }

@@ -153,7 +153,7 @@ Every control is a normal AURA parameter with a stable numeric ID, as in your pe
       "default": 0.0, "tags": ["timbre", "morph"],
       "desc": "Position through the wavetable frames. 0 is the first frame, 1 the last." },
     { "key": "osc_a.warp_mode", "id": 112, "type": "choice",
-      "choices": ["off", "bend", "sync", "formant", "fm", "quantize"], "default": "off" },
+      "choices": ["off", "bend", "sync", "formant", "fm", "quantize", "spectral"], "default": "off" },
     { "key": "filt1.cutoff", "id": 300, "type": "float", "min": 20.0, "max": 20000.0,
       "scale": "log", "unit": "Hz", "default": 8000.0 },
     { "key": "gran_a.density", "id": 220, "type": "float", "min": 1.0, "max": 200.0,
