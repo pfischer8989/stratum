@@ -430,10 +430,11 @@ mod tests {
         assert_eq!(LfoShape::variant_count(), LFO_SHAPES);
     }
 
-    /// A rate whose cycle is [`CYCLE`] samples at 48 kHz, whose step is
-    /// exact, so each cycle starts exactly on its sample.
-    const EXACT_HZ: f32 = 93.75;
-    const CYCLE: usize = 512;
+    /// A rate within the LFO's range whose cycle is [`CYCLE`] samples at
+    /// 48 kHz, whose step is exact, so each cycle starts exactly on its
+    /// sample.
+    const EXACT_HZ: f32 = 46.875;
+    const CYCLE: usize = 1024;
 
     /// Each shape is where it should be a sixteenth of the way through its
     /// cycle, and each quarter on from there, in two cycles running.
@@ -484,22 +485,22 @@ mod tests {
     /// sine starts at its peak.
     #[test]
     fn the_phase_moves_the_shape_along() {
-        let mut settings = lfo(100.0, LfoShape::Sine);
+        let mut settings = lfo(EXACT_HZ, LfoShape::Sine);
         settings.phase = 0.25;
-        let values = run(&mut Lfo::new(0), &settings, 480);
+        let values = run(&mut Lfo::new(0), &settings, CYCLE);
         assert!((values[0] - 1.0).abs() < 1e-6, "{}", values[0]);
-        assert!((values[240] + 1.0).abs() < 1e-3, "{}", values[240]);
+        assert!((values[CYCLE / 2] + 1.0).abs() < 1e-3, "{}", values[CYCLE / 2]);
     }
 
     /// The depth scales the shape, from nothing to all of it.
     #[test]
     fn the_depth_scales_the_shape() {
         for depth in [0.0, 0.3, 1.0] {
-            let mut settings = lfo(100.0, LfoShape::Square);
+            let mut settings = lfo(EXACT_HZ, LfoShape::Square);
             settings.depth = depth;
-            let values = run(&mut Lfo::new(0), &settings, 480);
+            let values = run(&mut Lfo::new(0), &settings, CYCLE);
             assert_eq!(values[0], depth);
-            assert_eq!(values[300], -depth);
+            assert_eq!(values[3 * CYCLE / 4], -depth);
         }
     }
 
