@@ -3685,9 +3685,10 @@ mod tests {
     /// The budget with both oscillator slots wavetables.
     const CPU_BUDGET: CpuBudget = CpuBudget { budget: 10.0, fails_past: 30.0 };
     /// The budget with both slots granular at their most grains: 32 a note
-    /// in each slot, 1024 grains in all. CI measured 47 to 71 % on Linux and
-    /// 50 to 57 % on macOS. It fails past a whole core: more than that cannot
-    /// play in real time.
+    /// in each slot, 1024 grains in all. Earlier CI runs measured 47 to 71 %
+    /// on Linux and 50 to 57 % on macOS; later runs (Dec 2026) measured 70 to
+    /// 98 %. It fails past a whole core: more than that cannot play in real
+    /// time.
     const GRANULAR_CPU_BUDGET: CpuBudget = CpuBudget { budget: 75.0, fails_past: 100.0 };
     /// The budget for the worst unison patch: both slots wavetables at eight
     /// unison copies, so each voice reads its tables sixteen times a sample
@@ -3696,9 +3697,12 @@ mod tests {
     const UNISON_CPU_BUDGET: CpuBudget = CpuBudget { budget: 40.0, fails_past: 60.0 };
     /// The budget for both slots granular at their most grains and at eight
     /// unison copies. Grains ignore the unison, so it costs about what plain
-    /// granular does, but it is timed separately and CI's runners vary: it
-    /// measured 72 to 98 % (plain granular 70 to 98 %). A whole core is the
-    /// budget, and it fails past 150 %, with room for slow macOS runners.
+    /// granular does: in the same Dec 2026 CI runs it measured 72 to 98 %,
+    /// and plain granular 70 to 98 %. This heavy patch is a regression guard
+    /// timed on shared, noisy CI runners: a whole core is the budget, and its
+    /// fail line of 150 % leaves room for slow macOS runners. It is not a
+    /// real-time guarantee; the rule that more than a whole core cannot play
+    /// in real time is the normal granular budget's.
     const GRANULAR_UNISON_CPU_BUDGET: CpuBudget = CpuBudget { budget: 100.0, fails_past: 150.0 };
 
     /// Blocks of the timing tests, and how many are timed: about 2 s at 48 kHz.
@@ -3855,8 +3859,10 @@ mod tests {
 
     /// The same as [`sixteen_granular_voices_fit_the_cpu_budget`] with both
     /// slots at eight unison copies, which grains ignore: timed against its
-    /// own budget, [`GRANULAR_UNISON_CPU_BUDGET`], to show that the unison
-    /// adds nothing much to a granular slot.
+    /// own budget, [`GRANULAR_UNISON_CPU_BUDGET`], a regression guard for
+    /// shared, noisy CI runners rather than a real-time guarantee. It checks
+    /// that unison on granular slots stays close to the cost of plain
+    /// granular.
     #[test]
     fn sixteen_granular_voices_in_unison_fit_the_cpu_budget() {
         let params = every_source(TableChoice::VowelWalk, 0.5);
