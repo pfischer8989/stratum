@@ -3,7 +3,7 @@
 
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
-use crate::warp::{bend, poly_blep, quantize, Shape, Warp};
+use crate::warp::{bend, blamp, blep, quantize, sync_ratio, Shape, Warp};
 use crate::wavetable::{level_harmonics, level_of, Frames, Wavetable, FRAME_LEN, LEVELS};
 
 /// A place in a table, as [`Oscillator::place_in`] finds it: the frame at or
@@ -224,17 +224,30 @@ impl Oscillator {
             Shape::Off => self.read_placed(place),
             Shape::Bend(c) => read(bend(phase, c)),
             Shape::Sync(ratio) => {
-                // Never sped up past the Nyquist frequency, where even the
-                // top level, a sine, would fold back: for the highest notes,
-                // the top of the amount does no more.
-                let ratio = ratio.min(0.5 / self.step);
+                // Slowed smoothly short of the Nyquist frequency on high
+                // notes, where the harmonics each jump spreads around the
+                // read would fold back: see `sync_ratio`.
+                let step = self.step;
+                let ratio = sync_ratio(ratio, step);
                 let mut wave = read(wrap_phase(phase * ratio));
-                let blep = poly_blep(phase, self.step);
-                if blep != 0.0 {
-                    // The jump up where the cycle starts again with the
-                    // note's: from where the sped-up read ends to its start.
-                    let jump = read(0.0) - read(wrap_phase(ratio));
-                    wave += 0.5 * jump * blep;
+                // Within two samples after the jump where the cycle starts
+                // again with the note's, or before the next one: on the
+                // highest notes, both.
+                let (after, before) = (phase < 2.0 * step, phase > 1.0 - 2.0 * step);
+                if after || before {
+                    // From where the sped-up read ends to its start: the jump,
+                    // and the bend in its slope, which goes by `ratio * step`
+                    // of the cycle a sample.
+                    let (start, start_slope) = levels.read_sloped(place, 0.0);
+                    let (end, end_slope) = levels.read_sloped(place, wrap_phase(ratio));
+                    let (jump, kink) = (start - end, (start_slope - end_slope) * ratio * step);
+                    let smoothing = |t: f32| jump * blep(t) + kink * blamp(t);
+                    if after {
+                        wave += smoothing(phase / step);
+                    }
+                    if before {
+                        wave += smoothing((phase - 1.0) / step);
+                    }
                 }
                 wave
             }
@@ -249,6 +262,32 @@ impl Oscillator {
             Shape::Fm(depth) => read(wrap_phase(phase + depth * modulator)),
             Shape::Quantize(steps) => read(wrap_phase(quantize(phase, steps))),
         }
+    }
+
+    /// What [`Self::read_level`] gives, and the wave's slope there, in full
+    /// scale a cycle: the slope of the same cubic curve.
+    #[inline]
+    fn read_level_sloped(place: &Place<'_>, phase: f32, level: usize) -> (f32, f32) {
+        let (from, to, morph) = (level_of(place.from, level), level_of(place.to, level), place.morph);
+        let to = &to[..from.len()];
+
+        let len = from.len() as f32;
+        let x = phase * len;
+        let i = x as usize;
+        let t = x - i as f32;
+        let wrap = from.len() - 1;
+        let sample = |offset| {
+            let i = (i + offset) & wrap;
+            from[i] + (to[i] - from[i]) * morph
+        };
+        let (a, b, c, d) = (sample(wrap), sample(0), sample(1), sample(2));
+        let c1 = c - a / 3.0 - b / 2.0 - d / 6.0;
+        let c2 = (a + c) / 2.0 - b;
+        let c3 = (d - a) / 6.0 + (b - c) / 2.0;
+        let wave = ((c3 * t + c2) * t + c1) * t + b;
+        // A sample is `1 / len` of a cycle.
+        let slope = ((3.0 * c3 * t + 2.0 * c2) * t + c1) * len;
+        (wave, slope)
     }
 
     /// The levels a warp that reads up to `2^octaves` times as fast as the
@@ -332,6 +371,18 @@ impl Levels {
             wave + (Oscillator::read_level(place, phase, self.level - 1) - wave) * self.finer
         } else {
             wave
+        }
+    }
+
+    /// [`Self::read`], and the wave's slope there, in full scale a cycle.
+    #[inline]
+    fn read_sloped(&self, place: &Place<'_>, phase: f32) -> (f32, f32) {
+        let (wave, slope) = Oscillator::read_level_sloped(place, phase, self.level);
+        if self.finer > 0.0 {
+            let (finer, finer_slope) = Oscillator::read_level_sloped(place, phase, self.level - 1);
+            (wave + (finer - wave) * self.finer, slope + (finer_slope - slope) * self.finer)
+        } else {
+            (wave, slope)
         }
     }
 }
@@ -670,11 +721,70 @@ mod tests {
         }
     }
 
+    /// What every mode but Sync read before Sync was smoothed: its phase
+    /// map, read from the levels its speed-up picks, and Formant less its DC
+    /// offset. Off is the plain read.
+    fn read_as_before(osc: &Oscillator, place: &Place<'_>, warp: &Warp, modulator: f32) -> f32 {
+        let levels = osc.levels(warp.octaves);
+        let read = |phase| levels.read(place, phase);
+        match warp.shape {
+            Shape::Off => osc.read_placed(place),
+            Shape::Bend(c) => read(bend(osc.phase, c)),
+            Shape::Formant(ratio, inverse) => {
+                let first = read(0.0);
+                let squeezed = osc.phase * ratio;
+                let wave = if squeezed < 1.0 { read(squeezed) } else { first };
+                wave - (1.0 - inverse) * first
+            }
+            Shape::Fm(depth) => read(wrap_phase(osc.phase + depth * modulator)),
+            Shape::Quantize(steps) => read(wrap_phase(quantize(osc.phase, steps))),
+            Shape::Sync(_) => unreachable!("Sync reads differently now"),
+        }
+    }
+
+    /// Smoothing Sync changed nothing else: Sync at an amount of 0 reads the
+    /// plain wave, and every other mode, Off too, reads what it did before,
+    /// to the bit, on low, high and the highest notes, at amounts across the
+    /// range.
+    #[test]
+    fn only_sync_reads_differently() {
+        let tables = factory_tables();
+        for (choice, position) in [(TableChoice::VowelWalk, 0.37), (TableChoice::HardReset, 1.0)] {
+            let table = &tables[choice.to_index()];
+            let place = Oscillator::place_in(table, position);
+            for hz in [55.0, 1_760.0, 4_186.0, 12_000.0] {
+                let mut osc = Oscillator::new(hz / 48_000.0).at_phase(0.3);
+                for i in 0..3_000 {
+                    let modulator = (i as f32 * 0.01).sin();
+                    let plain = osc.read_placed(&place);
+                    let sync = osc.read_warped_placed(&place, &Warp::new(WarpMode::Sync.to_index(), 0.0), modulator);
+                    assert_eq!(sync.to_bits(), plain.to_bits(), "{}, Sync at 0, {hz} Hz", choice.name());
+                    for mode in (0..WARP_MODES).filter(|&mode| mode != WarpMode::Sync.to_index()) {
+                        for amount in [0.0, 0.1, 0.45, 0.8, 1.0] {
+                            let warp = Warp::new(mode, amount);
+                            let now = osc.read_warped_placed(&place, &warp, modulator);
+                            let before = read_as_before(&osc, &place, &warp, modulator);
+                            assert_eq!(
+                                now.to_bits(),
+                                before.to_bits(),
+                                "{}, {} at {amount}, {hz} Hz",
+                                choice.name(),
+                                WarpMode::from_index(mode).name()
+                            );
+                        }
+                    }
+                    osc.advance();
+                }
+            }
+        }
+    }
+
     /// Every warp at the middle and the top of its amount, on every factory
     /// table at its first and last frames, on the lowest and highest notes,
     /// with a modulator swinging past full scale: finite, and within twice
-    /// full scale. Formant's DC correction and Sync's polyBLEP can each add
-    /// up to a full scale more to a frame that does not start at 0.
+    /// full scale. Formant's DC correction and Sync's smoothing of its jump
+    /// can each add up to a full scale more to a frame that does not start at
+    /// 0.
     #[test]
     fn every_warp_stays_finite_and_bounded() {
         for (t, table) in factory_tables().iter().enumerate() {
@@ -724,23 +834,25 @@ mod tests {
         assert_eq!(levels(20.0), (LEVELS - 1, 0.0));
     }
 
-    /// The most Sync's and FM's aliasing on a saw at C7 is let by, in dB, up
-    /// to Sync's amount of 0.75: about 10 dB above what a model of this code
-    /// measured, -25.5 and -39.3 dB. The proposed limit for the plain
-    /// oscillator is -60 dB, which no hard sync without a longer polyBLEP
-    /// reaches on a note this high.
-    const SYNC_LIMIT: f32 = -15.0;
+    /// The most Sync's and FM's aliasing on a saw at C7 is let by, in dB, at
+    /// every amount: about 8 and 10 dB above what a model of this code
+    /// measured, -33.1 and -39.3 dB. Before Sync's read was slowed short of
+    /// the Nyquist frequency and its jump smoothed over four samples, its
+    /// model measured -25.6 dB up to an amount of 0.75 and -2.0 dB at 1. The
+    /// proposed limit for the plain oscillator is -60 dB, which hard sync
+    /// does not reach on a note this high.
+    const SYNC_LIMIT: f32 = -25.0;
     const FM_LIMIT: f32 = -30.0;
 
     /// Sync and FM on a saw at C7 (2093 Hz) at 48 kHz, FM's modulator a
     /// sine at the same pitch, as Osc B on the first frame of the first
     /// table would be: how loud the aliases are against the harmonics, at
     /// amounts from 0.1 to 1, printed to CI's log. Sync's ratio is a whole
-    /// number at amounts of 0.25, 0.5 and 0.75 (2, 4 and 8 times as fast),
-    /// where it has no jump and barely aliases; between them, its jump does.
-    /// At an amount of 1 its ratio, 16, is capped at the Nyquist frequency,
-    /// about 11.5 on this note, so its jump is large and its aliases about as
-    /// loud as its harmonics: that one is printed but not held to a limit.
+    /// number at amounts of 0.25 and 0.5 (2 and 4 times as fast), where it
+    /// has no jump and barely aliases; between them, and from about 0.55 on,
+    /// where its read is slowed on this note (see `sync_ratio`), its smoothed
+    /// jump aliases a little. At an amount of 1 its read is slowed from 16
+    /// times as fast to about 6.5.
     #[test]
     fn sync_and_fm_aliasing_on_a_high_note_is_measured() {
         let tables = factory_tables();
@@ -764,18 +876,16 @@ mod tests {
             aliases(&played, cycles)
         };
         let plain = saw_aliases(cycles);
-        for amount in [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 1.0] {
+        for amount in [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0] {
             let (sync, fm) = (warped(WarpMode::Sync, amount), warped(WarpMode::Fm, amount));
             // Straight to stderr, past the test harness, so the CI log has it.
             let _ = writeln!(
                 std::io::stderr(),
                 "a saw at {hz:.0} Hz at {sample_rate} Hz, warp amount {amount}: aliasing with Sync {sync:.1} dB, \
-                 with FM {fm:.1} dB (unwarped {plain:.1} dB; test fails above {SYNC_LIMIT} dB for Sync up to an \
-                 amount of 0.75, above {FM_LIMIT} dB for FM)"
+                 with FM {fm:.1} dB (unwarped {plain:.1} dB; test fails above {SYNC_LIMIT} dB for Sync, above \
+                 {FM_LIMIT} dB for FM)"
             );
-            if amount <= 0.75 {
-                assert!(sync < SYNC_LIMIT, "Sync at {amount}: {sync} dB");
-            }
+            assert!(sync < SYNC_LIMIT, "Sync at {amount}: {sync} dB");
             assert!(fm < FM_LIMIT, "FM at {amount}: {fm} dB");
         }
     }
