@@ -1,0 +1,245 @@
+# Stratum
+
+Stratum will be a polyphonic wavetable and granular synth by cListen4: a CLAP
+instrument built on [AURA](https://github.com/LX-Audiolabs/aura) with a Slint
+UI. It is the next plugin after Sustainer and Spaces and uses the same stack.
+
+Agents: read [vision.md](vision.md) before any autonomous work. It sets what
+may change, how changes are tested, and what must be escalated to Paul. The
+plan is [docs/stratum-plan.md](docs/stratum-plan.md).
+
+## Status
+
+Phase 1 (wavetable MVP) has begun. Each voice mixes two wavetable oscillators
+(Osc A and Osc B, with 16 factory tables), a sine sub an octave down and white
+noise, from MIDI, up to 16 notes at once; a note past that takes over a released
+voice if there is one, or else the oldest held note. The mix goes through filter
+1 (a state-variable low, high, band pass or notch, with drive) and an ADSR amp
+envelope. A new instance plays Osc A alone through the filter open, a low pass
+at 20 kHz: Osc B, the sub and the noise start turned off. The faceplate drives
+these seventeen parameters: Osc A Table (ID 100), Osc A Position (110), Osc A
+Level (120), Osc B Table (150), Osc B Position (160), Osc B Level (170), Filter
+1 Cutoff (300), Resonance (310), Drive (320) and Type (330), Sub Level (400),
+Noise Level (410), Amp Attack (500), Decay (510), Sustain (520) and Release
+(530), and Level (1000).
+Fifteen factory presets (`src/presets.rs`) are a starter set for Paul to
+replace: CLAP hosts list them in their preset browsers. Each sets every
+parameter but Level, so loading one leaves the master volume as it was. The
+first ten play both slots as wavetables; the last five (Frame Spray Shimmer,
+Frozen Vowel Cloud, Scattered Bell Grains, Drifting Comb Texture and Grain
+Grit Bass) play granular clouds read from the wavetables, with frame spray.
+Paul signed off the faceplate mockup by merging
+its pull request on Dec 10, 2026 (see
+"Faceplate").
+
+Phase 2 (granular) has begun. Osc A and Osc B can each play its wavetable as a
+cloud of grains (`src/granular.rs`): every voice has a cloud of up to 32 grains
+in each slot, read from the slot's table, with size, density, position, spray,
+frame spray, pitch and scatter, four windows (Hann, Gaussian, Tukey and
+percussive) and freeze. Twenty parameters in the granular block set them, ten
+for each slot: Osc A's at IDs 200 to 290 and Osc B's five above each (Mode,
+Grain Size, Grain Density, Grain Position, Grain Spray, Frame Spray, Grain
+Pitch, Pitch Scatter, Grain Window and Freeze). Both slots start in wavetable
+mode, so a new instance, the first ten factory presets and earlier projects
+sound as they did; a mode change under a held note crossfades over 20 ms.
+The faceplate's WAVETABLE and GRANULAR keys set each slot's mode, and its
+GRAIN section edits one slot's grains at a time (see "Faceplate"). Each slot's
+Frame Spray and Pitch Scatter have no knob yet: hosts can automate them, and
+presets set them.
+
+Each slot can also hold a sample for its grains to read
+(`src/sample.rs`): an uncompressed WAV file (8-, 16-, 24- or 32-bit integer,
+or 32-bit float, any channel count, mixed to mono) read by a small reader in
+the repo (`src/wav.rs`, no new dependency) on a worker thread, cut to its
+first 2^20 frames (about 22 s at 48 kHz), and handed to the audio thread with
+an atomic swap. Middle C plays it at its own speed. Each slot's Grain Source
+(IDs 201 and 206: Wavetable or Sample) picks the table or the sample; with no
+sample loaded, the grains read the table either way. A new sample comes in
+grain by grain while notes play: grains already sounding finish on the old
+one. The GRAIN section's LOAD key loads one into the slot it shows. It opens
+the system's own file chooser as a separate program (`src/file_chooser.rs`):
+`osascript` on macOS, and `zenity`, or else `kdialog`, on Linux. So it needs
+no new dependency, but a Linux desktop with neither says NO FILE CHOOSER.
+Once the file has loaded, the slot's Grain Source is set to Sample, as one
+host gesture, so its grains read it.
+
+A project keeps the samples its slots hold. The plugin state carries each one
+whole, as the grains read it (`src/saved_sample.rs`): its frames as 32-bit
+floats in base64 under a short header with a checksum, in an AURA `#[persist]`
+field, so the project reloads with the same sample even if the file has moved.
+A slot's sample adds at most about 5.6 MB to the state, and a longer or damaged
+one is not read back. A project saved before this loads with no sample. AURA
+(at 1e7a78a) tells the plugin nothing after a state loads, so the sample comes
+back when the host activates the plugin, as hosts do after loading a project,
+or after a preset file loads. A state loaded while the plugin is active (a
+host's preset or A/B switch, an undo of plugin state, or a host that restores
+a project after activating the plugin) brings its sample in within a frame
+while the faceplate is open, which checks for it each frame and decodes it on
+a thread of its own. With the faceplate closed, the old sample keeps playing
+until the host next activates the plugin; closing that gap fully needs a
+change in AURA.
+
+Phase 3 has begun with warps (`src/warp.rs`). Each wavetable oscillator has a
+Warp Mode (Off, Bend, Sync, Formant, FM or Quantize; Osc A's at ID 112, Osc
+B's at 162) and a Warp Amount from 0 to 1 (113 and 163), which bend the way
+it reads its cycle: Bend reads it along a curve, Sync is hard sync up to 16
+times as fast, Formant squeezes the cycle into part of the note's, FM moves
+the read by the other oscillator's plain wave (Osc A by Osc B's, Osc B by Osc
+A's, whatever that one's level or mode), and Quantize reads it in steps. Both
+start off, so a new instance, every factory preset and earlier projects sound
+exactly as they did; a mode change under a held note crossfades over 20 ms.
+A warp that reads the cycle faster reads a table level with fewer harmonics,
+and Sync's jump is smoothed with a polyBLEP, so they alias less. Grains
+ignore the warp. The faceplate's WARP knobs and mode labels are not wired to
+these parameters yet: hosts can automate them.
+
+CI also times 16 voices playing every source through the filter in a release
+build at 48 kHz, once with both slots as wavetables, once with both warped
+(Osc A by FM, Osc B by Sync, against the wavetable budget) and once with both
+granular at their most grains (32 a note in each slot), and prints the share
+of one core they take. Each has its own budget, set in `src/lib.rs`
+(`CPU_BUDGET` and `GRANULAR_CPU_BUDGET`) and stated in
+[vision.md](vision.md) under "CPU budgets".
+
+## Faceplate
+
+![The Stratum faceplate mockup, rendered by CI](docs/faceplate-mockup.png)
+
+Black and grey machined metal with red LEDs, 1100 x 700, in Slint. The
+controls that have a parameter drive it, and host automation moves them: Osc A
+and Osc B TABLE (a stepper through the 16 factory tables), WAVETABLE and
+GRANULAR (the slot's mode), POSITION and LEVEL, SUB (beside Osc A's screen)
+and NOISE (beside Osc B's), the GRAIN section, FILTER 1's type keys, CUTOFF,
+RES and DRIVE, ENV 1's ATK, DEC, SUS and REL (the amp envelope), and the Level
+knob under MASTER. A knob drag reaches the host as a normal parameter gesture,
+and a click on a key, a stepper key or FREEZE is one whole gesture.
+
+The GRAIN section edits the slot its OSC A and OSC B keys pick (Osc A when the
+editor first opens): SOURCE (TABLE or SAMPLE, the slot's Grain Source), LOAD,
+SIZE, DENSITY, POS, SPRAY, PITCH, WINDOW and FREEZE drive that slot's
+parameters and show its values, and its LED is lit while that slot is
+granular. Its screen shows what the slot's grains read, left to right as the
+read head goes through it: a table as one long read through its frames, or a
+loaded sample's level. Over it are the grains sounding now, each a bell at its
+place in the source, as bright as its window; the newest note's read head; the
+band either side of it that spray scatters grains over (frame spray for a
+table, spray for a sample); the source's name; the grain count or FROZEN; and
+a line under it all for a load under way, or a source the screen cannot show.
+The audio thread hands the grains to the editor once a block through atomics
+(`src/grain_view.rs`), as it does the meter's peak.
+
+The oscillator screens draw the chosen table as a stack of its frames, with
+the wave at the position lit (`src/displays.rs`), and FILTER 1's screen draws
+the filter's response from its type, cutoff and resonance, glowing hotter with
+drive. The MASTER meter shows the output's peak: the audio thread hands it to
+the editor through one atomic, and the LEDs rise at once, fall back at 24 dB a
+second and hold the highest peak for a second (`src/meter.rs`). Every other
+knob, key and screen is a placeholder for a later phase, wired to nothing;
+ENV 2 and 3 stay unlit, and the describe-a-sound box is disabled. The picture
+above is the signed-off mockup. CI also renders `faceplate-new-instance.png`,
+the wired controls at their defaults, `faceplate-meter-filter.png`, the meter
+and filter screen lit, `faceplate-granular-keys.png`, the granular keys and
+FREEZE lit, and, in the `faceplate-live-screenshots` artifact, five states
+with the real oscillator and grain pictures (`faceplate-live-*.png`), two of
+them with grains the engine played: Osc A granular from a table, and Osc B
+reading a loaded sample, frozen.
+
+| File | What it holds |
+|---|---|
+| `ui/main.slint` | the layout, at its 1100 x 700 design size |
+| `ui/widgets.slint` | knobs, keys, screens and LEDs, and the colours (`StratumTheme`) |
+| `ui/enclosure.jpg` | the metal, made by `tools/enclosure_texture.py` |
+| `ui/placeholder.slint` | the stand-in pictures, made by `tools/placeholder_displays.py`, for the placeholder screens and the oscillator and grain screens until the editor draws them |
+
+The editor opens at 1100 x 700. The host may resize it from 550 x 350 to
+2200 x 1400, and the faceplate scales as one piece inside the window.
+
+## Identity
+
+| | |
+|---|---|
+| Plugin name | Stratum |
+| Installed bundle | `Stratum.clap` |
+| CLAP ID | `net.clisten4.stratum` |
+| macOS `CFBundleIdentifier` | `net.clisten4.stratum` |
+| Crate / `bundle_id` | `stratum-aura` |
+| Vendor | cListen4 (`aura.toml` vendor id `clisten4`) |
+| Category | Instrument |
+| Ports | note input (MIDI notes), stereo audio out, no audio input |
+
+These become part of every saved project; they change only with Paul's say (see
+"Identity" in [vision.md](vision.md)).
+
+## Stack
+
+- Rust, edition 2024, as a standalone crate.
+- AURA, pinned to commit `1e7a78a1ebf50d24b0af4c91398d0c1aa4b42948` and checked
+  out next to this repo at `../aura`.
+- Slint, pinned at `=1.18.1`, with AURA's FemtoVG/wgpu editor backend.
+- CLAP only.
+
+## Build
+
+`Cargo.toml` finds AURA by relative path, so AURA must be checked out next to
+this repo at `../aura`, at the commit CI pins in `.github/workflows/ci.yml`
+(the same as Sustainer and Spaces, so all three can share one `../aura`).
+
+```bash
+# one-time: clone AURA at the pinned commit + install the CLI
+git clone https://github.com/LX-Audiolabs/aura.git ../aura
+git -C ../aura checkout 1e7a78a1ebf50d24b0af4c91398d0c1aa4b42948
+cargo install --path ../aura/tools/cargo-aura --locked
+export AURA_PATH="$(cd ../aura && pwd)"
+
+# build / test
+cargo aura build --clap --release
+cargo test --features clap
+```
+
+CI does the same on every pull request, and validates the built plugin with
+clap-validator on Linux and on both architectures of the macOS bundle. It skips
+two validator tests, `preset-discovery-crawl` and `preset-discovery-load`: the
+pinned clap-validator build deadlocks on any plugin with more than one built-in
+preset (fixed upstream in free-audio/clap-validator 91ee840, not yet released).
+`cargo test presets` lists every factory preset through the CLAP discovery
+factory and loads each through `clap.preset-load` instead. Drop the skip when a
+release has the fix. It also renders the faceplate with `tools/render-faceplate.sh`
+(slint-viewer 1.18.1) and uploads the PNGs as the `faceplate-screenshots` artifact;
+the Linux test job renders the states with the real oscillator and grain pictures, which a
+Rust test writes first, as the `faceplate-live-screenshots` artifact.
+
+## Linux editor
+
+The editor is wrapped in a small guard (`src/first_frame.rs`, the same as
+Sustainer's and Spaces'), because the baseview version under the pinned AURA
+can leave a newly opened editor blank in REAPER. `cargo test` lists its X11
+tests as ignored, because they need an X server. CI runs them under Xvfb;
+locally:
+
+```bash
+xvfb-run -a cargo test --features clap first_frame -- --ignored
+```
+
+## macOS
+
+CI builds a universal (Apple Silicon and Intel) `Stratum.clap` on every run and
+uploads it as the `Stratum-macos-universal` artifact. To build it on a Mac
+(Rust with both Apple targets, cargo-aura and AURA at `../aura` as above, plus
+the Xcode command line tools):
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+tools/package-macos.sh /tmp/stratum-mac   # writes /tmp/stratum-mac/Stratum.clap
+```
+
+The bundle is ad-hoc signed and not notarized by Apple, so macOS quarantines a
+downloaded copy. To clear that after copying it to
+`~/Library/Audio/Plug-Ins/CLAP`:
+
+```bash
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/CLAP/Stratum.clap
+```
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

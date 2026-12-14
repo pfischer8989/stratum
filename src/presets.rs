@@ -1,0 +1,1125 @@
+//! The factory presets: a small starter set for Paul to keep, change or
+//! replace. CLAP hosts list them in their preset browsers through AURA
+//! (`preset-discovery`, a "Factory" location inside the plugin) and load one
+//! by its key (`preset-load`).
+//!
+//! Every preset leaves both oscillators' warps off (`src/warp.rs`): they all
+//! predate the warps, and sound as they did before them.
+//!
+//! The first ten play both oscillator slots as wavetables. The five after
+//! them, also a starter set for Paul to replace, show off the hybrid: one
+//! slot or both play their wavetable as a cloud of grains, with frame spray
+//! scattering the grains across the table's frames. Their grains read the
+//! wavetable, as no sample ships with the plugin.
+//!
+//! A preset sets every parameter that has a text key ([`crate::PARAM_KEYS`]),
+//! so nothing from the sound before is left behind. It never sets Level (ID
+//! 1000), so loading a preset leaves the master volume where the player put it.
+//!
+//! Hosts save a preset's key to find it again, so a key is never changed or
+//! reused. Names and tags are our own, with no third-party names. AURA gives
+//! hosts only a preset's name and key, so the tags are kept here, for the
+//! describe-a-sound retrieval the plan adds later.
+
+use std::sync::LazyLock;
+
+use aura::prelude::*;
+
+use crate::factory_tables::TableChoice;
+use crate::filter::FilterType;
+use crate::granular::Window;
+use crate::synth::{GrainSource, OscMode};
+use crate::warp::WarpMode;
+
+// The parameter IDs a preset sets, named after their text keys.
+const OSC_A_WAVETABLE: u32 = 100;
+const OSC_A_WT_POS: u32 = 110;
+const OSC_A_WARP_MODE: u32 = 112;
+const OSC_A_WARP_AMOUNT: u32 = 113;
+const OSC_A_LEVEL: u32 = 120;
+const OSC_B_WAVETABLE: u32 = 150;
+const OSC_B_WT_POS: u32 = 160;
+const OSC_B_WARP_MODE: u32 = 162;
+const OSC_B_WARP_AMOUNT: u32 = 163;
+const OSC_B_LEVEL: u32 = 170;
+const FILT1_CUTOFF: u32 = 300;
+const FILT1_RESONANCE: u32 = 310;
+const FILT1_DRIVE: u32 = 320;
+const FILT1_TYPE: u32 = 330;
+const SUB_LEVEL: u32 = 400;
+const NOISE_LEVEL: u32 = 410;
+const ENV1_ATTACK: u32 = 500;
+const ENV1_DECAY: u32 = 510;
+const ENV1_SUSTAIN: u32 = 520;
+const ENV1_RELEASE: u32 = 530;
+const GRAN_A_MODE: u32 = 200;
+const GRAN_A_SOURCE: u32 = 201;
+const GRAN_A_SIZE_MS: u32 = 210;
+const GRAN_A_DENSITY: u32 = 220;
+const GRAN_A_POSITION: u32 = 230;
+const GRAN_A_SPRAY: u32 = 240;
+const GRAN_A_FRAME_SPRAY: u32 = 250;
+const GRAN_A_PITCH: u32 = 260;
+const GRAN_A_SCATTER: u32 = 270;
+const GRAN_A_WINDOW: u32 = 280;
+const GRAN_A_FREEZE: u32 = 290;
+const GRAN_B_MODE: u32 = 205;
+const GRAN_B_SOURCE: u32 = 206;
+const GRAN_B_SIZE_MS: u32 = 215;
+const GRAN_B_DENSITY: u32 = 225;
+const GRAN_B_POSITION: u32 = 235;
+const GRAN_B_SPRAY: u32 = 245;
+const GRAN_B_FRAME_SPRAY: u32 = 255;
+const GRAN_B_PITCH: u32 = 265;
+const GRAN_B_SCATTER: u32 = 275;
+const GRAN_B_WINDOW: u32 = 285;
+const GRAN_B_FREEZE: u32 = 295;
+
+/// A patch's values, then both oscillator slots in wavetable mode with every
+/// granular setting at its default: the first ten presets predate the
+/// granular mode, and loading one must not leave a slot granular, or reading a
+/// sample.
+macro_rules! with_wavetable_slots {
+    ($($value:expr),* $(,)?) => {
+        &[
+            $($value,)*
+            (GRAN_A_MODE, 0.0),
+            (GRAN_A_SOURCE, 0.0),
+            (GRAN_A_SIZE_MS, 100.0),
+            (GRAN_A_DENSITY, 20.0),
+            (GRAN_A_POSITION, 0.0),
+            (GRAN_A_SPRAY, 0.0),
+            (GRAN_A_FRAME_SPRAY, 0.0),
+            (GRAN_A_PITCH, 0.0),
+            (GRAN_A_SCATTER, 0.0),
+            (GRAN_A_WINDOW, 0.0),
+            (GRAN_A_FREEZE, 0.0),
+            (GRAN_B_MODE, 0.0),
+            (GRAN_B_SOURCE, 0.0),
+            (GRAN_B_SIZE_MS, 100.0),
+            (GRAN_B_DENSITY, 20.0),
+            (GRAN_B_POSITION, 0.0),
+            (GRAN_B_SPRAY, 0.0),
+            (GRAN_B_FRAME_SPRAY, 0.0),
+            (GRAN_B_PITCH, 0.0),
+            (GRAN_B_SCATTER, 0.0),
+            (GRAN_B_WINDOW, 0.0),
+            (GRAN_B_FREEZE, 0.0),
+        ]
+    };
+}
+
+/// A table choice as the plain value its parameter takes: its index.
+const fn table(choice: TableChoice) -> f64 {
+    choice as u8 as f64
+}
+
+/// A warp mode as the plain value its parameter takes: its index.
+const fn warp(kind: WarpMode) -> f64 {
+    kind as u8 as f64
+}
+
+/// A filter type as the plain value its parameter takes: its index.
+const fn response(kind: FilterType) -> f64 {
+    kind as u8 as f64
+}
+
+/// An oscillator slot's mode as the plain value its parameter takes: its
+/// index.
+const fn mode(kind: OscMode) -> f64 {
+    kind as u8 as f64
+}
+
+/// What a slot's grains read, as the plain value its parameter takes: its
+/// index.
+const fn source(kind: GrainSource) -> f64 {
+    kind as u8 as f64
+}
+
+/// A grain window as the plain value its parameter takes: its index.
+const fn window(kind: Window) -> f64 {
+    kind as u8 as f64
+}
+
+/// Freeze on or off as the plain value its parameter takes.
+const fn freeze(on: bool) -> f64 {
+    if on { 1.0 } else { 0.0 }
+}
+
+/// One factory preset: what hosts list, and the tags they do not.
+pub struct Patch {
+    /// The key a host saves and loads it by. Lowercase words joined by hyphens.
+    pub key: &'static str,
+    /// The name a host shows.
+    pub name: &'static str,
+    /// Lowercase words that describe the sound. Only the tests read them
+    /// until the describe-a-sound retrieval does.
+    #[allow(dead_code)]
+    pub tags: &'static [&'static str],
+    /// Every keyed parameter's plain value, by ID.
+    pub values: &'static [(u32, f64)],
+}
+
+/// The factory presets, in the order hosts list them: the ten wavetable
+/// presets, then the five granular ones.
+pub static PATCHES: [Patch; 15] = [
+    Patch {
+        key: "round-sub-bass",
+        name: "Round Sub Bass",
+        tags: &["bass", "round", "deep", "warm"],
+        values: with_wavetable_slots![
+            (OSC_A_WAVETABLE, table(TableChoice::SineToSquare)),
+            (OSC_A_WT_POS, 0.5),
+            (OSC_A_LEVEL, 0.8),
+            (OSC_B_WAVETABLE, table(TableChoice::SineToSquare)),
+            (OSC_B_WT_POS, 0.0),
+            (OSC_B_LEVEL, 0.0),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 700.0),
+            (FILT1_RESONANCE, 0.15),
+            (FILT1_DRIVE, 0.15),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 1.0),
+            (NOISE_LEVEL, 0.0),
+            (ENV1_ATTACK, 0.003),
+            (ENV1_DECAY, 0.35),
+            (ENV1_SUSTAIN, 0.75),
+            (ENV1_RELEASE, 0.12),
+        ],
+    },
+    Patch {
+        key: "warm-drift-pad",
+        name: "Warm Drift Pad",
+        tags: &["pad", "warm", "soft", "slow"],
+        values: with_wavetable_slots![
+            (OSC_A_WAVETABLE, table(TableChoice::RisingHarmonics)),
+            (OSC_A_WT_POS, 0.7),
+            (OSC_A_LEVEL, 0.9),
+            (OSC_B_WAVETABLE, table(TableChoice::CombSaw)),
+            (OSC_B_WT_POS, 0.35),
+            (OSC_B_LEVEL, 0.7),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 1_600.0),
+            (FILT1_RESONANCE, 0.2),
+            (FILT1_DRIVE, 0.0),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.3),
+            (NOISE_LEVEL, 0.03),
+            (ENV1_ATTACK, 0.9),
+            (ENV1_DECAY, 1.5),
+            (ENV1_SUSTAIN, 0.85),
+            (ENV1_RELEASE, 2.2),
+        ],
+    },
+    Patch {
+        key: "hollow-reed",
+        name: "Hollow Reed",
+        tags: &["lead", "reed", "hollow", "woody"],
+        values: with_wavetable_slots![
+            (OSC_A_WAVETABLE, table(TableChoice::HollowHarmonics)),
+            (OSC_A_WT_POS, 0.55),
+            (OSC_A_LEVEL, 1.0),
+            (OSC_B_WAVETABLE, table(TableChoice::SineToSquare)),
+            (OSC_B_WT_POS, 0.0),
+            (OSC_B_LEVEL, 0.0),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 3_000.0),
+            (FILT1_RESONANCE, 0.3),
+            (FILT1_DRIVE, 0.1),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.25),
+            (NOISE_LEVEL, 0.0),
+            (ENV1_ATTACK, 0.02),
+            (ENV1_DECAY, 0.25),
+            (ENV1_SUSTAIN, 0.85),
+            (ENV1_RELEASE, 0.18),
+        ],
+    },
+    Patch {
+        key: "drawbar-organ",
+        name: "Drawbar Organ",
+        tags: &["organ", "keys", "bright", "steady"],
+        values: with_wavetable_slots![
+            (OSC_A_WAVETABLE, table(TableChoice::OrganBars)),
+            (OSC_A_WT_POS, 0.65),
+            (OSC_A_LEVEL, 1.0),
+            (OSC_B_WAVETABLE, table(TableChoice::OctaveLadder)),
+            (OSC_B_WT_POS, 0.5),
+            (OSC_B_LEVEL, 0.4),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 10_000.0),
+            (FILT1_RESONANCE, 0.0),
+            (FILT1_DRIVE, 0.0),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.0),
+            (NOISE_LEVEL, 0.0),
+            (ENV1_ATTACK, 0.002),
+            (ENV1_DECAY, 0.05),
+            (ENV1_SUSTAIN, 1.0),
+            (ENV1_RELEASE, 0.04),
+        ],
+    },
+    Patch {
+        key: "pulse-pluck",
+        name: "Pulse Pluck",
+        tags: &["pluck", "short", "bright", "percussive"],
+        values: with_wavetable_slots![
+            (OSC_A_WAVETABLE, table(TableChoice::NarrowingPulse)),
+            (OSC_A_WT_POS, 0.35),
+            (OSC_A_LEVEL, 1.0),
+            (OSC_B_WAVETABLE, table(TableChoice::SineToSquare)),
+            (OSC_B_WT_POS, 0.0),
+            (OSC_B_LEVEL, 0.0),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 2_200.0),
+            (FILT1_RESONANCE, 0.4),
+            (FILT1_DRIVE, 0.1),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.3),
+            (NOISE_LEVEL, 0.0),
+            (ENV1_ATTACK, 0.001),
+            (ENV1_DECAY, 0.32),
+            (ENV1_SUSTAIN, 0.0),
+            (ENV1_RELEASE, 0.25),
+        ],
+    },
+    Patch {
+        key: "sync-edge-lead",
+        name: "Sync Edge Lead",
+        tags: &["lead", "aggressive", "sync", "bright"],
+        values: with_wavetable_slots![
+            (OSC_A_WAVETABLE, table(TableChoice::HardReset)),
+            (OSC_A_WT_POS, 0.45),
+            (OSC_A_LEVEL, 0.9),
+            (OSC_B_WAVETABLE, table(TableChoice::HardReset)),
+            (OSC_B_WT_POS, 0.7),
+            (OSC_B_LEVEL, 0.4),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 5_500.0),
+            (FILT1_RESONANCE, 0.25),
+            (FILT1_DRIVE, 0.3),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.4),
+            (NOISE_LEVEL, 0.0),
+            (ENV1_ATTACK, 0.004),
+            (ENV1_DECAY, 0.3),
+            (ENV1_SUSTAIN, 0.8),
+            (ENV1_RELEASE, 0.2),
+        ],
+    },
+    Patch {
+        key: "glass-bell-keys",
+        name: "Glass Bell Keys",
+        tags: &["bell", "keys", "glassy", "decaying"],
+        values: with_wavetable_slots![
+            (OSC_A_WAVETABLE, table(TableChoice::StruckBell)),
+            (OSC_A_WT_POS, 0.1),
+            (OSC_A_LEVEL, 1.0),
+            (OSC_B_WAVETABLE, table(TableChoice::GlassHarmonics)),
+            (OSC_B_WT_POS, 0.45),
+            (OSC_B_LEVEL, 0.5),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 14_000.0),
+            (FILT1_RESONANCE, 0.0),
+            (FILT1_DRIVE, 0.0),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.0),
+            (NOISE_LEVEL, 0.0),
+            (ENV1_ATTACK, 0.001),
+            (ENV1_DECAY, 2.8),
+            (ENV1_SUSTAIN, 0.0),
+            (ENV1_RELEASE, 2.5),
+        ],
+    },
+    Patch {
+        key: "vowel-choir",
+        name: "Vowel Choir",
+        tags: &["pad", "vocal", "choir", "airy"],
+        values: with_wavetable_slots![
+            (OSC_A_WAVETABLE, table(TableChoice::VowelWalk)),
+            (OSC_A_WT_POS, 0.25),
+            (OSC_A_LEVEL, 1.0),
+            (OSC_B_WAVETABLE, table(TableChoice::VowelWalk)),
+            (OSC_B_WT_POS, 0.75),
+            (OSC_B_LEVEL, 0.7),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 5_000.0),
+            (FILT1_RESONANCE, 0.1),
+            (FILT1_DRIVE, 0.0),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.0),
+            (NOISE_LEVEL, 0.04),
+            (ENV1_ATTACK, 1.0),
+            (ENV1_DECAY, 1.2),
+            (ENV1_SUSTAIN, 0.9),
+            (ENV1_RELEASE, 2.8),
+        ],
+    },
+    Patch {
+        key: "folded-growl-bass",
+        name: "Folded Growl Bass",
+        tags: &["bass", "growl", "gritty", "dark"],
+        values: with_wavetable_slots![
+            (OSC_A_WAVETABLE, table(TableChoice::FoldingSine)),
+            (OSC_A_WT_POS, 0.4),
+            (OSC_A_LEVEL, 0.8),
+            (OSC_B_WAVETABLE, table(TableChoice::SineToSquare)),
+            (OSC_B_WT_POS, 0.0),
+            (OSC_B_LEVEL, 0.0),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 1_100.0),
+            (FILT1_RESONANCE, 0.45),
+            (FILT1_DRIVE, 0.45),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.8),
+            (NOISE_LEVEL, 0.0),
+            (ENV1_ATTACK, 0.002),
+            (ENV1_DECAY, 0.4),
+            (ENV1_SUSTAIN, 0.6),
+            (ENV1_RELEASE, 0.1),
+        ],
+    },
+    Patch {
+        key: "breathy-flute",
+        name: "Breathy Flute",
+        tags: &["flute", "breathy", "soft", "airy"],
+        values: with_wavetable_slots![
+            (OSC_A_WAVETABLE, table(TableChoice::NoiseToTone)),
+            (OSC_A_WT_POS, 0.85),
+            (OSC_A_LEVEL, 0.9),
+            (OSC_B_WAVETABLE, table(TableChoice::SineToSquare)),
+            (OSC_B_WT_POS, 0.0),
+            (OSC_B_LEVEL, 0.6),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 4_500.0),
+            (FILT1_RESONANCE, 0.1),
+            (FILT1_DRIVE, 0.0),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.0),
+            (NOISE_LEVEL, 0.12),
+            (ENV1_ATTACK, 0.07),
+            (ENV1_DECAY, 0.3),
+            (ENV1_SUSTAIN, 0.85),
+            (ENV1_RELEASE, 0.3),
+        ],
+    },
+    // The granular presets. Each sets both slots' granular settings in full,
+    // the slot it leaves a wavetable at the defaults.
+    Patch {
+        // Listen for: a glassy tone whose overtones flicker from grain to
+        // grain as frame spray picks frames around one frozen frame, over
+        // Osc B's steady wavetable core, with no wobble in pitch.
+        key: "frame-spray-shimmer",
+        name: "Frame Spray Shimmer",
+        tags: &["pad", "shimmer", "glassy", "granular", "frame-spray"],
+        values: &[
+            (OSC_A_WAVETABLE, table(TableChoice::GlassHarmonics)),
+            (OSC_A_WT_POS, 0.4),
+            (OSC_A_LEVEL, 0.8),
+            (OSC_B_WAVETABLE, table(TableChoice::GlassHarmonics)),
+            (OSC_B_WT_POS, 0.4),
+            (OSC_B_LEVEL, 0.35),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 9_000.0),
+            (FILT1_RESONANCE, 0.1),
+            (FILT1_DRIVE, 0.0),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.0),
+            (NOISE_LEVEL, 0.0),
+            (ENV1_ATTACK, 0.4),
+            (ENV1_DECAY, 1.0),
+            (ENV1_SUSTAIN, 0.85),
+            (ENV1_RELEASE, 1.8),
+            (GRAN_A_MODE, mode(OscMode::Granular)),
+            (GRAN_A_SOURCE, source(GrainSource::Wavetable)),
+            (GRAN_A_SIZE_MS, 90.0),
+            (GRAN_A_DENSITY, 40.0),
+            (GRAN_A_POSITION, 0.4),
+            (GRAN_A_SPRAY, 0.0),
+            (GRAN_A_FRAME_SPRAY, 0.7),
+            (GRAN_A_PITCH, 0.0),
+            (GRAN_A_SCATTER, 6.0),
+            (GRAN_A_WINDOW, window(Window::Hann)),
+            (GRAN_A_FREEZE, freeze(true)),
+            (GRAN_B_MODE, mode(OscMode::Wavetable)),
+            (GRAN_B_SOURCE, source(GrainSource::Wavetable)),
+            (GRAN_B_SIZE_MS, 100.0),
+            (GRAN_B_DENSITY, 20.0),
+            (GRAN_B_POSITION, 0.0),
+            (GRAN_B_SPRAY, 0.0),
+            (GRAN_B_FRAME_SPRAY, 0.0),
+            (GRAN_B_PITCH, 0.0),
+            (GRAN_B_SCATTER, 0.0),
+            (GRAN_B_WINDOW, window(Window::Hann)),
+            (GRAN_B_FREEZE, freeze(false)),
+        ],
+    },
+    Patch {
+        // Listen for: one vowel held still while the key is down, frozen
+        // rather than sweeping, softly chorused by the pitch scatter, with an
+        // octave-up halo from Osc B's frozen cloud.
+        key: "frozen-vowel-cloud",
+        name: "Frozen Vowel Cloud",
+        tags: &["pad", "vocal", "frozen", "airy", "granular"],
+        values: &[
+            (OSC_A_WAVETABLE, table(TableChoice::VowelWalk)),
+            (OSC_A_WT_POS, 0.55),
+            (OSC_A_LEVEL, 0.85),
+            (OSC_B_WAVETABLE, table(TableChoice::VowelWalk)),
+            (OSC_B_WT_POS, 0.3),
+            (OSC_B_LEVEL, 0.4),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 4_500.0),
+            (FILT1_RESONANCE, 0.15),
+            (FILT1_DRIVE, 0.0),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.15),
+            (NOISE_LEVEL, 0.02),
+            (ENV1_ATTACK, 0.7),
+            (ENV1_DECAY, 1.0),
+            (ENV1_SUSTAIN, 0.9),
+            (ENV1_RELEASE, 2.5),
+            (GRAN_A_MODE, mode(OscMode::Granular)),
+            (GRAN_A_SOURCE, source(GrainSource::Wavetable)),
+            (GRAN_A_SIZE_MS, 220.0),
+            (GRAN_A_DENSITY, 30.0),
+            (GRAN_A_POSITION, 0.55),
+            (GRAN_A_SPRAY, 0.0),
+            (GRAN_A_FRAME_SPRAY, 0.12),
+            (GRAN_A_PITCH, 0.0),
+            (GRAN_A_SCATTER, 12.0),
+            (GRAN_A_WINDOW, window(Window::Gaussian)),
+            (GRAN_A_FREEZE, freeze(true)),
+            (GRAN_B_MODE, mode(OscMode::Granular)),
+            (GRAN_B_SOURCE, source(GrainSource::Wavetable)),
+            (GRAN_B_SIZE_MS, 160.0),
+            (GRAN_B_DENSITY, 20.0),
+            (GRAN_B_POSITION, 0.3),
+            (GRAN_B_SPRAY, 0.0),
+            (GRAN_B_FRAME_SPRAY, 0.25),
+            (GRAN_B_PITCH, 12.0),
+            (GRAN_B_SCATTER, 10.0),
+            (GRAN_B_WINDOW, window(Window::Gaussian)),
+            (GRAN_B_FREEZE, freeze(true)),
+        ],
+    },
+    Patch {
+        // Listen for: a struck bell from Osc A's wavetable, sprinkled with
+        // sparse, short glass ticks an octave up, each from a random frame
+        // anywhere in the table, fading with the bell; no click at a tick's
+        // start or end.
+        key: "scattered-bell-grains",
+        name: "Scattered Bell Grains",
+        tags: &["keys", "bell", "sparkle", "granular", "frame-spray"],
+        values: &[
+            (OSC_A_WAVETABLE, table(TableChoice::StruckBell)),
+            (OSC_A_WT_POS, 0.1),
+            (OSC_A_LEVEL, 0.8),
+            (OSC_B_WAVETABLE, table(TableChoice::GlassHarmonics)),
+            (OSC_B_WT_POS, 0.5),
+            (OSC_B_LEVEL, 0.6),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 12_000.0),
+            (FILT1_RESONANCE, 0.0),
+            (FILT1_DRIVE, 0.0),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.0),
+            (NOISE_LEVEL, 0.0),
+            (ENV1_ATTACK, 0.002),
+            (ENV1_DECAY, 2.4),
+            (ENV1_SUSTAIN, 0.0),
+            (ENV1_RELEASE, 2.2),
+            (GRAN_A_MODE, mode(OscMode::Wavetable)),
+            (GRAN_A_SOURCE, source(GrainSource::Wavetable)),
+            (GRAN_A_SIZE_MS, 100.0),
+            (GRAN_A_DENSITY, 20.0),
+            (GRAN_A_POSITION, 0.0),
+            (GRAN_A_SPRAY, 0.0),
+            (GRAN_A_FRAME_SPRAY, 0.0),
+            (GRAN_A_PITCH, 0.0),
+            (GRAN_A_SCATTER, 0.0),
+            (GRAN_A_WINDOW, window(Window::Hann)),
+            (GRAN_A_FREEZE, freeze(false)),
+            (GRAN_B_MODE, mode(OscMode::Granular)),
+            (GRAN_B_SOURCE, source(GrainSource::Wavetable)),
+            (GRAN_B_SIZE_MS, 45.0),
+            (GRAN_B_DENSITY, 14.0),
+            (GRAN_B_POSITION, 0.5),
+            (GRAN_B_SPRAY, 0.0),
+            (GRAN_B_FRAME_SPRAY, 1.0),
+            (GRAN_B_PITCH, 12.0),
+            (GRAN_B_SCATTER, 25.0),
+            (GRAN_B_WINDOW, window(Window::Percussive)),
+            (GRAN_B_FREEZE, freeze(false)),
+        ],
+    },
+    Patch {
+        // Listen for: a slow swell of two dense clouds, Osc B an octave down,
+        // whose read heads sweep back and forth through the comb and
+        // resonant frames every few seconds. The densest preset: about 19
+        // and 20 grains sounding in each note's slots, under the 32 the CPU
+        // budget times, so listen for CPU with many notes held.
+        key: "drifting-comb-texture",
+        name: "Drifting Comb Texture",
+        tags: &["texture", "evolving", "dense", "dark", "granular", "frame-spray"],
+        values: &[
+            (OSC_A_WAVETABLE, table(TableChoice::CombSaw)),
+            (OSC_A_WT_POS, 0.2),
+            (OSC_A_LEVEL, 0.75),
+            (OSC_B_WAVETABLE, table(TableChoice::ResonantSaw)),
+            (OSC_B_WT_POS, 0.7),
+            (OSC_B_LEVEL, 0.5),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 2_800.0),
+            (FILT1_RESONANCE, 0.3),
+            (FILT1_DRIVE, 0.15),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.0),
+            (NOISE_LEVEL, 0.02),
+            (ENV1_ATTACK, 0.9),
+            (ENV1_DECAY, 1.5),
+            (ENV1_SUSTAIN, 0.9),
+            (ENV1_RELEASE, 3.0),
+            (GRAN_A_MODE, mode(OscMode::Granular)),
+            (GRAN_A_SOURCE, source(GrainSource::Wavetable)),
+            (GRAN_A_SIZE_MS, 320.0),
+            (GRAN_A_DENSITY, 60.0),
+            (GRAN_A_POSITION, 0.2),
+            (GRAN_A_SPRAY, 0.35),
+            (GRAN_A_FRAME_SPRAY, 0.3),
+            (GRAN_A_PITCH, 0.0),
+            (GRAN_A_SCATTER, 20.0),
+            (GRAN_A_WINDOW, window(Window::Tukey)),
+            (GRAN_A_FREEZE, freeze(false)),
+            (GRAN_B_MODE, mode(OscMode::Granular)),
+            (GRAN_B_SOURCE, source(GrainSource::Wavetable)),
+            (GRAN_B_SIZE_MS, 400.0),
+            (GRAN_B_DENSITY, 50.0),
+            (GRAN_B_POSITION, 0.7),
+            (GRAN_B_SPRAY, 0.5),
+            (GRAN_B_FRAME_SPRAY, 0.5),
+            (GRAN_B_PITCH, -12.0),
+            (GRAN_B_SCATTER, 30.0),
+            (GRAN_B_WINDOW, window(Window::Hann)),
+            (GRAN_B_FREEZE, freeze(false)),
+        ],
+    },
+    Patch {
+        // Listen for: a solid bass from Osc A's wavetable and the sub, with
+        // a grainy buzz on top whose grit changes grain to grain as frame
+        // spray picks the hard-reset frames; low notes stay in tune.
+        key: "grain-grit-bass",
+        name: "Grain Grit Bass",
+        tags: &["bass", "gritty", "hybrid", "granular", "frame-spray"],
+        values: &[
+            (OSC_A_WAVETABLE, table(TableChoice::FoldingSine)),
+            (OSC_A_WT_POS, 0.3),
+            (OSC_A_LEVEL, 0.7),
+            (OSC_B_WAVETABLE, table(TableChoice::HardReset)),
+            (OSC_B_WT_POS, 0.5),
+            (OSC_B_LEVEL, 0.5),
+            (OSC_A_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_A_WARP_AMOUNT, 0.0),
+            (OSC_B_WARP_MODE, warp(WarpMode::Off)),
+            (OSC_B_WARP_AMOUNT, 0.0),
+            (FILT1_CUTOFF, 1_400.0),
+            (FILT1_RESONANCE, 0.35),
+            (FILT1_DRIVE, 0.4),
+            (FILT1_TYPE, response(FilterType::LowPass)),
+            (SUB_LEVEL, 0.8),
+            (NOISE_LEVEL, 0.0),
+            (ENV1_ATTACK, 0.003),
+            (ENV1_DECAY, 0.45),
+            (ENV1_SUSTAIN, 0.7),
+            (ENV1_RELEASE, 0.15),
+            (GRAN_A_MODE, mode(OscMode::Wavetable)),
+            (GRAN_A_SOURCE, source(GrainSource::Wavetable)),
+            (GRAN_A_SIZE_MS, 100.0),
+            (GRAN_A_DENSITY, 20.0),
+            (GRAN_A_POSITION, 0.0),
+            (GRAN_A_SPRAY, 0.0),
+            (GRAN_A_FRAME_SPRAY, 0.0),
+            (GRAN_A_PITCH, 0.0),
+            (GRAN_A_SCATTER, 0.0),
+            (GRAN_A_WINDOW, window(Window::Hann)),
+            (GRAN_A_FREEZE, freeze(false)),
+            (GRAN_B_MODE, mode(OscMode::Granular)),
+            (GRAN_B_SOURCE, source(GrainSource::Wavetable)),
+            (GRAN_B_SIZE_MS, 30.0),
+            (GRAN_B_DENSITY, 70.0),
+            (GRAN_B_POSITION, 0.5),
+            (GRAN_B_SPRAY, 0.0),
+            (GRAN_B_FRAME_SPRAY, 0.45),
+            (GRAN_B_PITCH, 0.0),
+            (GRAN_B_SCATTER, 0.0),
+            (GRAN_B_WINDOW, window(Window::Tukey)),
+            (GRAN_B_FREEZE, freeze(false)),
+        ],
+    },
+];
+
+/// [`PATCHES`] as AURA hands them to hosts. Built on first use, on the host's
+/// main thread, never the audio thread.
+pub fn factory_presets() -> &'static [FactoryPreset] {
+    static PRESETS: LazyLock<Vec<FactoryPreset>> = LazyLock::new(|| {
+        PATCHES
+            .iter()
+            .map(|patch| FactoryPreset {
+                key: patch.key,
+                name: patch.name,
+                state: FactoryPresetState::Values(patch.values),
+            })
+            .collect()
+    });
+    &PRESETS
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use aura::apply_factory_preset;
+
+    use super::*;
+    use crate::test_support::{assert_finite, peak, render};
+    use crate::{StratumParams, PARAM_KEYS};
+
+    const SR: f64 = 48_000.0;
+
+    /// Whether `text` is lowercase words joined by hyphens.
+    fn is_kebab(text: &str) -> bool {
+        !text.is_empty()
+            && text.split('-').all(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase()))
+    }
+
+    /// The first ten presets, which play both slots as wavetables; the rest
+    /// are granular.
+    const WAVETABLE_PRESETS: usize = 10;
+
+    /// `patch`'s value for parameter `id`.
+    fn value(patch: &Patch, id: u32) -> f64 {
+        patch.values.iter().find(|(i, _)| *i == id).map(|(_, v)| *v).expect("a value")
+    }
+
+    #[test]
+    fn there_are_fifteen_each_with_its_own_key_name_and_tags() {
+        assert_eq!(PATCHES.len(), 15);
+        let keys: HashSet<_> = PATCHES.iter().map(|patch| patch.key).collect();
+        let names: HashSet<_> = PATCHES.iter().map(|patch| patch.name).collect();
+        assert_eq!(keys.len(), PATCHES.len(), "two presets share a key");
+        assert_eq!(names.len(), PATCHES.len(), "two presets share a name");
+        for patch in &PATCHES {
+            assert!(is_kebab(patch.key), "key `{}`", patch.key);
+            assert!(!patch.name.trim().is_empty(), "{} has no name", patch.key);
+            assert!(!patch.tags.is_empty(), "{} has no tags", patch.key);
+            for tag in patch.tags {
+                assert!(is_kebab(tag), "{}: tag `{tag}`", patch.key);
+            }
+        }
+    }
+
+    /// AURA hands hosts the patches as they are written, in the same order.
+    #[test]
+    fn aura_gets_every_patch() {
+        let presets = factory_presets();
+        assert_eq!(presets.len(), PATCHES.len());
+        for (preset, patch) in presets.iter().zip(&PATCHES) {
+            assert_eq!((preset.key, preset.name), (patch.key, patch.name));
+            assert!(
+                matches!(preset.state, FactoryPresetState::Values(values) if std::ptr::eq(values, patch.values)),
+                "{}",
+                patch.key
+            );
+        }
+    }
+
+    /// Each preset sets every keyed parameter once, and nothing else: not
+    /// Level, and no ID the plugin does not have.
+    #[test]
+    fn every_preset_sets_every_keyed_parameter_once_and_not_level() {
+        let mut keyed: Vec<u32> = PARAM_KEYS.iter().map(|(id, _)| *id).collect();
+        keyed.sort_unstable();
+        for patch in &PATCHES {
+            let mut ids: Vec<u32> = patch.values.iter().map(|(id, _)| *id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, keyed, "{}", patch.key);
+        }
+    }
+
+    /// Each value is within its parameter's range, a whole choice where the
+    /// parameter is a choice, and loads exactly as written. Level stays where
+    /// it was.
+    #[test]
+    fn every_value_loads_as_written_and_level_stays() {
+        for patch in &PATCHES {
+            let params = StratumParams::default();
+            params.set_plain(1000, 0.3);
+            let preset = factory_presets().iter().find(|preset| preset.key == patch.key).expect("listed");
+            assert!(apply_factory_preset(&params, preset), "{}", patch.key);
+            for &(id, value) in patch.values {
+                assert!(value.is_finite(), "{}: param {id} is {value}", patch.key);
+                if matches!(
+                    id,
+                    OSC_A_WAVETABLE
+                        | OSC_B_WAVETABLE
+                        | OSC_A_WARP_MODE
+                        | OSC_B_WARP_MODE
+                        | FILT1_TYPE
+                        | GRAN_A_MODE
+                        | GRAN_B_MODE
+                        | GRAN_A_SOURCE
+                        | GRAN_B_SOURCE
+                        | GRAN_A_WINDOW
+                        | GRAN_B_WINDOW
+                        | GRAN_A_FREEZE
+                        | GRAN_B_FREEZE
+                ) {
+                    assert_eq!(value.fract(), 0.0, "{}: param {id} is {value}, not a choice", patch.key);
+                }
+                let got = params.get_plain(id).expect("a parameter the plugin has");
+                assert!(
+                    (got - value).abs() <= 1e-9 * value.abs().max(1.0),
+                    "{}: param {id} loads as {got}, not {value}",
+                    patch.key
+                );
+            }
+            assert_eq!(params.get_plain(1000), Some(0.3), "{} moved Level", patch.key);
+        }
+    }
+
+    /// The table and filter type a preset is written with are the ones the
+    /// host shows: `table` and `response` give each choice's index.
+    #[test]
+    fn choices_load_by_name() {
+        fn shown(key: &str, id: u32) -> String {
+            let patch = PATCHES.iter().find(|patch| patch.key == key).expect("a preset");
+            let value = patch.values.iter().find(|(i, _)| *i == id).map(|(_, v)| *v).expect("a value");
+            StratumParams::default().format_value(id, value).unwrap_or_default()
+        }
+        assert_eq!(shown("round-sub-bass", OSC_A_WAVETABLE), "Sine to Square");
+        assert_eq!(shown("drawbar-organ", OSC_A_WAVETABLE), "Organ Bars");
+        assert_eq!(shown("drawbar-organ", OSC_B_WAVETABLE), "Octave Ladder");
+        assert_eq!(shown("breathy-flute", OSC_A_WAVETABLE), "Noise to Tone");
+        assert_eq!(shown("glass-bell-keys", OSC_B_WAVETABLE), "Glass Harmonics");
+        assert_eq!(shown("breathy-flute", FILT1_TYPE), "Low Pass");
+        assert_eq!(shown("frame-spray-shimmer", GRAN_A_MODE), "Granular");
+        assert_eq!(shown("frame-spray-shimmer", GRAN_B_MODE), "Wavetable");
+        assert_eq!(shown("frame-spray-shimmer", GRAN_A_SOURCE), "Wavetable");
+        assert_eq!(shown("frozen-vowel-cloud", GRAN_A_WINDOW), "Gaussian");
+        assert_eq!(shown("scattered-bell-grains", GRAN_B_WINDOW), "Percussive");
+        assert_eq!(shown("drifting-comb-texture", GRAN_A_WINDOW), "Tukey");
+        assert_eq!(shown("round-sub-bass", OSC_A_WARP_MODE), "Off");
+        assert_eq!(shown("drifting-comb-texture", OSC_B_WARP_MODE), "Off");
+        assert_eq!(warp(WarpMode::Quantize), 5.0);
+        assert_eq!(table(TableChoice::NoiseToTone), 15.0);
+        assert_eq!(response(FilterType::Notch), 3.0);
+        assert_eq!(mode(OscMode::Granular), 1.0);
+        assert_eq!(source(GrainSource::Sample), 1.0);
+        assert_eq!(window(Window::Percussive), 3.0);
+        assert_eq!((freeze(false), freeze(true)), (0.0, 1.0));
+    }
+
+    /// Every preset leaves both warps off, at their default amounts, so each
+    /// sounds as it did before there were warps.
+    #[test]
+    fn every_preset_leaves_both_warps_off() {
+        let fresh = StratumParams::default();
+        for patch in &PATCHES {
+            for id in [OSC_A_WARP_MODE, OSC_A_WARP_AMOUNT, OSC_B_WARP_MODE, OSC_B_WARP_AMOUNT] {
+                assert_eq!(Some(value(patch, id)), fresh.get_plain(id), "{}: param {id}", patch.key);
+            }
+            assert_eq!(value(patch, OSC_A_WARP_MODE), warp(WarpMode::Off), "{}", patch.key);
+            assert_eq!(value(patch, OSC_B_WARP_MODE), warp(WarpMode::Off), "{}", patch.key);
+        }
+    }
+
+    /// The first ten leave both slots wavetables, with every granular
+    /// setting at its default, as they did before there were granular
+    /// presets.
+    #[test]
+    fn the_first_ten_leave_both_slots_wavetables() {
+        let fresh = StratumParams::default();
+        for patch in &PATCHES[..WAVETABLE_PRESETS] {
+            for &(id, value) in patch.values.iter().filter(|(id, _)| (200..300).contains(id)) {
+                assert_eq!(Some(value), fresh.get_plain(id), "{}: param {id}", patch.key);
+            }
+        }
+    }
+
+    /// Each granular preset plays at least one slot as a grain cloud. Every
+    /// cloud reads its slot's wavetable, as no sample ships with the plugin,
+    /// sprays its grains across the table's frames, and asks for no more
+    /// grains at once than a note's pool holds, so none is held back and no
+    /// preset asks for more than the granular CPU budget times.
+    #[test]
+    fn the_granular_presets_spray_frames_of_their_wavetables() {
+        // Each slot's mode, grain source, size, density and frame spray.
+        let slots = [
+            (GRAN_A_MODE, GRAN_A_SOURCE, GRAN_A_SIZE_MS, GRAN_A_DENSITY, GRAN_A_FRAME_SPRAY),
+            (GRAN_B_MODE, GRAN_B_SOURCE, GRAN_B_SIZE_MS, GRAN_B_DENSITY, GRAN_B_FRAME_SPRAY),
+        ];
+        let pool = f64::from(u32::try_from(crate::granular::MAX_GRAINS).expect("a small pool"));
+        for patch in &PATCHES[WAVETABLE_PRESETS..] {
+            assert!(patch.tags.contains(&"granular"), "{} is not tagged granular", patch.key);
+            let mut clouds = 0;
+            for (mode_id, source_id, size_id, density_id, frame_spray_id) in slots {
+                if value(patch, mode_id) != mode(OscMode::Granular) {
+                    continue;
+                }
+                clouds += 1;
+                assert_eq!(value(patch, source_id), source(GrainSource::Wavetable), "{}", patch.key);
+                assert!(value(patch, frame_spray_id) > 0.0, "{}: no frame spray", patch.key);
+                let overlap = value(patch, density_id) * value(patch, size_id) / 1000.0;
+                assert!(overlap <= pool, "{}: {overlap} grains at once, past {pool}", patch.key);
+            }
+            assert!(clouds > 0, "{} plays no grains", patch.key);
+        }
+    }
+
+    /// Each preset plays a four-note chord that is heard, stays finite and
+    /// within full scale, and goes back to silence after the notes are let go.
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn every_preset_plays_and_lets_go() {
+        let keys = [48i16, 55, 60, 64];
+        // Half a second, so the slowest attack is half way up.
+        let held = 24_000u32;
+        let mut notes: Vec<NoteEvent> =
+            (0i32..).zip(keys).map(|(id, key)| NoteEvent::on(0, id, key, 1.0)).collect();
+        notes.extend((0i32..).zip(keys).map(|(id, key)| NoteEvent::off(held, id, key, 0.0)));
+        for patch in &PATCHES {
+            let params = StratumParams::default();
+            let preset = factory_presets().iter().find(|preset| preset.key == patch.key).expect("listed");
+            assert!(apply_factory_preset(&params, preset));
+            let release = params.amp_release.value();
+            let frames = held as usize + (f64::from(release) * SR) as usize + 4_800;
+            let played = render(&params, SR, 512, &notes, &[], frames);
+            assert_finite(&played.out, patch.key);
+            let peak = peak(&played.out);
+            assert!(peak > 0.005, "{}: peak {peak}, too quiet to hear", patch.key);
+            assert!(peak <= 1.0, "{}: peak {peak}, past full scale", patch.key);
+            assert_eq!(played.ends.len(), keys.len(), "{}: a note did not end", patch.key);
+            let tail = &played.out[0][frames - 2_400..];
+            assert!(tail.iter().all(|&s| s == 0.0), "{}: sound after the release", patch.key);
+        }
+    }
+
+    /// What a CLAP host sees, through the real entry point and extensions: one
+    /// preset provider whose "Factory" location lists every preset by name
+    /// and key, and `preset-load` loading each by its key.
+    #[cfg(feature = "clap")]
+    #[test]
+    fn a_clap_host_lists_and_loads_every_preset() {
+        use std::ffi::{c_char, CStr, CString};
+        use std::ptr;
+
+        use aura::clap::__clap_sys as clap_sys;
+        use clap_sys::ext::params::{clap_plugin_params, CLAP_EXT_PARAMS};
+        use clap_sys::ext::preset_load::{clap_plugin_preset_load, CLAP_EXT_PRESET_LOAD};
+        use clap_sys::factory::preset_discovery::{
+            clap_preset_discovery_factory, clap_preset_discovery_indexer, clap_preset_discovery_location,
+            clap_preset_discovery_location_kind, clap_preset_discovery_metadata_receiver,
+            clap_preset_discovery_provider,
+            CLAP_PRESET_DISCOVERY_FACTORY_ID, CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT,
+            CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN,
+        };
+        use clap_sys::universal_plugin_id::clap_universal_plugin_id;
+        use clap_sys::version::CLAP_VERSION;
+
+        use crate::test_support::hosted::HostedPlugin;
+
+        /// What the provider told the test indexer and receiver.
+        #[derive(Default)]
+        struct Seen {
+            locations: Vec<(String, clap_preset_discovery_location_kind, u32)>,
+            presets: Vec<(String, String)>,
+            plugin_ids: Vec<String>,
+            flags: Vec<u32>,
+        }
+
+        fn text(s: *const c_char) -> String {
+            if s.is_null() {
+                String::new()
+            } else {
+                // SAFETY: a non-null C string from the plugin, valid for the call.
+                unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
+            }
+        }
+
+        unsafe extern "C" fn declare_location(
+            indexer: *const clap_preset_discovery_indexer,
+            location: *const clap_preset_discovery_location,
+        ) -> bool {
+            // SAFETY: the indexer is the test's own, its data a live `Seen`.
+            let seen = unsafe { &mut *(*indexer).indexer_data.cast::<Seen>() };
+            // SAFETY: the plugin passes a valid location for the call.
+            let location = unsafe { &*location };
+            seen.locations.push((text(location.name), location.kind, location.flags));
+            true
+        }
+
+        unsafe extern "C" fn begin_preset(
+            receiver: *const clap_preset_discovery_metadata_receiver,
+            name: *const c_char,
+            load_key: *const c_char,
+        ) -> bool {
+            // SAFETY: the receiver is the test's own, its data a live `Seen`.
+            let seen = unsafe { &mut *(*receiver).receiver_data.cast::<Seen>() };
+            seen.presets.push((text(name), text(load_key)));
+            true
+        }
+
+        unsafe extern "C" fn add_plugin_id(
+            receiver: *const clap_preset_discovery_metadata_receiver,
+            plugin_id: *const clap_universal_plugin_id,
+        ) {
+            // SAFETY: as in `begin_preset`, and the id is valid for the call.
+            let seen = unsafe { &mut *(*receiver).receiver_data.cast::<Seen>() };
+            let id = unsafe { &*plugin_id };
+            seen.plugin_ids.push(format!("{}:{}", text(id.abi), text(id.id)));
+        }
+
+        unsafe extern "C" fn set_flags(receiver: *const clap_preset_discovery_metadata_receiver, flags: u32) {
+            // SAFETY: as in `begin_preset`.
+            let seen = unsafe { &mut *(*receiver).receiver_data.cast::<Seen>() };
+            seen.flags.push(flags);
+        }
+
+        // Discovery, with no plugin instance, as a host's indexer does it.
+        let mut seen = Seen::default();
+        let name = CString::new("stratum test").unwrap();
+        let empty = CString::new("").unwrap();
+        let indexer = clap_preset_discovery_indexer {
+            clap_version: CLAP_VERSION,
+            name: name.as_ptr(),
+            vendor: empty.as_ptr(),
+            url: empty.as_ptr(),
+            version: empty.as_ptr(),
+            indexer_data: ptr::from_mut(&mut seen).cast(),
+            declare_filetype: None,
+            declare_location: Some(declare_location),
+            declare_soundpack: None,
+            get_extension: None,
+        };
+        let _instance = HostedPlugin::new(); // initialises the entry
+        // SAFETY: CLAP calls in host order, every pointer checked before use;
+        // the indexer and receiver outlive the provider, destroyed at the end.
+        unsafe {
+            let get_factory = crate::clap_entry.get_factory.expect("get_factory");
+            let factory =
+                get_factory(CLAP_PRESET_DISCOVERY_FACTORY_ID.as_ptr()).cast::<clap_preset_discovery_factory>();
+            assert!(!factory.is_null(), "no preset-discovery factory");
+            assert_eq!(((*factory).count.expect("count"))(factory), 1);
+            let desc = ((*factory).get_descriptor.expect("get_descriptor"))(factory, 0);
+            assert!(!desc.is_null(), "no provider descriptor");
+            assert_eq!(text((*desc).id), "net.clisten4.stratum.presets");
+            let provider: *const clap_preset_discovery_provider =
+                ((*factory).create.expect("create"))(factory, &raw const indexer, (*desc).id);
+            assert!(!provider.is_null(), "no provider");
+            assert!(((*provider).init.expect("init"))(provider), "provider init failed");
+
+            let receiver = clap_preset_discovery_metadata_receiver {
+                receiver_data: ptr::from_mut(&mut seen).cast(),
+                on_error: None,
+                begin_preset: Some(begin_preset),
+                add_plugin_id: Some(add_plugin_id),
+                set_soundpack_id: None,
+                set_flags: Some(set_flags),
+                add_creator: None,
+                set_description: None,
+                set_timestamps: None,
+                add_feature: None,
+                add_extra_info: None,
+            };
+            let get_metadata = (*provider).get_metadata.expect("get_metadata");
+            assert!(get_metadata(provider, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, ptr::null(), &raw const receiver));
+            ((*provider).destroy.expect("destroy"))(provider);
+        }
+        assert_eq!(
+            seen.locations,
+            [("Factory".to_owned(), CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT)]
+        );
+        let listed: Vec<(String, String)> =
+            PATCHES.iter().map(|patch| (patch.name.to_owned(), patch.key.to_owned())).collect();
+        assert_eq!(seen.presets, listed);
+        assert!(seen.plugin_ids.iter().all(|id| id == "clap:net.clisten4.stratum"));
+        assert_eq!(seen.plugin_ids.len(), PATCHES.len());
+        assert!(seen.flags.iter().all(|&flags| flags == CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT));
+
+        // Loading, into a plugin instance, by each key in turn.
+        let host = HostedPlugin::new();
+        let load: &clap_plugin_preset_load = host.extension(CLAP_EXT_PRESET_LOAD).expect("clap.preset-load");
+        let params: &clap_plugin_params = host.extension(CLAP_EXT_PARAMS).expect("clap.params");
+        for patch in &PATCHES {
+            let key = CString::new(patch.key).unwrap();
+            // SAFETY: a live plugin's own extensions, with valid pointers.
+            unsafe {
+                let from_location = load.from_location.expect("from_location");
+                assert!(
+                    from_location(host.plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, ptr::null(), key.as_ptr()),
+                    "{} did not load",
+                    patch.key
+                );
+                let get_value = params.get_value.expect("get_value");
+                for &(id, value) in patch.values {
+                    let mut got = f64::NAN;
+                    assert!(get_value(host.plugin, id, &mut got), "{}: param {id}", patch.key);
+                    assert!(
+                        (got - value).abs() <= 1e-9 * value.abs().max(1.0),
+                        "{}: param {id} is {got}, not {value}",
+                        patch.key
+                    );
+                }
+            }
+        }
+        let unknown = CString::new("no-such-preset").unwrap();
+        // SAFETY: as above.
+        let loaded = unsafe {
+            let from_location = load.from_location.expect("from_location");
+            from_location(host.plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, ptr::null(), unknown.as_ptr())
+        };
+        assert!(!loaded, "an unknown key loaded");
+    }
+}

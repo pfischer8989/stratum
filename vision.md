@@ -1,0 +1,102 @@
+# Stratum — Vision
+
+> Agents: read this before every change. If a change doesn't serve the purpose below, or crosses a line under "Escalate to Paul", stop and escalate instead of shipping it.
+
+## Purpose
+
+Stratum is Paul's **polyphonic wavetable and granular synth**. It is an instrument, built as a CLAP plugin on [AURA](https://github.com/LX-Audiolabs/aura) with a Slint UI. Paul plays it from MIDI in a DAW.
+
+A wavetable frame and a grain are two kinds of the same thing: a slice of sound. Each of the two oscillator slots is a wavetable or a granular source. A granular source reads a sample or the wavetable itself, with a frame spray that scatters its grains across the frames. Later, a describe-a-sound AI feature turns a text description into a validated parameter patch.
+
+It is a personal instrument. Its sound is Paul's call.
+
+The work is carried out as small PRs, in the phases of [docs/stratum-plan.md](docs/stratum-plan.md).
+
+**Today:** Phase 1 (the wavetable MVP) has begun. Each of 16 voices mixes two wavetable oscillators (Osc A and Osc B, with 16 factory tables), a sine sub an octave down and white noise, then shapes the mix with filter 1 (a state-variable filter with drive) and an ADSR amp envelope; Osc B, the sub and the noise start turned off. The faceplate drives all of these parameters, shows the chosen tables and filter 1's response on its screens, and meters the output. Ten wavetable factory presets, a starter set for Paul to replace, set them up from the host's preset browser. Voice stealing works: with all 16 voices in use, a new note takes over a released voice if there is one, or else the oldest held note. Paul signed off the faceplate mockup by merging its pull request on Dec 10, 2026. The controls that have a parameter are wired to it; the rest are placeholders for later phases. Phase 2 (granular) has begun: Osc A and Osc B can each play its wavetable as a cloud of grains, set by parameters in the granular block (IDs 200 to 299), which the faceplate's WAVETABLE and GRANULAR keys and its GRAIN section drive, bar each slot's Frame Spray and Pitch Scatter, which have no knob yet; the GRAIN section's screen shows the grains playing; both start in wavetable mode, so every earlier sound is unchanged. Five more factory presets, also a starter set for Paul to replace, play granular clouds from the wavetables with frame spray. Each slot's grains can read a WAV sample loaded into it instead, decoded on a worker thread and swapped in without glitching the notes playing; the faceplate's LOAD key loads one, through the system's own file chooser. A project saves the samples its slots hold and reloads with them. A state loaded while the plugin is active (a host's preset or A/B switch, an undo of plugin state, or a host that restores a project after activating the plugin) brings its sample in within a frame while the faceplate is open; with the faceplate closed, the old sample keeps playing until the host next activates the plugin, because AURA 1e7a78a gives the plugin no hook after a state load, and closing that gap fully needs an AURA change. Phase 3 has begun with warps: each wavetable oscillator can bend the way it reads its cycle, Off, Bend, Sync, Formant, FM (phase modulation by the other oscillator's plain wave) or Quantize, each with one amount (`src/warp.rs`). Both start off, so every earlier sound is unchanged; grains ignore the warp, and the faceplate's WARP controls are not wired to it yet.
+
+The planned signal flow: MIDI notes → voice allocator (16 voices) → per voice [Osc A and Osc B (each wavetable or granular), sub and noise → mix → filter 1 → filter 2 → amp envelope and pan] → effects (reverb and delay only) → master out. Modulation sources (3 envelopes, 3 LFOs, random, velocity, key, wheel, macros) are routed by a 16-slot matrix.
+
+## Inspiration, not imitation
+
+- **Vital (by Matt Tytel, GPLv3) is a reference only**, for features and UX ideas. No Vital code, presets, wavetables or names are copied, and its web services (vital.audio and its subdomains) are never called.
+- **No third-party trademarks or product names** in the plugin name, the UI, preset names, or docs outside a clearly labelled Inspiration section. This section is that section. `docs/stratum-plan.md` is a verbatim copy of Paul's approved plan and names its references as written.
+- **Everything is written fresh** from public, textbook techniques.
+
+## Principles
+
+- **The sound is Paul's.** Agents never change how Stratum sounds or responds unless Paul asked for that change. Tests can prove a change is safe; only Paul's ears can prove it sounds right.
+- **Saved projects keep working.** These are a contract with every saved project and automation lane:
+  - parameter IDs, names, ranges, defaults, units and the order of choice lists;
+  - the plugin's identity (see "Identity").
+
+  They don't change without Paul's say. **A retired parameter ID is never reused.** Each parameter also has a stable text key, for the AI schema.
+- **Real-time safe audio thread.** No allocation, locks, blocking I/O, logging or network in `process`. Output is always finite (no NaN or inf) and bounded. Size buffers in `init`/`reset`, never in `process`. Some AURA helpers allocate: audit each one before using it, and write it fresh here when it does.
+- **Stay on AURA's happy path.** CLAP first, Slint UI only, AURA's `cargo aura` tooling. If AURA is the problem, escalate.
+- **Small and boring beats clever.** Few dependencies, pinned versions.
+- **Every change is tested.** CI builds the plugin, runs clippy and `cargo test`, and validates the built `.clap` on Linux and macOS. A behaviour change comes with a test for it.
+
+## Testing plan
+
+1. **Offline unit tests (CI, every PR).** `cargo test` with no audio device, DAW or network.
+   - **Inputs.** Notes and signals are generated in code and deterministic. There are no audio fixture files.
+   - **The instrument.**
+     - Without notes, the output is silent.
+     - A note-on produces sound, and a note-off releases it back to silence.
+     - Voice stealing works when more notes are held than there are voices.
+     - Notes starting, stopping and being stolen make no clicks.
+   - **The audio thread.**
+     - Output is finite and bounded across sample rates (44.1k–192k) and block sizes (1 to 4096).
+     - `process` makes no heap allocations; a counting allocator in the test asserts this.
+     - **CPU budgets.** CI times 16 voices playing every source through filter 1 at 48 kHz in a release build, and prints the share of one core they take. With both oscillator slots as wavetables, warped or not, the budget is **10 %**, and CI fails past 30 %. With both slots granular at their most grains (32 a note in each, 1024 in all) the budget is **75 %**, and CI fails past 100 %: more than a whole core cannot play in real time. CI's shared runners measured 5 to 9 % and 47 to 71 % (Dec 2026). So a dense cloud on all 16 voices takes about half to three quarters of a core; fewer voices or grains take less.
+   - **Plugin contract.**
+     - State round-trip via `aura-test`.
+     - A parameter-ID contract test: kept IDs keep their name, range, default, unit and choice order, IDs are never duplicated, and retired IDs stay absent.
+2. **Plugin validation (CI).** `clap-validator` runs headless on the built `.clap` on Linux and on both architectures of the universal macOS bundle. A check that can't run headless is skipped explicitly and listed, never silently.
+3. **Manual listening checks (Paul only).** Paul builds, installs and plays Stratum in his DAW. Agents never claim a listening check passed; they list what Paul should listen for in the PR.
+
+## In scope (now)
+
+- The Phase 0 scaffold: these docs, the crate and build setup, CI, a plain test tone, and tests.
+- The faceplate mockup, for Paul's sign-off: black and grey, metallic and futuristic, with red LED highlights.
+
+The roadmap is in `docs/stratum-plan.md`: Phase 1 wavetable MVP, Phase 2 granular and samples, Phase 3 mod matrix, warps, and reverb plus delay, Phase 4 AI describe-a-sound, Phase 5 polish. Each later phase gets its own brief from Paul.
+
+## Out of scope
+
+- MPE, AU and VST3. The off-by-default `vst3` and `lv2` Cargo features mirror Spaces and stay unbuilt and unvalidated.
+- Effects beyond reverb and delay.
+- The repo is public. Releases, tags, announcements and making other repos public still escalate to Paul.
+
+## Shipping rules (autonomous)
+
+- Agents work on `fm/` branches and open PRs; they do not push to `main`.
+- A PR may auto-merge when CI is green, the no-mistakes gate and review pass, and nothing under "Escalate to Paul" applies.
+- **Merging is not releasing.** Paul builds, installs and plays Stratum himself. Agents never install the plugin or touch his DAW or machines.
+- Agents read Paul's other repos only as references and never edit them. Files mirrored from Spaces are copied here.
+
+## Escalate to Paul (never auto-merge)
+
+- **ANY faceplate, look or character change:** colours, layout, texture, fonts, knob and LED style, the red-LED black-and-grey metallic direction, the mockup itself. Paul signs off every look change.
+- **Sound or algorithm changes Paul didn't explicitly ask for**, including tuning defaults and ranges.
+- **Anything that could break saved projects:**
+  - parameter IDs, names, ranges, defaults, units or choice order;
+  - reusing a retired ID;
+  - changes to `bundle_id`, `clap_id`, names, category, vendor or bus layouts.
+- **New dependencies** beyond small, well-known crates. Sample loading's WAV reader and file dialog, wavetable import, an HTTP client, a JSON schema crate and any FFT crate are each a new dependency that needs Paul's yes first.
+- **ANY network code:** the AI API call, the companion helper, telemetry, update checks. Phase 0 has none, and nothing touching the network may be added without Paul's approval of the design. No network on the audio thread, ever. API keys never go in the repo, a project, a preset or plugin state.
+- **Public:** The repo is public. Releases, tags, announcements and making other repos public still escalate to Paul. So do running the release workflow for a release, publishing artifacts outside CI, and sharing the plugin binaries.
+- AURA or Slint version bumps, switching framework or format, or adding AU, VST3 or MPE.
+- Changes to how the plugin is built or installed (`Cargo.toml` dependency sources, `aura.toml`, `agal.toml`, `build.rs`) beyond what CI needs or the plan lists.
+- License changes, Apple Developer ID signing and notarization.
+- **Adding latency** Paul hasn't agreed to. Instruments report latency 0 unless Paul says otherwise.
+- A change that conflicts with this vision, or an agent that's stuck.
+
+## Identity
+
+The plugin's identity. It is part of the saved-project contract above and changes only with Paul's say.
+
+- Plugin name "Stratum"; the installed bundle is `Stratum.clap`.
+- `clap_id` `net.clisten4.stratum`. The macOS bundle's `CFBundleIdentifier` is the same string.
+- `bundle_id` and crate name `stratum-aura`.
+- Vendor "cListen4" (`aura.toml` vendor id `clisten4`).
+- Category Instrument; a note input port (MIDI notes), stereo audio out and no audio input.

@@ -1,0 +1,1116 @@
+// Stratum faceplate: a black and grey machined instrument panel lit by red
+// LEDs. The layout follows the wireframe in docs/stratum-plan.md.
+//
+// The controls that have a parameter drive it (the properties on AppWindow
+// below): Osc A and Osc B Table, Mode, Position and Level, SUB and NOISE, the
+// GRAIN section's keys, knobs and FREEZE, filter 1's type keys, Cutoff, Res
+// and Drive, ENV 1's knobs (the amp envelope) and the master Level. The
+// editor glue in src/editor.rs keeps them in step with the host. It also
+// draws the oscillator screens from the factory tables, the grain screen from
+// the grains playing, and drives the MASTER meter from the output; filter 1's
+// screen draws its own response. Every other knob, key and screen is a
+// placeholder for a later phase: it moves, but it is wired to nothing and
+// forgotten when the editor closes. The placeholder screens, and the
+// oscillator and grain screens until the editor draws them, show the stand-in
+// pictures in placeholder.slint.
+import {
+    BigKey, Control, Dial, Emblem, Engraved, Keys, Knob, Ladder, Led, LedText, MakerMark, PushKey,
+    Readout, SampleLoad, Screen, Section, Stepper, StratumTheme, WideKnob, Wordmark
+} from "widgets.slint";
+import { Grain, Placeholder } from "placeholder.slint";
+
+// For src/editor.rs.
+export { Control, Gestures, SampleLoad } from "widgets.slint";
+export { Grain } from "placeholder.slint";
+
+import "NotoSans-Regular.ttf";
+import "NotoSans-Bold.ttf";
+
+// A lit trace: a soft bloom, the LED line and its hot core. The commands are
+// in a viewbox of the trace's own size, unless it is given another.
+component Trace inherits Rectangle {
+    in property <string> commands;
+    in property <bool> bloom: true;
+    in property <float> view-width: root.width / 1px;
+    in property <float> view-height: root.height / 1px;
+
+    for stroke in [
+        { ink: StratumTheme.led-bloom, w: 6px },
+        { ink: StratumTheme.led, w: 1.8px },
+        { ink: StratumTheme.led-hot, w: 0.7px }
+    ]: Path {
+        x: -stroke.w / 2;
+        y: -stroke.w / 2;
+        width: parent.width + stroke.w;
+        height: parent.height + stroke.w;
+        viewbox-x: 0; viewbox-y: 0;
+        viewbox-width: root.view-width;
+        viewbox-height: root.view-height;
+        stroke: stroke.ink;
+        stroke-width: stroke.w;
+        stroke-line-join: round;
+        commands: root.commands;
+    }
+}
+
+// Oscillator A or B: its table stepper and wavetable screen, a level knob
+// beside the screen for the sub or the noise, and four large knobs.
+component Oscillator inherits Section {
+    // The factory tables' names, in the order the stepper steps through them.
+    in property <[string]> table-names;
+    in-out property <int> table: 0;
+    // The table as a stack of frames, the first frame first, each frame's
+    // outline over a skirt, and the wave at the position as a trace. The
+    // paths are in a 504 x 98 viewbox. With no trace, the screen lights the
+    // frame in the stack nearest the position.
+    in property <[string]> lines;
+    in property <[string]> skirts;
+    in property <string> trace: "";
+    // How many frames the table has.
+    in property <int> frames: 49;
+    in property <[string]> warps: ["OFF", "BEND", "SYNC", "FORMANT", "FM", "QUANTIZE"];
+    in-out property <int> mode: 0;
+    in-out property <float> position: 0.35;
+    in-out property <float> warp: 0.2;
+    in-out property <int> warp-mode: 1;
+    in-out property <float> unison: 0.43;
+    in-out property <float> level: 0.8;
+    // The knob beside the screen.
+    in property <string> side-label;
+    in-out property <float> side-level: 0;
+    // The parameters Table, the mode keys, Position, Level and the side knob
+    // drive; Warp and Unison are placeholders.
+    in property <Control> table-param: Control.unwired;
+    in property <Control> mode-param: Control.unwired;
+    in property <Control> position-param: Control.unwired;
+    in property <Control> level-param: Control.unwired;
+    in property <Control> side-param: Control.unwired;
+
+    // The frame in the stack the Position knob points at.
+    property <int> last: root.lines.length - 1;
+    property <int> frame: round(root.position * root.last);
+    property <int> voices: 1 + round(root.unison * 7);
+
+    width: 528px;
+    height: 196px;
+    led: true;
+
+    Engraved {
+        x: picker.x - self.width - 6px;
+        y: 5px;
+        width: 40px;
+        height: 15px;
+        text: "TABLE";
+        ink: StratumTheme.ink-dim;
+        horizontal-alignment: right;
+    }
+    picker := Stepper {
+        x: modes.x - self.width - 12px;
+        y: 5px;
+        count: root.table-names.length;
+        current <=> root.table;
+        param: root.table-param;
+    }
+
+    // Whether the slot plays its table as a wavetable oscillator or as the
+    // GRAIN section's cloud of grains.
+    modes := Keys {
+        x: parent.width - self.width - 13px;
+        y: 5px;
+        key: 72px;
+        names: ["WAVETABLE", "GRANULAR"];
+        current <=> root.mode;
+        param: root.mode-param;
+    }
+
+    Screen {
+        x: 12px;
+        y: 30px;
+        width: 436px;
+        height: 98px;
+        columns: 12;
+        rows: 4;
+
+        // The frames, furthest first, each hiding what is behind it.
+        for i in root.lines.length: Rectangle {
+            property <int> n: root.last - i;
+            Path {
+                width: 100%;
+                height: 100%;
+                viewbox-x: 0; viewbox-y: 0;
+                viewbox-width: 504; viewbox-height: 98;
+                fill: #0c0303d8;
+                commands: root.skirts[n];
+            }
+            Path {
+                x: -1px / 2;
+                y: -1px / 2;
+                width: parent.width + 1px;
+                height: parent.height + 1px;
+                viewbox-x: 0; viewbox-y: 0;
+                viewbox-width: 504; viewbox-height: 98;
+                stroke: n == root.frame ? StratumTheme.led : StratumTheme.led.with-alpha(0.72 - 0.52 * n / root.last);
+                stroke-width: 1px;
+                stroke-line-join: round;
+                commands: root.lines[n];
+            }
+        }
+        Trace {
+            width: parent.width;
+            height: parent.height;
+            view-width: 504;
+            view-height: 98;
+            commands: root.trace != "" ? root.trace : root.lines[root.frame];
+        }
+
+        LedText { x: 10px; y: 5px; height: 14px; text: root.table-names[root.table]; }
+        LedText {
+            x: parent.width - self.width - 10px;
+            y: 5px;
+            height: 14px;
+            text: "FRAME " + (1 + round(root.position * (root.frames - 1))) + "/" + root.frames;
+        }
+        LedText { x: parent.width - 80px; y: 79px; height: 14px; text: "3D"; }
+        LedText { x: parent.width - 60px; y: 79px; height: 14px; text: "2D"; color: StratumTheme.led-dim; }
+        LedText { x: parent.width - 40px; y: 79px; height: 14px; text: "SPEC"; color: StratumTheme.led-dim; }
+    }
+
+    Knob {
+        x: 456px;
+        y: 41px;
+        width: 60px;
+        dial: 46px;
+        label: root.side-label;
+        value <=> root.side-level;
+        param: root.side-param;
+    }
+
+    WideKnob {
+        x: 16px;
+        y: 133px;
+        label: "POSITION";
+        value <=> root.position;
+        param: root.position-param;
+        value-text: round(root.position * 100) + "%";
+        Ladder { y: 2px; height: 5px; segments: 14; lit: root.position; }
+    }
+    WideKnob {
+        x: 143px;
+        y: 133px;
+        label: "WARP";
+        value <=> root.warp;
+        value-text: round(root.warp * 100) + "%";
+        Engraved {
+            y: -2px;
+            height: 13px;
+            text: root.warps[root.warp-mode];
+            ink: StratumTheme.ink-dim;
+        }
+    }
+    WideKnob {
+        x: 270px;
+        y: 133px;
+        label: "UNISON";
+        value <=> root.unison;
+        value-text: root.voices + (root.voices == 1 ? " VOICE" : " VOICES");
+        Ladder { y: 2px; height: 5px; segments: 8; lit: root.voices / 8; }
+    }
+    WideKnob {
+        x: 397px;
+        y: 133px;
+        label: "LEVEL";
+        value <=> root.level;
+        param: root.level-param;
+        value-text: round(root.level * 100) + "%";
+        Ladder { y: 2px; height: 5px; segments: 14; lit: root.level; }
+    }
+}
+
+// The granular engine: the grain cloud, its knobs and FREEZE, for the slot
+// the OSC A and OSC B keys pick. The knobs and keys drive that slot's
+// parameters; the editor shows that slot's values on them.
+//
+// The screen shows what the slot's grains read, left to right: a wavetable
+// as one long read through its frames, or a sample's level. Over it, the
+// grains sounding now, each a bell at its place in the source as bright as
+// its window, the read head, and the band either side of it that spray
+// scatters grains over. Until the editor draws them, it shows the stand-in
+// pictures.
+component Granular inherits Section {
+    // 0 for Osc A, 1 for Osc B.
+    in-out property <int> slot: 1;
+    // Whether the slot is in granular mode: the section's LED.
+    in property <bool> granular: true;
+    // The slot's Grain Source, 0 for its table and 1 for its sample, and its
+    // knobs' positions, 0 to 1.
+    in-out property <int> source: 0;
+    in-out property <float> size: 0.36;
+    in-out property <float> density: 0.56;
+    in-out property <float> grain-position: 0.46;
+    in-out property <float> spray: 0.35;
+    in-out property <float> pitch: 0.64;
+    in-out property <float> window: 0;
+    in-out property <bool> frozen: false;
+    // What the screen draws, in a 246 x 170 viewbox: the source, and the
+    // grains sounding.
+    in property <string> wave: Placeholder.source-wave;
+    in property <[Grain]> grains: Placeholder.grains;
+    // The read head, 0 to 1 across the source, or below 0 to show it at
+    // the position instead; the share of the source spray scatters grains
+    // over; how many grains sound; what they read; and a line under it all.
+    in property <float> head: -1;
+    in property <float> spread: 0.3043;
+    in property <int> count: 32;
+    in property <string> source-name: "VOWELS";
+    in property <string> note: "";
+    property <length> cursor: 8px + (cloud.width - 16px) * (root.head >= 0 ? root.head : root.grain-position);
+
+    width: 528px;
+    height: 212px;
+    title: "GRAIN";
+    led: true;
+    lit: root.granular;
+
+    Engraved {
+        x: sources.x - self.width - 6px;
+        y: 5px;
+        width: 50px;
+        height: 15px;
+        text: "SOURCE";
+        ink: StratumTheme.ink-dim;
+        horizontal-alignment: right;
+    }
+    sources := Keys {
+        x: load.x - self.width - 6px;
+        y: 5px;
+        key: 48px;
+        names: ["TABLE", "SAMPLE"];
+        current <=> root.source;
+        param: root.slot == 0 ? Control.grain-a-source : Control.grain-b-source;
+    }
+    load := PushKey {
+        x: slots.x - self.width - 12px;
+        y: 5px;
+        width: 40px;
+        text: "LOAD";
+        clicked => { SampleLoad.load(root.slot); }
+    }
+    slots := Keys {
+        x: parent.width - self.width - 13px;
+        y: 5px;
+        key: 48px;
+        names: ["OSC A", "OSC B"];
+        current <=> root.slot;
+    }
+
+    cloud := Screen {
+        x: 12px;
+        y: 30px;
+        width: 246px;
+        height: 170px;
+        columns: 8;
+        rows: 6;
+
+        // The sound the grains read.
+        Path {
+            x: -0.8px / 2;
+            y: -0.8px / 2;
+            width: parent.width + 0.8px;
+            height: parent.height + 0.8px;
+            viewbox-x: 0; viewbox-y: 0;
+            viewbox-width: 246; viewbox-height: 170;
+            fill: #ff2a2a20;
+            stroke: #ff2a2a48;
+            stroke-width: 0.8px;
+            commands: root.wave;
+        }
+
+        // Spray: how far from the read position grains may start.
+        Rectangle {
+            x: root.cursor - self.width / 2;
+            width: 16px + root.spread * (cloud.width - 16px);
+            height: 100%;
+            background: @linear-gradient(90deg, #ff2a2a00 0%, #ff2a2a22 50%, #ff2a2a00 100%);
+        }
+
+        for grain in root.grains: Rectangle {
+            Path {
+                x: -1.2px / 2;
+                y: -1.2px / 2;
+                width: parent.width + 1.2px;
+                height: parent.height + 1.2px;
+                viewbox-x: 0; viewbox-y: 0;
+                viewbox-width: 246; viewbox-height: 170;
+                fill: StratumTheme.led.with-alpha(0.18 * grain.level);
+                stroke: StratumTheme.led.with-alpha(grain.level);
+                stroke-width: 1.2px;
+                commands: grain.bell;
+            }
+            Rectangle {
+                x: grain.x * 1px - 1px;
+                y: grain.y * 1px - 1px;
+                width: 2px;
+                height: 2px;
+                border-radius: 1px;
+                background: StratumTheme.led-hot.with-alpha(grain.level);
+            }
+        }
+
+        // The read position.
+        Rectangle {
+            x: root.cursor - 3px;
+            width: 7px;
+            height: 100%;
+            background: StratumTheme.led-bloom;
+        }
+        Rectangle {
+            x: root.cursor;
+            width: 1px;
+            height: 100%;
+            background: StratumTheme.led-hot;
+        }
+
+        LedText { x: 10px; y: 6px; height: 14px; text: root.source-name; }
+        LedText {
+            x: parent.width - self.width - 10px;
+            y: 6px;
+            height: 14px;
+            text: root.frozen ? "FROZEN" : root.count + (root.count == 1 ? " GRAIN" : " GRAINS");
+        }
+        LedText { x: 10px; y: parent.height - 20px; height: 14px; text: root.note; color: StratumTheme.led-dim; }
+    }
+
+    Knob {
+        x: 272px; y: 34px; width: 60px;
+        dial: 46px;
+        label: "SIZE";
+        value <=> root.size;
+        param: root.slot == 0 ? Control.grain-a-size : Control.grain-b-size;
+        value-text: round(5 * pow(100, self.value)) + " ms";
+    }
+    Knob {
+        x: 334px; y: 34px; width: 60px;
+        dial: 46px;
+        label: "DENSITY";
+        value <=> root.density;
+        param: root.slot == 0 ? Control.grain-a-density : Control.grain-b-density;
+        value-text: round(pow(200, self.value)) + "/s";
+    }
+    Knob {
+        x: 396px; y: 34px; width: 60px;
+        dial: 46px;
+        label: "POS";
+        value <=> root.grain-position;
+        param: root.slot == 0 ? Control.grain-a-position : Control.grain-b-position;
+    }
+    Knob {
+        x: 458px; y: 34px; width: 60px;
+        dial: 46px;
+        label: "SPRAY";
+        value <=> root.spray;
+        param: root.slot == 0 ? Control.grain-a-spray : Control.grain-b-spray;
+    }
+    Knob {
+        x: 272px; y: 122px; width: 60px;
+        dial: 46px;
+        label: "PITCH";
+        bipolar: true;
+        value <=> root.pitch;
+        param: root.slot == 0 ? Control.grain-a-pitch : Control.grain-b-pitch;
+        value-text: (self.value > 0.51 ? "+" : "") + round(self.value * 48 - 24) + " st";
+    }
+    Knob {
+        x: 334px; y: 122px; width: 60px;
+        dial: 46px;
+        label: "WINDOW";
+        property <[string]> shapes: ["HANN", "GAUSS", "TUKEY", "PERC"];
+        value <=> root.window;
+        param: root.slot == 0 ? Control.grain-a-window : Control.grain-b-window;
+        value-text: self.shapes[round(self.value * 3)];
+    }
+    BigKey {
+        x: 408px;
+        y: 130px;
+        width: 102px;
+        height: 54px;
+        text: "FREEZE";
+        on <=> root.frozen;
+        param: root.slot == 0 ? Control.grain-a-freeze : Control.grain-b-freeze;
+    }
+}
+
+// Filter 1 or 2: the response curve and three knobs.
+//
+// The screen draws the filter's response from 20 Hz at the left to 20 kHz at
+// the right, 0 dB a little above the middle: the state-variable filter's
+// (src/filter.rs) low pass, high pass, band pass or notch at the cutoff, with
+// the resonance's Q, 0.71 at none to 20 at full. The points crowd round the
+// cutoff, so a sharp resonant peak or notch is drawn whole. Drive saturates
+// the filter's input, which leaves the response as it is: the trace glows
+// hotter with it instead.
+component Filter inherits Section {
+    in property <[string]> kinds;
+    in property <length> key: 26px;
+    in-out property <int> kind: 0;
+    in-out property <float> cutoff: 0.6;
+    in-out property <float> resonance: 0.3;
+    in-out property <float> drive: 0.1;
+    // Which response the screen draws, as filter 1's type keys pick them:
+    // low pass, high pass, band pass or notch.
+    in property <int> response: root.kind;
+    // The parameters the type keys and the knobs drive.
+    in property <Control> kind-param: Control.unwired;
+    in property <Control> cutoff-param: Control.unwired;
+    in property <Control> resonance-param: Control.unwired;
+    in property <Control> drive-param: Control.unwired;
+    property <float> hz: 20 * pow(1000, root.cutoff);
+    // The damping, 1 / Q.
+    property <float> damping: 1 / (0.70710678 * pow(20 / 0.70710678, clamp(root.resonance, 0, 1)));
+    // Where the cutoff is across the screen.
+    property <float> knee: 66 * clamp(root.cutoff, 0, 1);
+
+    // A point `offset` from the cutoff, kept on the screen.
+    pure function at(offset: float) -> float {
+        clamp(root.knee + offset, 0, 66)
+    }
+    // The response's gain at `w`, the frequency over the cutoff.
+    pure function gain(w: float) -> float {
+        (root.response == 1 ? w * w : root.response == 2 ? root.damping * w : root.response == 3 ? abs(1 - w * w) : 1)
+            / sqrt((1 - w * w) * (1 - w * w) + root.damping * root.damping * w * w)
+    }
+    // The height of the curve at `x` across the screen: 0 dB at 28, 0.75 a dB.
+    pure function height-at(x: float) -> float {
+        clamp(28 - 15 * log(max(root.gain(pow(1000, (x - root.knee) / 66)), 0.0001), 10), 2, 63)
+    }
+
+    width: 258px;
+    height: 102px;
+    led: true;
+
+    Keys {
+        x: parent.width - self.width - 13px;
+        y: 5px;
+        key: root.key;
+        names: root.kinds;
+        current <=> root.kind;
+        param: root.kind-param;
+    }
+
+    Screen {
+        x: 13px;
+        y: 32px;
+        width: 66px;
+        height: 60px;
+        columns: 4;
+        rows: 3;
+
+        for stroke in [
+            { ink: StratumTheme.led-bloom, w: 6px + 6px * clamp(root.drive, 0, 1) },
+            { ink: StratumTheme.led, w: 1.8px + 0.8px * clamp(root.drive, 0, 1) },
+            { ink: StratumTheme.led-hot, w: 0.7px }
+        ]: Path {
+            x: -stroke.w / 2;
+            y: -stroke.w / 2;
+            width: parent.width + stroke.w;
+            height: parent.height + stroke.w;
+            viewbox-x: 0; viewbox-y: 0;
+            viewbox-width: 66; viewbox-height: 60;
+            stroke: stroke.ink;
+            stroke-width: stroke.w;
+            stroke-line-join: round;
+            MoveTo { x: root.at(-70); y: root.height-at(root.at(-70)); }
+            LineTo { x: root.at(-58); y: root.height-at(root.at(-58)); }
+            LineTo { x: root.at(-45); y: root.height-at(root.at(-45)); }
+            LineTo { x: root.at(-34); y: root.height-at(root.at(-34)); }
+            LineTo { x: root.at(-25); y: root.height-at(root.at(-25)); }
+            LineTo { x: root.at(-18); y: root.height-at(root.at(-18)); }
+            LineTo { x: root.at(-13); y: root.height-at(root.at(-13)); }
+            LineTo { x: root.at(-9); y: root.height-at(root.at(-9)); }
+            LineTo { x: root.at(-6); y: root.height-at(root.at(-6)); }
+            LineTo { x: root.at(-4); y: root.height-at(root.at(-4)); }
+            LineTo { x: root.at(-2.5); y: root.height-at(root.at(-2.5)); }
+            LineTo { x: root.at(-1.5); y: root.height-at(root.at(-1.5)); }
+            LineTo { x: root.at(-1); y: root.height-at(root.at(-1)); }
+            LineTo { x: root.at(-0.5); y: root.height-at(root.at(-0.5)); }
+            LineTo { x: root.at(-0.25); y: root.height-at(root.at(-0.25)); }
+            LineTo { x: root.at(0); y: root.height-at(root.at(0)); }
+            LineTo { x: root.at(0.25); y: root.height-at(root.at(0.25)); }
+            LineTo { x: root.at(0.5); y: root.height-at(root.at(0.5)); }
+            LineTo { x: root.at(1); y: root.height-at(root.at(1)); }
+            LineTo { x: root.at(1.5); y: root.height-at(root.at(1.5)); }
+            LineTo { x: root.at(2.5); y: root.height-at(root.at(2.5)); }
+            LineTo { x: root.at(4); y: root.height-at(root.at(4)); }
+            LineTo { x: root.at(6); y: root.height-at(root.at(6)); }
+            LineTo { x: root.at(9); y: root.height-at(root.at(9)); }
+            LineTo { x: root.at(13); y: root.height-at(root.at(13)); }
+            LineTo { x: root.at(18); y: root.height-at(root.at(18)); }
+            LineTo { x: root.at(25); y: root.height-at(root.at(25)); }
+            LineTo { x: root.at(34); y: root.height-at(root.at(34)); }
+            LineTo { x: root.at(45); y: root.height-at(root.at(45)); }
+            LineTo { x: root.at(58); y: root.height-at(root.at(58)); }
+            LineTo { x: root.at(70); y: root.height-at(root.at(70)); }
+        }
+    }
+
+    Knob {
+        x: 88px; y: 28px;
+        label: "CUTOFF";
+        value <=> root.cutoff;
+        param: root.cutoff-param;
+        value-text: root.hz >= 1000 ? round(root.hz / 100) / 10 + "k" : round(root.hz) + "";
+    }
+    Knob { x: 142px; y: 28px; label: "RES"; value <=> root.resonance; param: root.resonance-param; }
+    Knob { x: 196px; y: 28px; label: "DRIVE"; value <=> root.drive; param: root.drive-param; }
+}
+
+// The three envelopes, one shown at a time. ENV 1 is the amp envelope, which
+// the knobs drive; ENV 2 and 3 come in a later phase, so their keys stay unlit.
+component Envelopes inherits Section {
+    in-out property <float> attack: 0.22;
+    in-out property <float> decay: 0.45;
+    in-out property <float> sustain: 0.6;
+    in-out property <float> release: 0.5;
+    property <float> top-x: 5 + 14 * root.attack;
+    property <float> mid-x: root.top-x + 6 + 14 * root.decay;
+    property <float> mid-y: 50 - 40 * root.sustain;
+    property <float> end-x: root.mid-x + 8 + 13 * root.release;
+
+    pure function time(v: float) -> string {
+        v < 0.6 ? round(pow(10000, v)) + "ms" : round(pow(10000, v) / 100) / 10 + "s"
+    }
+
+    width: 258px;
+    height: 102px;
+    title: "ENV";
+
+    Keys {
+        x: parent.width - self.width - 13px;
+        y: 5px;
+        key: 26px;
+        names: ["1", "2", "3"];
+        locked: true;
+    }
+
+    Screen {
+        x: 13px;
+        y: 32px;
+        width: 66px;
+        height: 60px;
+        columns: 4;
+        rows: 3;
+
+        for stroke in [
+            { ink: StratumTheme.led-bloom, w: 6px },
+            { ink: StratumTheme.led, w: 1.8px },
+            { ink: StratumTheme.led-hot, w: 0.7px }
+        ]: Path {
+            x: -stroke.w / 2;
+            y: -stroke.w / 2;
+            width: parent.width + stroke.w;
+            height: parent.height + stroke.w;
+            viewbox-x: 0; viewbox-y: 0;
+            viewbox-width: 66; viewbox-height: 60;
+            stroke: stroke.ink;
+            stroke-width: stroke.w;
+            stroke-line-join: round;
+            MoveTo { x: 4; y: 50; }
+            LineTo { x: root.top-x; y: 10; }
+            QuadraticTo {
+                control-x: root.top-x + 4; control-y: root.mid-y;
+                x: root.mid-x; y: root.mid-y;
+            }
+            LineTo { x: root.mid-x + 8; y: root.mid-y; }
+            QuadraticTo {
+                control-x: root.mid-x + 11; control-y: 50;
+                x: root.end-x; y: 50;
+            }
+            LineTo { x: 62; y: 50; }
+        }
+    }
+
+    Knob { x: 85px; y: 28px; width: 41px; dial: 38px; label: "ATK"; value <=> root.attack; param: Control.amp-attack; value-text: root.time(self.value); }
+    Knob { x: 126px; y: 28px; width: 41px; dial: 38px; label: "DEC"; value <=> root.decay; param: Control.amp-decay; value-text: root.time(self.value); }
+    Knob { x: 167px; y: 28px; width: 41px; dial: 38px; label: "SUS"; value <=> root.sustain; param: Control.amp-sustain; }
+    Knob { x: 208px; y: 28px; width: 41px; dial: 38px; label: "REL"; value <=> root.release; param: Control.amp-release; value-text: root.time(self.value); }
+}
+
+// The three LFOs, one shown at a time.
+component Lfos inherits Section {
+    width: 258px;
+    height: 102px;
+    title: "LFO";
+
+    select := Keys {
+        x: parent.width - self.width - 13px;
+        y: 5px;
+        key: 26px;
+        names: ["1", "2", "3"];
+    }
+
+    Screen {
+        x: 13px;
+        y: 32px;
+        width: 66px;
+        height: 60px;
+        columns: 4;
+        rows: 2;
+        Trace {
+            width: 66px;
+            height: 60px;
+            commands: Placeholder.lfo-shapes[select.current];
+        }
+    }
+
+    Knob {
+        x: 88px; y: 28px;
+        label: "RATE";
+        value: 0.42;
+        value-text: round(5 * pow(400, self.value)) / 100 + "Hz";
+    }
+    Knob { x: 142px; y: 28px; label: "DEPTH"; value: 0.5; }
+    Knob { x: 196px; y: 28px; label: "PHASE"; value: 0; value-text: round(self.value * 360) + "°"; }
+}
+
+// One slot of the mod matrix. An empty source is a free slot.
+component Slot inherits Rectangle {
+    in property <string> number;
+    in property <string> source;
+    in property <string> target;
+    in property <float> amount;
+    property <bool> used: root.source != "";
+
+    LedText { x: 8px; height: 100%; text: root.number; color: root.used ? StratumTheme.led-dim : #7d2a27; }
+    if !root.used: LedText { x: 30px; height: 100%; text: "— —"; color: #7d2a27; }
+    if root.used: Rectangle {
+        LedText { x: 30px; height: 100%; text: root.source; }
+        Path {
+            x: 75px;
+            y: (parent.height - 7px) / 2;
+            width: 8px;
+            height: 7px;
+            viewbox-x: 0; viewbox-y: 0;
+            viewbox-width: 8; viewbox-height: 7;
+            fill: StratumTheme.led-dim;
+            commands: "M 0 0 L 8 3.5 L 0 7 Z";
+        }
+        LedText { x: 92px; height: 100%; text: root.target; }
+        // Amount, out from the centre.
+        Rectangle {
+            x: 160px;
+            y: (parent.height - 4px) / 2;
+            width: 56px;
+            height: 4px;
+            background: StratumTheme.led-off;
+            Rectangle {
+                x: root.amount < 0 ? 28px + 28px * root.amount : 28px;
+                width: 28px * abs(root.amount);
+                background: StratumTheme.led;
+            }
+            Rectangle { x: 27.5px; y: -2px; width: 1px; height: 8px; background: StratumTheme.led-hot; }
+        }
+        LedText {
+            x: 220px;
+            width: 34px;
+            height: 100%;
+            text: (root.amount > 0 ? "+" : "") + round(root.amount * 100);
+            horizontal-alignment: right;
+        }
+    }
+}
+
+// The mod matrix: the sources (lit when a slot uses one), and all 16 slots.
+component Matrix inherits Section {
+    property <[bool]> used-sources: [false, true, false, true, true, false, true, true, true, false, true, true, false, false, false];
+
+    width: 1068px;
+    height: 90px;
+    title: "MOD MATRIX";
+
+    for name[i] in ["ENV 1", "ENV 2", "ENV 3", "LFO 1", "LFO 2", "LFO 3", "VEL", "KEY", "WHEEL", "TOUCH", "RAND", "M1", "M2", "M3", "M4"]: Rectangle {
+        x: 180px + i * 58.5px;
+        y: 5px;
+        width: 56px;
+        height: 15px;
+        border-radius: 7.5px;
+        background: #000000a0;
+        border-width: 1px;
+        border-color: #000000;
+        Led { x: 5px; y: 4px; width: 7px; height: 7px; on: root.used-sources[i]; }
+        Text {
+            x: 13px;
+            width: 40px;
+            height: 100%;
+            text: name;
+            font-size: 9px;
+            font-weight: 700;
+            color: StratumTheme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    Screen {
+        x: 12px;
+        y: 29px;
+        width: 1044px;
+        height: 53px;
+        columns: 4;
+
+        for slot[i] in [
+            { source: "LFO 1", target: "A POSITION", amount: 0.25 },
+            { source: "ENV 2", target: "F1 CUTOFF", amount: 0.4 },
+            { source: "VEL", target: "F1 CUTOFF", amount: 0.3 },
+            { source: "LFO 2", target: "SPRAY", amount: 0.18 },
+            { source: "WHEEL", target: "B WARP", amount: 0.6 },
+            { source: "KEY", target: "F2 CUTOFF", amount: -0.35 },
+            { source: "M1", target: "DENSITY", amount: 0.75 },
+            { source: "RAND", target: "B POSITION", amount: -0.12 },
+            { }, { }, { }, { }, { }, { }, { }, { }
+        ]: Slot {
+            x: mod(i, 4) * 261px;
+            y: 2px + floor(i / 4) * 12.25px;
+            width: 261px;
+            height: 12.25px;
+            number: (i < 9 ? "0" : "") + (i + 1);
+            source: slot.source;
+            target: slot.target;
+            amount: slot.amount;
+        }
+    }
+}
+
+// Reverb or delay: a power LED and four knobs.
+component Effect inherits Section {
+    width: 258px;
+    height: 104px;
+    led: true;
+}
+
+component Macros inherits Section {
+    width: 258px;
+    height: 104px;
+    title: "MACROS";
+
+    for name[i] in ["MACRO 1", "MACRO 2", "MACRO 3", "MACRO 4"]: Knob {
+        x: 13px + i * 58px;
+        y: 29px;
+        width: 58px;
+        label: name;
+        value: [0.65, 0.3, 0, 0][i];
+    }
+}
+
+// The master level, and the output meter.
+component Master inherits Section {
+    in-out property <float> level;
+    // How far along each channel's LEDs are lit, 0 to 1, and where its
+    // peak-hold LED is (0 for none).
+    in property <float> meter-left: 0.66;
+    in property <float> meter-right: 0.58;
+    in property <float> meter-hold: 0;
+
+    width: 258px;
+    height: 104px;
+    title: "MASTER";
+
+    Dial {
+        x: 14px;
+        y: 31px;
+        width: 64px;
+        height: 64px;
+        value <=> root.level;
+        param: Control.level;
+    }
+    Engraved { x: 90px; y: 33px; width: 60px; height: 14px; text: "LEVEL"; }
+    Readout { x: 194px; y: 33px; width: 52px; height: 15px; text: round(root.level * 100) + "%"; }
+
+    for channel[i] in ["L", "R"]: Rectangle {
+        x: 90px;
+        y: 56px + i * 12px;
+        width: 156px;
+        height: 9px;
+        Engraved { x: 0px; width: 10px; height: 100%; text: channel; font-size: 9px; }
+        Ladder { x: 12px; width: 144px; height: 8px; segments: 24; lit: [root.meter-left, root.meter-right][i]; hold: root.meter-hold; }
+    }
+    for mark in [{ x: 10px, text: "-48" }, { x: 54px, text: "-24" }, { x: 98px, text: "-12" }, { x: 138px, text: "0" }]: Engraved {
+        x: 92px + mark.x;
+        y: 81px;
+        width: 22px;
+        height: 12px;
+        text: mark.text;
+        font-size: 9px;
+        letter-spacing: 0px;
+        ink: StratumTheme.ink-dim;
+    }
+}
+
+export component AppWindow inherits Window {
+    preferred-width: 1100px;
+    preferred-height: 700px;
+    title: "Stratum";
+    background: StratumTheme.chassis;
+    default-font-family: "Noto Sans";
+
+    // The parameters the faceplate drives, each as its knob's position, 0 to 1
+    // over the knob's travel (the parameter's normalized value), or as the
+    // index of the lit key. The editor sets them to the host's values when it
+    // opens. These defaults are the mockup's, so CI's screenshots show the
+    // signed-off mockup; tools/render-faceplate.sh also renders a new
+    // instance's values.
+    in-out property <int> osc-a-table: 1;
+    in-out property <float> osc-a-position: 0.35;
+    in-out property <float> osc-a-level: 0.8;
+    in-out property <int> osc-b-table: 12;
+    in-out property <float> osc-b-position: 0.46;
+    in-out property <float> osc-b-level: 0.55;
+    in-out property <float> sub-level: 0.35;
+    in-out property <float> noise-level: 0.15;
+    in-out property <int> filter-1-type: 0;
+    in-out property <float> filter-1-cutoff: 0.6;
+    in-out property <float> filter-1-resonance: 0.3;
+    in-out property <float> filter-1-drive: 0.1;
+    in-out property <float> amp-attack: 0.22;
+    in-out property <float> amp-decay: 0.45;
+    in-out property <float> amp-sustain: 0.6;
+    in-out property <float> amp-release: 0.5;
+    in-out property <float> level: 0.8;
+    in-out property <int> osc-a-mode: 0;
+    in-out property <int> osc-b-mode: 0;
+    // The GRAIN section: the slot it edits (0 for Osc A, 1 for Osc B), and
+    // that slot's Grain Source key, knobs and FREEZE.
+    in-out property <int> grain-slot: 1;
+    in-out property <int> grain-source: 0;
+    in-out property <float> grain-size: 0.36;
+    in-out property <float> grain-density: 0.56;
+    in-out property <float> grain-position: 0.46;
+    in-out property <float> grain-spray: 0.35;
+    in-out property <float> grain-pitch: 0.64;
+    in-out property <float> grain-window: 0;
+    in-out property <bool> frozen: false;
+
+    // What the editor draws: each oscillator screen's table, as a stack of
+    // frames and the wave at the position (see Oscillator), and how many frames
+    // the table has; and the MASTER meter, as LEDs lit on each channel, 0 to 1,
+    // and the peak-hold LED. Until the editor draws them, the screens show the
+    // stand-in pictures and the meter the mockup's level.
+    in property <[string]> osc-a-lines: Placeholder.sweep-lines;
+    in property <[string]> osc-a-skirts: Placeholder.sweep-skirts;
+    in property <string> osc-a-trace: "";
+    in property <int> osc-a-frames: 49;
+    in property <[string]> osc-b-lines: Placeholder.vowel-lines;
+    in property <[string]> osc-b-skirts: Placeholder.vowel-skirts;
+    in property <string> osc-b-trace: "";
+    in property <int> osc-b-frames: 49;
+    in property <float> meter-left: 0.66;
+    in property <float> meter-right: 0.58;
+    in property <float> meter-hold: 0;
+    // The grain screen, for the slot the GRAIN section edits (see Granular).
+    in property <bool> grain-granular: true;
+    in property <string> grain-wave: Placeholder.source-wave;
+    in property <[Grain]> grains: Placeholder.grains;
+    in property <float> grain-head: -1;
+    in property <float> grain-spread: 0.3043;
+    in property <int> grain-count: 32;
+    in property <string> grain-source-name: "VOWELS";
+    in property <string> grain-note: "";
+
+    // The factory tables' names, in their order. The editor sets them from
+    // src/factory_tables.rs (TableChoice); this list is what slint-viewer shows.
+    in property <[string]> table-names: [
+        "SINE TO SQUARE", "RISING HARMONICS", "HOLLOW HARMONICS", "OCTAVE LADDER",
+        "ORGAN BARS", "NARROWING PULSE", "HARD RESET", "BENT SINE",
+        "FOLDING SINE", "SINE STAIRCASE", "COMB SAW", "RESONANT SAW",
+        "VOWEL WALK", "STRUCK BELL", "GLASS HARMONICS", "NOISE TO TONE"
+    ];
+
+    // ── Size ─────────────────────────────────────────────────
+    // The host may give the editor any size from 550 x 350 to 2200 x 1400
+    // (src/editor.rs). The faceplate is laid out once at its 1100 x 700 design
+    // size and scaled as one piece to the largest size that fits the window,
+    // so it keeps its shape. Any window area beyond that shape shows the
+    // chassis colour around it.
+    //
+    // The scale moves in steps of 1/16. FemtoVG, the editor's renderer,
+    // rasterizes text at the drawing scale rounded to 1/16 and copies glyph
+    // pixels without filtering, so on those steps every glyph is drawn pixel
+    // for pixel and stays crisp. (The small offset keeps 1.5 from flooring to
+    // 1.4375 on a rounding error.)
+    property <float> zoom: max(0.5, min(2.0, floor(min(root.width / 1100px, root.height / 700px) * 16 + 0.001) / 16.0));
+
+    Rectangle {
+        // Centred in the window on whole pixels, scaled about its top-left
+        // corner.
+        x: round((root.width - 1100px * root.zoom) / 2px) * 1px;
+        y: round((root.height - 700px * root.zoom) / 2px) * 1px;
+        width: 1100px;
+        height: 700px;
+        transform-origin: { x: 0px, y: 0px };
+        transform-scale: root.zoom;
+        background: StratumTheme.chassis;
+
+        // The plates every section sits on are part of this texture. Their
+        // positions are in tools/enclosure_texture.py (PLATES).
+        Image {
+            width: 100%;
+            height: 100%;
+            source: @image-url("enclosure.jpg");
+            image-fit: fill;
+        }
+
+        // ── Top bar ──────────────────────────────────────────
+        Emblem { x: 34px; y: 18px; }
+        Wordmark { x: 80px; y: 21px; }
+        Engraved { x: 322px; y: 20px; width: 100px; height: 13px; text: "WAVETABLE"; letter-spacing: 1.4px; ink: StratumTheme.ink-dim; }
+        Engraved { x: 322px; y: 33px; width: 100px; height: 13px; text: "GRANULAR"; letter-spacing: 1.4px; ink: StratumTheme.ink-dim; }
+
+        // Describe-a-sound: a dark, disabled box until Phase 4.
+        Screen {
+            x: 558px;
+            y: 19px;
+            width: 372px;
+            height: 28px;
+            Text {
+                x: 12px;
+                height: 100%;
+                text: "describe a sound…";
+                font-family: "JetBrains Mono";
+                font-size: 12px;
+                color: StratumTheme.led-dim;
+                vertical-alignment: center;
+            }
+            Led { x: parent.width - 102px; y: 10px; on: false; }
+            LedText {
+                x: parent.width - self.width - 12px;
+                height: 100%;
+                text: "COMING LATER";
+                color: StratumTheme.led-dim;
+            }
+        }
+        MakerMark { x: 950px; y: 18px; }
+
+        // ── Sections ─────────────────────────────────────────
+        Oscillator {
+            x: 16px; y: 64px;
+            title: "OSC A";
+            table-names: root.table-names;
+            table <=> root.osc-a-table;
+            lines: root.osc-a-lines;
+            skirts: root.osc-a-skirts;
+            trace: root.osc-a-trace;
+            frames: root.osc-a-frames;
+            position <=> root.osc-a-position;
+            level <=> root.osc-a-level;
+            side-label: "SUB";
+            side-level <=> root.sub-level;
+            table-param: Control.osc-a-table;
+            mode <=> root.osc-a-mode;
+            mode-param: Control.osc-a-mode;
+            position-param: Control.osc-a-position;
+            level-param: Control.osc-a-level;
+            side-param: Control.sub-level;
+        }
+        Oscillator {
+            x: 556px; y: 64px;
+            title: "OSC B";
+            table-names: root.table-names;
+            table <=> root.osc-b-table;
+            lines: root.osc-b-lines;
+            skirts: root.osc-b-skirts;
+            trace: root.osc-b-trace;
+            frames: root.osc-b-frames;
+            position <=> root.osc-b-position;
+            warp: 0;
+            warp-mode: 0;
+            unison: 0.14;
+            level <=> root.osc-b-level;
+            side-label: "NOISE";
+            side-level <=> root.noise-level;
+            table-param: Control.osc-b-table;
+            mode <=> root.osc-b-mode;
+            mode-param: Control.osc-b-mode;
+            position-param: Control.osc-b-position;
+            level-param: Control.osc-b-level;
+            side-param: Control.noise-level;
+        }
+
+        Granular {
+            x: 16px; y: 268px;
+            slot <=> root.grain-slot;
+            granular: root.grain-granular;
+            source <=> root.grain-source;
+            size <=> root.grain-size;
+            density <=> root.grain-density;
+            grain-position <=> root.grain-position;
+            spray <=> root.grain-spray;
+            pitch <=> root.grain-pitch;
+            window <=> root.grain-window;
+            frozen <=> root.frozen;
+            wave: root.grain-wave;
+            grains: root.grains;
+            head: root.grain-head;
+            spread: root.grain-spread;
+            count: root.grain-count;
+            source-name: root.grain-source-name;
+            note: root.grain-note;
+        }
+
+        Filter {
+            x: 556px; y: 268px;
+            title: "FILTER 1";
+            kinds: ["LP", "HP", "BP", "N"];
+            kind <=> root.filter-1-type;
+            cutoff <=> root.filter-1-cutoff;
+            resonance <=> root.filter-1-resonance;
+            drive <=> root.filter-1-drive;
+            kind-param: Control.filter-1-type;
+            cutoff-param: Control.filter-1-cutoff;
+            resonance-param: Control.filter-1-resonance;
+            drive-param: Control.filter-1-drive;
+        }
+        Filter {
+            x: 826px; y: 268px;
+            title: "FILTER 2";
+            kinds: ["SERIES", "PARALLEL"];
+            key: 58px;
+            response: 0;
+            cutoff: 0.82;
+            resonance: 0.12;
+            drive: 0.3;
+        }
+        Envelopes {
+            x: 556px; y: 378px;
+            attack <=> root.amp-attack;
+            decay <=> root.amp-decay;
+            sustain <=> root.amp-sustain;
+            release <=> root.amp-release;
+        }
+        Lfos { x: 826px; y: 378px; }
+
+        Matrix { x: 16px; y: 488px; }
+
+        Effect {
+            x: 16px; y: 586px;
+            title: "REVERB";
+            Knob { x: 13px; y: 29px; width: 58px; label: "SIZE"; value: 0.6; }
+            Knob { x: 71px; y: 29px; width: 58px; label: "DECAY"; value: 0.45; value-text: round(self.value * 120) / 10 + "s"; }
+            Knob { x: 129px; y: 29px; width: 58px; label: "TONE"; value: 0.4; bipolar: true; }
+            Knob { x: 187px; y: 29px; width: 58px; label: "MIX"; value: 0.28; }
+        }
+        Effect {
+            x: 286px; y: 586px;
+            title: "DELAY";
+            Knob { x: 13px; y: 29px; width: 58px; label: "TIME"; value: 0.38; value-text: round(self.value * 1000) + "ms"; }
+            Knob { x: 71px; y: 29px; width: 58px; label: "FEEDBACK"; value: 0.35; }
+            Knob { x: 129px; y: 29px; width: 58px; label: "TONE"; value: 0.5; bipolar: true; }
+            Knob { x: 187px; y: 29px; width: 58px; label: "MIX"; value: 0.18; }
+        }
+        Macros { x: 556px; y: 586px; }
+        Master {
+            x: 826px; y: 586px;
+            level <=> root.level;
+            meter-left: root.meter-left;
+            meter-right: root.meter-right;
+            meter-hold: root.meter-hold;
+        }
+    }
+}
