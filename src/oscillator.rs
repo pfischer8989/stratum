@@ -52,6 +52,14 @@ impl Oscillator {
         self
     }
 
+    /// The same wave, where it is in its cycle, now going by `step` of a
+    /// cycle each sample, and reading the level that pitch fits: what
+    /// [`Self::new`] gives for `step`, at this wave's phase.
+    #[must_use]
+    pub fn retuned(self, step: f32) -> Self {
+        Self { phase: self.phase, ..Self::new(step) }
+    }
+
     /// The wave's value now, at a `position` in the table from 0, its first
     /// frame, to 1, its last.
     #[must_use]
@@ -64,6 +72,39 @@ impl Oscillator {
     #[must_use]
     pub fn read_placed(&self, place: &Place<'_>) -> f32 {
         Self::read_level(place, self.phase, self.level)
+    }
+
+    /// What [`Self::read_placed`] gives, to within float rounding, worked out
+    /// the cheaper way [`Self::read_cycles`] works it out, for unison copies,
+    /// which read their place many times a sample: in 32-bit whole numbers,
+    /// multiplying by a third and a sixth rather than dividing by 3 and 6.
+    #[inline]
+    #[must_use]
+    pub fn read_placed_fast(&self, place: &Place<'_>) -> f32 {
+        const THIRD: f32 = 1.0 / 3.0;
+        const SIXTH: f32 = 1.0 / 6.0;
+        let from = level_of(place.from, self.level);
+        // The same length as `from`, as in `read_level`.
+        let to = &level_of(place.to, self.level)[..from.len()];
+        let (len, morph) = (from.len(), place.morph);
+        let x = self.phase * len as u32 as f32;
+        // `as` turns anything below 0, and NaN, into 0.
+        let i = x as u32;
+        let t = x - i as f32;
+        let i = i as usize;
+        // Adding `wrap` steps back one sample.
+        let wrap = len - 1;
+        let sample = |offset| {
+            let i = (i + offset) & wrap;
+            from[i] + (to[i] - from[i]) * morph
+        };
+        // The cubic curve through the two samples on either side, as in
+        // `read_level`; halving by multiplying is exact.
+        let (a, b, c, d) = (sample(wrap), sample(0), sample(1), sample(2));
+        let c1 = c - a * THIRD - b * 0.5 - d * SIXTH;
+        let c2 = (a + c) * 0.5 - b;
+        let c3 = (d - a) * SIXTH + (b - c) * 0.5;
+        ((c3 * t + c2) * t + c1) * t + b
     }
 
     /// Where a `position` from 0 to 1 is in `table`, as [`Self::read`] reads
@@ -374,6 +415,30 @@ mod tests {
             }
         }
         assert_eq!(levels.len(), LEVELS, "not every level was read");
+    }
+
+    /// The cheaper read for unison copies gives what the plain read does, to
+    /// within float rounding: at every level, between frames, and all
+    /// through the cycle.
+    #[test]
+    fn the_cheaper_read_matches_the_plain_read() {
+        let table = three_frames();
+        for octave in -1..12 {
+            let mut osc = Oscillator::new(8.0 * 2f32.powi(octave) / 48_000.0).at_phase(0.371);
+            for position in [0.0, 0.3, 0.75, 1.0] {
+                let place = Oscillator::place_in(&table, position);
+                for _ in 0..3_000 {
+                    let (want, got) = (osc.read_placed(&place), osc.read_placed_fast(&place));
+                    assert!(
+                        (got - want).abs() <= 1e-6,
+                        "level {}, position {position}, phase {}: {got}, not {want}",
+                        osc.level,
+                        osc.phase
+                    );
+                    osc.advance();
+                }
+            }
+        }
     }
 
     /// The same as taking off the whole part with `floor`, to the bit, from

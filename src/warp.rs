@@ -154,6 +154,12 @@ impl Warp {
     pub fn is_fm(&self) -> bool {
         matches!(self.shape, Shape::Fm(_))
     }
+
+    /// Whether it is Off: the cycle read as it is.
+    #[must_use]
+    pub fn is_off(&self) -> bool {
+        matches!(self.shape, Shape::Off)
+    }
 }
 
 /// The phase Bend reads at `phase`: a curve from 0 to 1, `c` times as steep

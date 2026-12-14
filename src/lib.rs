@@ -2,10 +2,10 @@
 //! AURA.
 //!
 //! For now: MIDI notes in, two oscillator slots (Osc A and Osc B), each playing
-//! its wavetable as a wavetable oscillator, warped or not, or as a cloud of
-//! grains read from the table or from a sample loaded into the slot, a sub
-//! oscillator and noise out, mixed in each of 16 voices and shaped by filter 1
-//! and the amp envelope. Fifteen factory presets (`src/presets.rs`) set them
+//! its wavetable as a wavetable oscillator, warped or not and in unison of 1
+//! to 8 copies or not, or as a cloud of grains read from the table or from a
+//! sample loaded into the slot, a sub oscillator and noise out, mixed in each
+//! of 16 voices and shaped by filter 1 and the amp envelope. Fifteen factory presets (`src/presets.rs`) set them
 //! up. The plugin state keeps any loaded sample (`src/saved_sample.rs`).
 //! `vision.md` says what is built so far.
 //!
@@ -110,6 +110,14 @@ pub struct StratumParams {
     )]
     pub osc_a_level: FloatParam,
 
+    /// How many copies of Osc A's wavetable oscillator each note plays, in
+    /// unison: the UNISON knob. The copies are detuned and spread across the
+    /// stereo field by fixed curves of how many there are (`src/synth.rs`).
+    /// One to begin with, so a new instance, and every project saved before
+    /// there was unison, sounds as it did. Grains ignore it.
+    #[param(id = 130, name = "Osc A Unison", group = "Osc A", range = "discrete(1, 8)", default = 1)]
+    pub osc_a_unison: IntParam,
+
     /// Which wavetable Osc B plays.
     #[param(id = 150, name = "Osc B Table", group = "Osc B", default = 0)]
     pub osc_b_table: EnumParam<TableChoice>,
@@ -151,6 +159,11 @@ pub struct StratumParams {
         smooth = "linear(10)"
     )]
     pub osc_b_level: FloatParam,
+
+    /// How many copies of Osc B's wavetable oscillator each note plays, as
+    /// Osc A's Unison does Osc A's. One to begin with.
+    #[param(id = 180, name = "Osc B Unison", group = "Osc B", range = "discrete(1, 8)", default = 1)]
+    pub osc_b_unison: IntParam,
 
     // The granular block, 200 to 299: Osc A's settings at 200, 210 and so on
     // up to 290, and Osc B's the same setting five above each; Osc A's Grain
@@ -593,17 +606,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The parameters' stable text keys, by ID, for presets and the AI schema.
 /// AURA has no place for them. Level has none yet.
-pub const PARAM_KEYS: [(u32, &str); 42] = [
+pub const PARAM_KEYS: [(u32, &str); 44] = [
     (100, "osc_a.wavetable"),
     (110, "osc_a.wt_pos"),
     (112, "osc_a.warp_mode"),
     (113, "osc_a.warp_amount"),
     (120, "osc_a.level"),
+    (130, "osc_a.unison"),
     (150, "osc_b.wavetable"),
     (160, "osc_b.wt_pos"),
     (162, "osc_b.warp_mode"),
     (163, "osc_b.warp_amount"),
     (170, "osc_b.level"),
+    (180, "osc_b.unison"),
     (200, "gran_a.mode"),
     (201, "gran_a.source"),
     (210, "gran_a.size_ms"),
@@ -702,6 +717,8 @@ impl PluginLogic for Stratum {
         let table_b = params.osc_b_table.value().to_index();
         let warp_a = params.osc_a_warp_mode.value().to_index();
         let warp_b = params.osc_b_warp_mode.value().to_index();
+        let unison_a = params.osc_a_unison.value_usize();
+        let unison_b = params.osc_b_unison.value_usize();
         let (granular_a, from_sample_a, grains_a) = grain_settings(params, Slot::A);
         let (granular_b, from_sample_b, grains_b) = grain_settings(params, Slot::B);
         let filter_type = params.filt1_type.value().to_index();
@@ -726,6 +743,7 @@ impl PluginLogic for Stratum {
                     position: params.osc_a_position.read(),
                     warp: warp_a,
                     warp_amount: params.osc_a_warp_amount.read(),
+                    unison: unison_a,
                     level: params.osc_a_level.read(),
                     granular: granular_a,
                     from_sample: from_sample_a,
@@ -736,6 +754,7 @@ impl PluginLogic for Stratum {
                     position: params.osc_b_position.read(),
                     warp: warp_b,
                     warp_amount: params.osc_b_warp_amount.read(),
+                    unison: unison_b,
                     level: params.osc_b_level.read(),
                     granular: granular_b,
                     from_sample: from_sample_b,
@@ -758,10 +777,12 @@ impl PluginLogic for Stratum {
                     release: params.amp_release.value(),
                 },
             };
-            let sample = state.tick(at, &sources, &shaping, ends) * params.level.read();
-            peak = peak.max(sample.abs());
+            let [left, right] = state.tick(at, &sources, &shaping, ends);
+            let level = params.level.read();
+            let (left, right) = (left * level, right * level);
+            peak = peak.max(left.abs()).max(right.abs());
             for c in 0..channels {
-                buffer.output(c)[s] = sample;
+                buffer.output(c)[s] = if c == 0 { left } else { right };
             }
         }
         params.meter.publish(peak);
@@ -1122,11 +1143,13 @@ mod tests {
             (112, "Osc A Warp Mode", 0.0, 5.0, 0.0, ParamUnit::None),
             (113, "Osc A Warp Amount", 0.0, 1.0, 0.0, ParamUnit::None),
             (120, "Osc A Level", 0.0, 1.0, 0.8, ParamUnit::None),
+            (130, "Osc A Unison", 1.0, 8.0, 1.0, ParamUnit::None),
             (150, "Osc B Table", 0.0, 15.0, 0.0, ParamUnit::None),
             (160, "Osc B Position", 0.0, 1.0, 0.0, ParamUnit::None),
             (162, "Osc B Warp Mode", 0.0, 5.0, 0.0, ParamUnit::None),
             (163, "Osc B Warp Amount", 0.0, 1.0, 0.0, ParamUnit::None),
             (170, "Osc B Level", 0.0, 1.0, 0.0, ParamUnit::None),
+            (180, "Osc B Unison", 1.0, 8.0, 1.0, ParamUnit::None),
             (200, "Osc A Mode", 0.0, 1.0, 0.0, ParamUnit::None),
             (201, "Osc A Grain Source", 0.0, 1.0, 0.0, ParamUnit::None),
             (210, "Osc A Grain Size", 5.0, 500.0, 100.0, ParamUnit::Milliseconds),
@@ -1262,11 +1285,13 @@ mod tests {
                 (112, "osc_a.warp_mode"),
                 (113, "osc_a.warp_amount"),
                 (120, "osc_a.level"),
+                (130, "osc_a.unison"),
                 (150, "osc_b.wavetable"),
                 (160, "osc_b.wt_pos"),
                 (162, "osc_b.warp_mode"),
                 (163, "osc_b.warp_amount"),
                 (170, "osc_b.level"),
+                (180, "osc_b.unison"),
                 (200, "gran_a.mode"),
                 (201, "gran_a.source"),
                 (210, "gran_a.size_ms"),
@@ -1324,11 +1349,13 @@ mod tests {
             (112, 3.0),
             (113, 0.35),
             (120, 0.6),
+            (130, 5.0),
             (150, 12.0),
             (160, 0.7),
             (162, 5.0),
             (163, 0.9),
             (170, 0.5),
+            (180, 8.0),
             (200, 1.0),
             (205, 1.0),
             (201, 1.0),
@@ -2463,6 +2490,215 @@ mod tests {
         }
     }
 
+    // ── Unison ─────────────────────────────────────────────────────
+
+    /// Whether the left and the right are the same, to the bit.
+    fn sides_match(played: &Rendered) -> bool {
+        played.out[0].iter().zip(&played.out[1]).all(|(left, right)| left.to_bits() == right.to_bits())
+    }
+
+    /// Both slots start at one unison copy, which plays the same on both
+    /// sides, to the bit: every factory preset, and every source playing with
+    /// both oscillators warped (Osc A by FM from Osc B) or both slots
+    /// granular. With the tests above, which pin the sound, this keeps every
+    /// sound from before the unison as it was, now on both sides.
+    #[test]
+    fn one_unison_copy_plays_the_same_on_both_sides() {
+        let fresh = StratumParams::default();
+        assert_eq!((fresh.osc_a_unison.value(), fresh.osc_b_unison.value()), (1, 1));
+        let notes = [NoteEvent::on(0, 1, 45, 1.0), NoteEvent::on(300, 2, 64, 0.7), NoteEvent::off(9_000, 1, 45, 0.0)];
+        let warping = every_source(TableChoice::VowelWalk, 0.3);
+        warping.osc_a_warp_mode.set_value(WarpMode::Fm);
+        warping.osc_a_warp_amount.set_value(0.6);
+        warping.osc_b_warp_mode.set_value(WarpMode::Sync);
+        warping.osc_b_warp_amount.set_value(0.45);
+        let granular = every_source(TableChoice::VowelWalk, 0.3);
+        for (id, value) in [(200, 1.0), (210, 50.0), (220, 80.0), (250, 0.4)] {
+            for (_, _, offset) in SLOTS {
+                granular.set_plain(id + offset, value);
+            }
+        }
+        let mut patches = vec![("every source, both warped", warping), ("every source, both granular", granular)];
+        for preset in crate::presets::factory_presets() {
+            let params = StratumParams::default();
+            assert!(aura::apply_factory_preset(&params, preset), "{}", preset.key);
+            patches.push((preset.key, params));
+        }
+        for (what, params) in patches {
+            let played = render(&params, SR, 512, &notes, &[], 16_000);
+            assert!(peak(&played.out) > 0.0, "{what} is silent");
+            assert!(sides_match(&played), "{what}: the left and the right differ");
+        }
+    }
+
+    /// A project saved before the unison holds neither slot's Unison. It
+    /// loads with one copy in each, and plays as its own settings do, the
+    /// same on both sides.
+    #[test]
+    fn a_project_saved_before_the_unison_loads_with_one_copy() {
+        let saved: [(u32, f64); 7] = [(100, 9.0), (110, 0.4), (112, 4.0), (113, 0.5), (160, 0.7), (170, 0.5), (1000, 0.3)];
+        // AURA's oldest state format: how many, then each ID and value.
+        let mut state = 7u32.to_le_bytes().to_vec();
+        for (id, value) in saved {
+            state.extend(id.to_le_bytes());
+            state.extend(value.to_le_bytes());
+        }
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &state));
+        for id in [130, 180] {
+            assert_eq!(loaded.get_plain(id), Some(1.0), "param {id}");
+        }
+
+        let by_hand = StratumParams::default();
+        for (id, value) in saved {
+            by_hand.set_plain(id, value);
+        }
+        let notes = [NoteEvent::on(0, 1, 57, 1.0), NoteEvent::off(9_000, 1, 57, 0.0)];
+        let played = render(&loaded, SR, 512, &notes, &[], 16_000);
+        assert!(peak(&played.out) > 0.0);
+        assert!(sides_match(&played));
+        assert!(render(&by_hand, SR, 512, &notes, &[], 16_000).out == played.out);
+    }
+
+    /// Two to eight unison copies of Osc A's sine on a held A5, over two
+    /// seconds: each side as loud as one copy, within 15 %, as the gains keep
+    /// the power; the two sides further apart the more copies there are; and
+    /// within full scale.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn unison_keeps_the_loudness_and_spreads_the_copies() {
+        let notes = chord([81]);
+        let power = |x: &[f32]| x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32;
+        let one = render(&full_level(), SR, 512, &notes, &[], 120_000);
+        assert!(sides_match(&one));
+        let alone = power(&one.out[0][24_000..]);
+        let mut width = 0.0;
+        for copies in 2..=8 {
+            let params = full_level();
+            params.osc_a_unison.set_value(copies);
+            let played = render(&params, SR, 512, &notes, &[], 120_000);
+            assert_finite(&played.out, &format!("{copies} copies"));
+            for (side, out) in ["left", "right"].into_iter().zip(&played.out) {
+                let share = power(&out[24_000..]) / alone;
+                assert!((0.85..1.18).contains(&share), "{copies} copies: the {side} at {share} of one copy's power");
+            }
+            let (left, right) = (&played.out[0][24_000..], &played.out[1][24_000..]);
+            let apart: Vec<f32> = left.iter().zip(right).map(|(l, r)| l - r).collect();
+            let apart = rms(&apart) / rms(left);
+            assert!(apart > width, "{copies} copies: the sides {apart} apart, no further than with one fewer");
+            width = apart;
+            assert!(peak(&played.out) <= 1.0, "{copies} copies: peak {}", peak(&played.out));
+        }
+    }
+
+    /// In granular mode the unison does nothing: every sample is the same as
+    /// with one copy in each slot, the same on both sides, with both slots
+    /// granular and every source on.
+    #[test]
+    fn in_granular_mode_the_unison_changes_nothing() {
+        let notes = [NoteEvent::on(0, 1, 45, 1.0), NoteEvent::on(300, 2, 64, 0.7), NoteEvent::off(9_000, 1, 45, 0.0)];
+        let granular = || {
+            let params = every_source(TableChoice::VowelWalk, 0.3);
+            for (id, value) in [(200, 1.0), (210, 50.0), (220, 80.0), (250, 0.4)] {
+                for (_, _, offset) in SLOTS {
+                    params.set_plain(id + offset, value);
+                }
+            }
+            params
+        };
+        let plain = render(&granular(), SR, 512, &notes, &[], 16_000);
+        assert!(peak(&plain.out) > 0.0);
+        let params = granular();
+        params.osc_a_unison.set_value(8);
+        params.osc_b_unison.set_value(5);
+        let played = render(&params, SR, 512, &notes, &[], 16_000);
+        assert!(played.out == plain.out, "the unison changed the grains");
+        assert!(sides_match(&played));
+    }
+
+    /// Osc A's unison from one count to the next and round again under a held
+    /// A4, a sine, first with time for each fade to finish, then without:
+    /// never steeper, on either side, than half as much again as the steepest
+    /// of the counts held still.
+    #[test]
+    fn changing_the_unison_does_not_click() {
+        let at = |copies: i64| {
+            let params = full_level();
+            params.osc_a_unison.set_value(copies);
+            params
+        };
+        let still = (1..=8).fold(0.0f32, |still, copies| {
+            let played = render(&at(copies), SR, 512, &chord([69]), &[], 9_600);
+            still.max(max_step(&played.out[0])).max(max_step(&played.out[1]))
+        });
+        let limit = 1.5 * still;
+        for block in [1_009, 50] {
+            let params = at(1);
+            let mut turn = 0;
+            let played = render_changing(&params, SR, block, &chord([69]), &[], 16 * 1_009, |_| {
+                turn += 1;
+                params.osc_a_unison.set_value(turn % 8 + 1);
+            });
+            assert!(peak(&played.out) > 0.5 * FULL_SOURCE, "every {block} samples: peak {}", peak(&played.out));
+            for (side, out) in ["left", "right"].into_iter().zip(&played.out) {
+                let step = max_step(out);
+                assert!(step < limit, "every {block} samples, the {side}: stepped by {step}, limit {limit}");
+            }
+        }
+    }
+
+    /// Sixteen loud notes with every source on and both slots at eight
+    /// unison copies, plain and warped (Osc A by FM from Osc B's copies, Osc
+    /// B by Sync), at the lowest and highest sample rates: finite, and each
+    /// voice within twice full scale, so all of them together too. And with
+    /// the unison changing as it plays, the same at every block size.
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn unison_stays_finite_bounded_and_independent_of_block_size() {
+        let wide = |warped: bool| {
+            let params = every_source(TableChoice::HardReset, 0.37);
+            params.osc_a_unison.set_value(8);
+            params.osc_b_unison.set_value(8);
+            if warped {
+                params.osc_a_warp_mode.set_value(WarpMode::Fm);
+                params.osc_a_warp_amount.set_value(0.6);
+                params.osc_b_warp_mode.set_value(WarpMode::Sync);
+                params.osc_b_warp_amount.set_value(0.45);
+            }
+            params
+        };
+        let notes = chord((24..=114).step_by(6));
+        for sr in [44_100.0, 192_000.0] {
+            let frames = (0.05 * sr) as usize;
+            for warped in [false, true] {
+                let played = render(&wide(warped), sr, 512, &notes, &[], frames);
+                let what = format!("sr={sr}, warped {warped}");
+                assert_finite(&played.out, &what);
+                assert!(peak(&played.out) <= 2.0, "{what}: peak {}", peak(&played.out));
+                assert!(!sides_match(&played), "{what}: the left and the right are the same");
+            }
+        }
+
+        let notes = [NoteEvent::on(0, 1, 45, 1.0), NoteEvent::on(700, 2, 76, 0.8), NoteEvent::off(3_000, 1, 45, 0.0)];
+        let render_at = |block: usize| {
+            let params = wide(true);
+            // Changed at the same sample whatever the block size.
+            render_changing(&params, SR, block, &notes, &[], 8_192, |at| {
+                if at == 4_096 {
+                    params.osc_a_unison.set_value(3);
+                    params.osc_b_unison.set_value(1);
+                }
+            })
+        };
+        let first = render_at(1);
+        assert_finite(&first.out, "unison changing");
+        for block in [64, 512, 4_096] {
+            let other = render_at(block);
+            assert!(first.out == other.out, "block {block} sounds different from block 1");
+            assert!(first.ends == other.ends, "block {block} ends notes differently");
+        }
+    }
+
     // ── Samples ────────────────────────────────────────────────────
 
     /// A full-scale sine at `hz`, `len` samples at 48 kHz, as a 32-bit float
@@ -3298,7 +3534,8 @@ mod tests {
 
     /// Neither `process` (starting, stealing, releasing and choking notes,
     /// CLAP and MIDI, more than the pool holds, while every parameter changes,
-    /// the filter's type, both slots' modes and both warp modes among them,
+    /// the filter's type, both slots' modes, both warp modes and both unison
+    /// counts among them,
     /// and taking in newly loaded samples) nor `reset` allocates. The event
     /// lists have room reserved, as AURA's CLAP wrapper does.
     #[test]
@@ -3342,6 +3579,9 @@ mod tests {
             // Every warp mode in turn on each oscillator.
             params.osc_a_warp_mode.set_index(u32::from(i) % 6);
             params.osc_b_warp_mode.set_index(u32::from(i + 3) % 6);
+            // Every unison count in turn on each oscillator.
+            params.osc_a_unison.set_value(i64::from(i % 8) + 1);
+            params.osc_b_unison.set_value(i64::from((i + 3) % 8) + 1);
             // One slot granular in each block, the other a wavetable, and the
             // grains' settings from one end of their ranges to the other.
             params.gran_a_mode.set_index(u32::from(i) % 2);
@@ -3540,6 +3780,53 @@ mod tests {
         let percent = cpu_percent(&params, 47);
         report_cpu(
             "16 voices of every source through filter 1, both oscillator slots granular with 32 grains a note each",
+            percent,
+            &GRANULAR_CPU_BUDGET,
+        );
+    }
+
+    /// The same as [`sixteen_voices_fit_the_cpu_budget`] with both slots at
+    /// eight unison copies: each voice reads its tables sixteen times a
+    /// sample, not twice, and filters each side. Timed against the wavetable
+    /// budget, [`CPU_BUDGET`].
+    #[test]
+    fn sixteen_voices_in_unison_fit_the_cpu_budget() {
+        let params = every_source(TableChoice::VowelWalk, 0.5);
+        params.filt1_cutoff.set_value(2_000.0);
+        params.filt1_resonance.set_value(0.5);
+        params.filt1_drive.set_value(0.5);
+        params.osc_a_unison.set_value(8);
+        params.osc_b_unison.set_value(8);
+        let percent = cpu_percent(&params, 0);
+        report_cpu(
+            "16 voices of every source through filter 1, both oscillators at 8 unison copies",
+            percent,
+            &CPU_BUDGET,
+        );
+    }
+
+    /// The same as [`sixteen_granular_voices_fit_the_cpu_budget`] with both
+    /// slots at eight unison copies, which grains ignore: timed against the
+    /// granular budget, [`GRANULAR_CPU_BUDGET`], to show that the unison adds
+    /// nothing to a granular slot.
+    #[test]
+    fn sixteen_granular_voices_in_unison_fit_the_cpu_budget() {
+        let params = every_source(TableChoice::VowelWalk, 0.5);
+        params.filt1_cutoff.set_value(2_000.0);
+        params.filt1_resonance.set_value(0.5);
+        params.filt1_drive.set_value(0.5);
+        let settings = [(200, 1.0), (210, 500.0), (220, 200.0), (230, 0.5), (240, 0.5), (250, 0.5), (270, 50.0)];
+        for (id, value) in settings {
+            for (_, _, offset) in SLOTS {
+                params.set_plain(id + offset, value);
+            }
+        }
+        params.osc_a_unison.set_value(8);
+        params.osc_b_unison.set_value(8);
+        let percent = cpu_percent(&params, 47);
+        report_cpu(
+            "16 voices of every source through filter 1, both oscillator slots granular with 32 grains a note each, \
+             both at 8 unison copies",
             percent,
             &GRANULAR_CPU_BUDGET,
         );
