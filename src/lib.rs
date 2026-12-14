@@ -45,6 +45,7 @@ mod presets;
 #[cfg_attr(not(test), allow(dead_code))]
 mod sample;
 mod saved_sample;
+mod spectral;
 mod synth;
 #[cfg(test)]
 mod test_support;
@@ -1155,13 +1156,13 @@ mod tests {
         let kept = [
             (100, "Osc A Table", 0.0, 15.0, 0.0, ParamUnit::None),
             (110, "Osc A Position", 0.0, 1.0, 0.0, ParamUnit::None),
-            (112, "Osc A Warp Mode", 0.0, 5.0, 0.0, ParamUnit::None),
+            (112, "Osc A Warp Mode", 0.0, 6.0, 0.0, ParamUnit::None),
             (113, "Osc A Warp Amount", 0.0, 1.0, 0.0, ParamUnit::None),
             (120, "Osc A Level", 0.0, 1.0, 0.8, ParamUnit::None),
             (130, "Osc A Unison", 1.0, 8.0, 1.0, ParamUnit::None),
             (150, "Osc B Table", 0.0, 15.0, 0.0, ParamUnit::None),
             (160, "Osc B Position", 0.0, 1.0, 0.0, ParamUnit::None),
-            (162, "Osc B Warp Mode", 0.0, 5.0, 0.0, ParamUnit::None),
+            (162, "Osc B Warp Mode", 0.0, 6.0, 0.0, ParamUnit::None),
             (163, "Osc B Warp Amount", 0.0, 1.0, 0.0, ParamUnit::None),
             (170, "Osc B Level", 0.0, 1.0, 0.0, ParamUnit::None),
             (180, "Osc B Unison", 1.0, 8.0, 1.0, ParamUnit::None),
@@ -1267,15 +1268,15 @@ mod tests {
         assert!(Window::ALL.into_iter().enumerate().all(|(i, window)| window.to_index() == i));
     }
 
-    /// A later mode, such as a spectral stretch, goes at the end, so every
-    /// saved choice keeps its meaning.
+    /// A later mode goes at the end, as Spectral went after Quantize, so
+    /// every saved choice keeps its meaning.
     #[test]
     fn the_warp_modes_keep_their_names_and_order() {
         let params = StratumParams::default();
-        let names = ["Off", "Bend", "Sync", "Formant", "FM", "Quantize"];
+        let names = ["Off", "Bend", "Sync", "Formant", "FM", "Quantize", "Spectral"];
         // Osc A's, then Osc B's.
         for id in [112, 162] {
-            for (value, name) in (0..6u8).map(f64::from).zip(names) {
+            for (value, name) in (0..7u8).map(f64::from).zip(names) {
                 assert_eq!(params.format_value(id, value).as_deref(), Some(name), "param {id}");
                 assert_eq!(params.parse_value(id, name), Some(value), "param {id}");
             }
@@ -2301,7 +2302,9 @@ mod tests {
     /// ID. Its warp amount's ID is one above its mode's.
     const WARPS: [(&str, u32, u32); 2] = [("Osc A", 120, 112), ("Osc B", 170, 162)];
 
-    /// Every warp mode but Off.
+    /// Every warp mode but Off and Spectral. Spectral moves harmonics, and the
+    /// sine the tests below play has only the first, which it leaves where
+    /// it is: its own tests below play richer waves.
     const WARPING: [WarpMode; 5] =
         [WarpMode::Bend, WarpMode::Sync, WarpMode::Formant, WarpMode::Fm, WarpMode::Quantize];
 
@@ -2516,6 +2519,181 @@ mod tests {
             });
             let step = max_step(&played.out[0]);
             assert!(step < limit, "{}: stepped by {step}, limit {limit}", mode.name());
+        }
+    }
+
+    // ── Spectral ───────────────────────────────────────────────────
+
+    /// Osc A alone at full level, at `position` in `table`, warped by `mode`
+    /// at `amount`.
+    fn warped_on(table: TableChoice, position: f64, mode: WarpMode, amount: f64) -> StratumParams {
+        let params = playing(table, position);
+        params.set_plain(112, warp_value(mode));
+        params.set_plain(113, amount);
+        params
+    }
+
+    /// A saw: the last frame of Rising Harmonics, every harmonic there.
+    const SAW: (TableChoice, f64) = (TableChoice::RisingHarmonics, 1.0);
+
+    /// A project saved before Spectral holds warp modes from 0 to 5. Each
+    /// loads as the mode it was saved as, in both slots: Spectral, added
+    /// after Quantize, moved none of them. Spectral itself saves and loads.
+    #[test]
+    fn warp_modes_saved_before_spectral_load_as_they_were() {
+        for saved in 0..6u8 {
+            let (a, b) = (saved, 5 - saved);
+            // AURA's oldest state format: how many, then each ID and value.
+            let mut state = 2u32.to_le_bytes().to_vec();
+            for (id, value) in [(112u32, a), (162, b)] {
+                state.extend(id.to_le_bytes());
+                state.extend(f64::from(value).to_le_bytes());
+            }
+            let loaded = StratumParams::default();
+            assert!(decode_state(&loaded, &state));
+            assert_eq!(loaded.osc_a_warp_mode.value().to_index(), usize::from(a), "Osc A saved as {a}");
+            assert_eq!(loaded.osc_b_warp_mode.value().to_index(), usize::from(b), "Osc B saved as {b}");
+        }
+        let saved = StratumParams::default();
+        saved.osc_a_warp_mode.set_value(WarpMode::Spectral);
+        saved.osc_b_warp_mode.set_value(WarpMode::Quantize);
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &encode_state(&saved)));
+        assert_eq!(loaded.osc_a_warp_mode.value(), WarpMode::Spectral);
+        assert_eq!(loaded.osc_b_warp_mode.value(), WarpMode::Quantize);
+    }
+
+    /// Spectral at an amount of 0 is Off: every sample is the same as with
+    /// both warps off, to the bit, with every source playing.
+    #[test]
+    fn spectral_at_an_amount_of_0_plays_as_off_does() {
+        let notes = [NoteEvent::on(0, 1, 45, 1.0), NoteEvent::on(300, 2, 64, 0.7), NoteEvent::off(9_000, 1, 45, 0.0)];
+        let plain = every_source(TableChoice::VowelWalk, 0.3);
+        let spectral = every_source(TableChoice::VowelWalk, 0.3);
+        for (_, _, mode_id) in WARPS {
+            spectral.set_plain(mode_id, warp_value(WarpMode::Spectral));
+            spectral.set_plain(mode_id + 1, 0.0);
+        }
+        let played = render(&plain, SR, 512, &notes, &[], 16_000);
+        assert!(peak(&played.out) > 0.0);
+        assert!(render(&spectral, SR, 512, &notes, &[], 16_000).out == played.out);
+    }
+
+    /// Spectral at the least amount above 0 sounds as Off does, to within a
+    /// thousandth: its cycle is the table's own, all but unstretched.
+    #[test]
+    fn a_touch_of_spectral_sounds_as_off_does() {
+        let (table, position) = SAW;
+        let notes = chord([45, 57]);
+        let plain = render(&warped_on(table, position, WarpMode::Off, 0.0), SR, 512, &notes, &[], 9_600);
+        let touched = render(&warped_on(table, position, WarpMode::Spectral, 1e-6), SR, 512, &notes, &[], 9_600);
+        assert_finite(&touched.out, "Spectral at 1e-6");
+        let difference: Vec<f32> = touched.out[0].iter().zip(&plain.out[0]).map(|(a, b)| a - b).collect();
+        let (off, by) = (rms(&plain.out[0]), rms(&difference));
+        assert!(off > 0.1 * FULL_SOURCE, "Off is too quiet to compare: {off}");
+        assert!(by < 1e-3 * off, "changed by {by}, against {off}");
+    }
+
+    /// Spectral changes the sound of a saw, and plays at the note's pitch:
+    /// the stretched wave repeats with the note.
+    #[test]
+    fn spectral_changes_the_wave_and_keeps_the_pitch() {
+        let (table, position) = SAW;
+        let plain = render(&warped_on(table, position, WarpMode::Off, 0.0), SR, 512, &chord([57]), &[], 9_600);
+        for amount in [0.3, 0.8, 1.0] {
+            let what = format!("Spectral at {amount}");
+            let played = render(&warped_on(table, position, WarpMode::Spectral, amount), SR, 512, &chord([57]), &[], 9_600);
+            assert_finite(&played.out, &what);
+            let steady = &played.out[0][4_800..];
+            let difference: Vec<f32> = steady.iter().zip(&plain.out[0][4_800..]).map(|(a, b)| a - b).collect();
+            assert!(rms(&difference) > 0.1 * FULL_SOURCE, "{what}: changed by {}", rms(&difference));
+            // A note's cycle at 220 Hz is 218.18 samples, so eleven cycles
+            // are 2,400 samples, near enough.
+            let (first, later) = (&steady[..2_400], &steady[2_400..4_800]);
+            let drift: Vec<f32> = first.iter().zip(later).map(|(a, b)| a - b).collect();
+            assert!(rms(&drift) < 0.1 * rms(first), "{what}: not at the note's pitch");
+        }
+    }
+
+    /// Spectral's amount, and the position, each from a quarter to three
+    /// quarters and back, over and over, under a held A4: never steeper than
+    /// half as much again as the steepest it is held still anywhere in
+    /// between. Each change is remade every 10 ms and crossfaded to.
+    #[test]
+    fn moving_spectrals_amount_or_position_does_not_click() {
+        let between = || (5..=15).map(|twentieths| f64::from(twentieths) / 20.0);
+        // The amount on a saw, then the position in Vowel Walk at half the
+        // amount; the parameter moved, by its ID.
+        let cases = [("amount", SAW.0, None, 113), ("position", TableChoice::VowelWalk, Some(0.5), 110)];
+        for (what, table, amount, id) in cases {
+            let patch = |value: f64| match amount {
+                None => warped_on(table, SAW.1, WarpMode::Spectral, value),
+                Some(amount) => warped_on(table, value, WarpMode::Spectral, amount),
+            };
+            let still = between().fold(0.0f32, |still, value| {
+                let played = render(&patch(value), SR, 512, &chord([69]), &[], 9_600);
+                still.max(max_step(&played.out[0]))
+            });
+            let limit = 1.5 * still;
+            let params = patch(0.25);
+            let mut value = 0.25;
+            let played = render_changing(&params, SR, 1_009, &chord([69]), &[], 16 * 1_009, |_| {
+                value = 1.0 - value;
+                params.set_plain(id, value);
+            });
+            assert_finite(&played.out, what);
+            assert!(peak(&played.out) > 0.1 * FULL_SOURCE, "moving the {what}: peak {}", peak(&played.out));
+            let step = max_step(&played.out[0]);
+            assert!(step < limit, "moving the {what}: stepped by {step}, limit {limit}");
+        }
+    }
+
+    /// Osc A's warp mode from Off to Spectral and back, and from Spectral to
+    /// Bend and back, under a held A4 on a saw at half the amount, first
+    /// with time for each crossfade to finish, then without: never steeper
+    /// than half as much again as the steepest of the modes held still.
+    #[test]
+    fn changing_to_and_from_spectral_does_not_click() {
+        let (table, position) = SAW;
+        for other in [WarpMode::Off, WarpMode::Bend] {
+            let modes = [other, WarpMode::Spectral];
+            let still = modes.iter().fold(0.0f32, |still, &mode| {
+                let played = render(&warped_on(table, position, mode, 0.5), SR, 512, &chord([69]), &[], 9_600);
+                still.max(max_step(&played.out[0]))
+            });
+            let limit = 1.5 * still;
+            for block in [1_009, 50] {
+                let params = warped_on(table, position, modes[0], 0.5);
+                let mut turn = 0;
+                let played = render_changing(&params, SR, block, &chord([69]), &[], 16 * 1_009, |_| {
+                    turn += 1;
+                    params.set_plain(112, warp_value(modes[turn % 2]));
+                });
+                let what = format!("{} and Spectral, every {block} samples", other.name());
+                assert!(peak(&played.out) > 0.1 * FULL_SOURCE, "{what}: peak {}", peak(&played.out));
+                let step = max_step(&played.out[0]);
+                assert!(step < limit, "{what}: stepped by {step}, limit {limit}");
+            }
+        }
+    }
+
+    /// Spectral in unison: each copy reads the voice's stretched cycle at
+    /// its own pitch and place in the stereo field, so the two sides differ,
+    /// and every sample is finite. In Mono and Legato, where the note moves
+    /// from voice to voice, it plays on, finite, too.
+    #[test]
+    fn spectral_plays_in_unison_and_in_every_voice_mode() {
+        let (table, position) = SAW;
+        let notes = [NoteEvent::on(0, 1, 45, 1.0), NoteEvent::on(2_000, 2, 52, 1.0), NoteEvent::off(5_000, 2, 52, 0.0)];
+        for voice_mode in [VoiceMode::Poly, VoiceMode::Mono, VoiceMode::Legato] {
+            let params = warped_on(table, position, WarpMode::Spectral, 0.7);
+            params.osc_a_unison.set_value(4);
+            params.voice_mode.set_value(voice_mode);
+            let played = render(&params, SR, 512, &notes, &[], 9_600);
+            let what = format!("{voice_mode:?}");
+            assert_finite(&played.out, &what);
+            assert!(!sides_match(&played), "{what}: the left and the right are the same");
+            assert!(peak(&played.out) > 0.1 * FULL_SOURCE, "{what}: peak {}", peak(&played.out));
         }
     }
 
@@ -3890,9 +4068,9 @@ mod tests {
             params.osc_b_table.set_index(u32::from(i + 5) % 16);
             params.filt1_type.set_index(u32::from(i) % 4);
             params.filt1_cutoff.set_value(if i % 2 == 0 { 200.0 } else { 12_000.0 });
-            // Every warp mode in turn on each oscillator.
-            params.osc_a_warp_mode.set_index(u32::from(i) % 6);
-            params.osc_b_warp_mode.set_index(u32::from(i + 3) % 6);
+            // Every warp mode in turn on each oscillator, Spectral too.
+            params.osc_a_warp_mode.set_index(u32::from(i) % 7);
+            params.osc_b_warp_mode.set_index(u32::from(i + 3) % 7);
             // Every unison count in turn on each oscillator.
             params.osc_a_unison.set_value(i64::from(i % 8) + 1);
             params.osc_b_unison.set_value(i64::from((i + 3) % 8) + 1);
@@ -3993,8 +4171,14 @@ mod tests {
     /// [`CPU_BLOCKS`] blocks after `warm_up` blocks more: the share of one
     /// core they take, in percent, from the fastest of a few runs, as the
     /// others lost time to something else. Unoptimised, one run is plenty.
-    #[allow(clippy::cast_precision_loss)]
     fn cpu_percent(params: &StratumParams, warm_up: usize) -> f64 {
+        cpu_percent_changing(params, warm_up, |_| {})
+    }
+
+    /// [`cpu_percent`], with `change` called before each block with how many
+    /// blocks have been played in that run, to change `params` as it plays.
+    #[allow(clippy::cast_precision_loss)]
+    fn cpu_percent_changing(params: &StratumParams, warm_up: usize, mut change: impl FnMut(usize)) -> f64 {
         use std::time::Instant;
 
         params.set_sample_rate(SR);
@@ -4016,12 +4200,14 @@ mod tests {
             for (id, key) in (0..16).zip(48..64) {
                 ctx.notes.push(NoteEvent::on(0, id, key, 1.0));
             }
-            for _ in 0..warm_up {
+            for block in 0..warm_up {
+                change(block);
                 let _ = Stratum::process(&mut state, params, &mut buffer, &mut ctx);
                 ctx.clear_events();
             }
             let start = Instant::now();
-            for _ in 0..CPU_BLOCKS {
+            for block in warm_up..warm_up + CPU_BLOCKS {
+                change(block);
                 let _ = Stratum::process(&mut state, params, &mut buffer, &mut ctx);
                 ctx.clear_events();
             }
@@ -4086,6 +4272,57 @@ mod tests {
         let percent = cpu_percent(&params, 0);
         report_cpu(
             "16 voices of every source through filter 1, Osc A warped by FM and Osc B by Sync",
+            percent,
+            &CPU_BUDGET,
+        );
+    }
+
+    /// The same with both oscillators warped by Spectral at 0.6, held still:
+    /// each voice makes each slot's stretched cycle once, as its note starts,
+    /// and reads it from then on. Timed against the wavetable budget,
+    /// [`CPU_BUDGET`].
+    #[test]
+    fn sixteen_spectral_voices_fit_the_cpu_budget() {
+        let params = every_source(TableChoice::VowelWalk, 0.5);
+        params.filt1_cutoff.set_value(2_000.0);
+        params.filt1_resonance.set_value(0.5);
+        params.filt1_drive.set_value(0.5);
+        for (_, _, mode_id) in WARPS {
+            params.set_plain(mode_id, warp_value(WarpMode::Spectral));
+            params.set_plain(mode_id + 1, 0.6);
+        }
+        let percent = cpu_percent(&params, 0);
+        report_cpu(
+            "16 voices of every source through filter 1, both oscillators warped by Spectral, held still",
+            percent,
+            &CPU_BUDGET,
+        );
+    }
+
+    /// The same with both slots' positions swept from 0.2 to 0.8 and back
+    /// each block, each sweep taking the position's 10 ms smoothing: every
+    /// voice remakes both its slots' stretched cycles every 10 ms, with an
+    /// inverse transform each, and reads two cycles a slot as it crossfades
+    /// between them. The most Spectral takes, timed against the wavetable
+    /// budget, [`CPU_BUDGET`].
+    #[test]
+    fn sixteen_spectral_voices_moving_fit_the_cpu_budget() {
+        let params = every_source(TableChoice::VowelWalk, 0.5);
+        params.filt1_cutoff.set_value(2_000.0);
+        params.filt1_resonance.set_value(0.5);
+        params.filt1_drive.set_value(0.5);
+        for (_, _, mode_id) in WARPS {
+            params.set_plain(mode_id, warp_value(WarpMode::Spectral));
+            params.set_plain(mode_id + 1, 0.6);
+        }
+        let percent = cpu_percent_changing(&params, 0, |block| {
+            let position = if block % 2 == 0 { 0.8 } else { 0.2 };
+            params.osc_a_position.set_value(position);
+            params.osc_b_position.set_value(position);
+        });
+        report_cpu(
+            "16 voices of every source through filter 1, both oscillators warped by Spectral, both positions \
+             sweeping, so every voice remakes its cycles every 10 ms",
             percent,
             &CPU_BUDGET,
         );

@@ -60,6 +60,39 @@ impl Oscillator {
         Self { phase: self.phase, ..Self::new(step) }
     }
 
+    /// The tables' level for this pitch: the one with the most harmonics
+    /// that all fit under the Nyquist frequency, or the last, a sine.
+    #[inline]
+    #[must_use]
+    pub fn level(&self) -> usize {
+        self.level
+    }
+
+    /// The wave now in `cycle`, a power of two long, rather than in a table:
+    /// the same cubic curve through the two samples on either side as
+    /// [`Self::read_cycles`] reads. For Spectral warp's cycles
+    /// (`crate::spectral`), made for a level at least this pitch's.
+    #[inline]
+    #[must_use]
+    pub fn read_cycle(&self, cycle: &[f32]) -> f32 {
+        const THIRD: f32 = 1.0 / 3.0;
+        const SIXTH: f32 = 1.0 / 6.0;
+        let len = cycle.len();
+        let x = self.phase * len as u32 as f32;
+        // `as` turns anything below 0, and NaN, into 0.
+        let i = x as u32;
+        let t = x - i as f32;
+        let i = i as usize;
+        // Adding `wrap` steps back one sample.
+        let wrap = len - 1;
+        let sample = |offset| cycle[(i + offset) & wrap];
+        let (a, b, c, d) = (sample(wrap), sample(0), sample(1), sample(2));
+        let c1 = c - a * THIRD - b * 0.5 - d * SIXTH;
+        let c2 = (a + c) * 0.5 - b;
+        let c3 = (d - a) * SIXTH + (b - c) * 0.5;
+        ((c3 * t + c2) * t + c1) * t + b
+    }
+
     /// The wave's value now, at a `position` in the table from 0, its first
     /// frame, to 1, its last.
     #[must_use]
@@ -183,6 +216,11 @@ impl Oscillator {
     /// phase by, at most 1 either way at full scale; no other mode reads it.
     /// Off is [`Self::read`], to the bit.
     ///
+    /// Spectral moves the wave's harmonics, which no way of reading the
+    /// table's cycle does: a voice reads its own stretched cycle instead
+    /// (`crate::spectral`, with [`Self::read_cycle`]). Here it reads the
+    /// plain wave.
+    ///
     /// A warp that reads the cycle up to `2^octaves` times as fast as the
     /// note reads from a level with fewer harmonics: see [`Self::levels`].
     #[must_use]
@@ -202,7 +240,7 @@ impl Oscillator {
         let read = |phase| levels.read(place, phase);
         let phase = self.phase;
         match warp.shape {
-            Shape::Off => self.read_placed(place),
+            Shape::Off | Shape::Spectral(_) => self.read_placed(place),
             Shape::Bend(c) => read(bend(phase, c)),
             Shape::Sync(ratio) => {
                 // Slowed smoothly short of the Nyquist frequency on high
@@ -660,6 +698,26 @@ mod tests {
 
     // ── Warps ──────────────────────────────────────────────────────
 
+    /// Reading a cycle by itself gives what reading the same cycle in a
+    /// table does, to within float rounding, at every level's length and all
+    /// through the cycle.
+    #[test]
+    fn reading_a_cycle_matches_reading_it_in_a_table() {
+        let table = three_frames();
+        let mut levels = std::collections::BTreeSet::new();
+        for octave in -1..12 {
+            let mut osc = Oscillator::new(8.0 * 2f32.powi(octave) / 48_000.0).at_phase(0.77);
+            levels.insert(osc.level());
+            let cycle = table.cycle(1, osc.level());
+            for _ in 0..3_000 {
+                let (got, want) = (osc.read_cycle(cycle), osc.read_at(&table, 1, 0.0));
+                assert!((got - want).abs() <= 1e-6, "level {}, phase {}: {got}, not {want}", osc.level, osc.phase);
+                osc.advance();
+            }
+        }
+        assert_eq!(levels.len(), LEVELS, "not every level was read");
+    }
+
     /// Off reads exactly what the plain oscillator does, whatever its amount
     /// and whatever the modulator.
     #[test]
@@ -724,13 +782,15 @@ mod tests {
             Shape::Fm(depth) => read(wrap_phase(osc.phase + depth * modulator)),
             Shape::Quantize(steps) => read(wrap_phase(quantize(osc.phase, steps))),
             Shape::Sync(_) => unreachable!("Sync reads differently now"),
+            Shape::Spectral(_) => unreachable!("Spectral came after Sync's smoothing"),
         }
     }
 
     /// Smoothing Sync changed nothing else: Sync at an amount of 0 reads the
-    /// plain wave, and every other mode, Off too, reads what it did before,
-    /// to the bit, on low, high and the highest notes, at amounts across the
-    /// range.
+    /// plain wave, and every other mode that was there then, Off too, reads
+    /// what it did before, to the bit, on low, high and the highest notes,
+    /// at amounts across the range. Adding Spectral changed none of them
+    /// either: this is what they read before it too.
     #[test]
     fn only_sync_reads_differently() {
         let tables = factory_tables();
@@ -744,7 +804,8 @@ mod tests {
                     let plain = osc.read_placed(&place);
                     let sync = osc.read_warped_placed(&place, &Warp::new(WarpMode::Sync.to_index(), 0.0), modulator);
                     assert_eq!(sync.to_bits(), plain.to_bits(), "{}, Sync at 0, {hz} Hz", choice.name());
-                    for mode in (0..WARP_MODES).filter(|&mode| mode != WarpMode::Sync.to_index()) {
+                    let before = |&mode: &usize| mode != WarpMode::Sync.to_index() && mode != WarpMode::Spectral.to_index();
+                    for mode in (0..WARP_MODES).filter(before) {
                         for amount in [0.0, 0.1, 0.45, 0.8, 1.0] {
                             let warp = Warp::new(mode, amount);
                             let now = osc.read_warped_placed(&place, &warp, modulator);

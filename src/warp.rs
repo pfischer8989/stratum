@@ -35,6 +35,12 @@
 //! - **Quantize** reads the cycle in steps, each the middle of its step:
 //!   from 2048 steps a cycle at an amount of 0 down to 2 at 1, halving
 //!   evenly across the amount.
+//! - **Spectral** stretches the wave's spectrum: harmonic `k` moves to
+//!   `k^e`, with `e` from 1 (no stretch) up to 1 + [`SPECTRAL_STRETCH`],
+//!   in a straight line with the amount, while the pitch stays. That moves
+//!   harmonics rather than the read, so it is not a phase warp: each voice
+//!   makes its own stretched cycle from the table's spectra and reads that
+//!   (see `crate::spectral`).
 //!
 //! A warp can read the cycle faster than the note's pitch does, which would
 //! bring harmonics past the Nyquist frequency. The oscillator reads a table
@@ -48,8 +54,8 @@
 //! as they always have. While a slot crossfades between the two modes, the
 //! wavetable side of the crossfade is warped.
 //!
-//! The modes' order is part of the saved-project contract: a later mode, such
-//! as a spectral stretch, goes at the end, after Quantize.
+//! The modes' order is part of the saved-project contract: a later mode goes
+//! at the end, after Spectral, as Spectral went after Quantize.
 
 #![allow(clippy::cast_precision_loss)]
 
@@ -67,10 +73,11 @@ pub enum WarpMode {
     #[name = "FM"]
     Fm,
     Quantize,
+    Spectral,
 }
 
 /// How many [`WarpMode`]s there are.
-pub const WARP_MODES: usize = 6;
+pub const WARP_MODES: usize = 7;
 
 /// How far each mode goes at an amount of 1. Bend's curve gets up to 2 to the
 /// [`BEND_OCTAVES`] times as steep at the end of the cycle.
@@ -94,6 +101,9 @@ pub const FM_DEPTH: f32 = 1.0;
 /// 2048 and 2.
 pub const QUANTIZE_FINEST: f32 = 11.0;
 pub const QUANTIZE_COARSEST: f32 = 1.0;
+/// Spectral moves harmonic `k` to `k^e`, `e` going up to 1 plus this at an
+/// amount of 1: there, harmonic 2 moves to 4, 3 to 9 and 10 to 100.
+pub const SPECTRAL_STRETCH: f32 = 1.0;
 
 /// One warp mode at one amount, worked out once a sample for every voice.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,6 +119,8 @@ pub enum Shape {
     Fm(f32),
     /// Quantize's steps a cycle.
     Quantize(f32),
+    /// Spectral's exponent `e`, from 1 up: harmonic `k` moves to `k^e`.
+    Spectral(f32),
 }
 
 /// A warp, ready to read with: its shape, and how many octaves faster than
@@ -130,13 +142,15 @@ impl Warp {
     /// Sync, Formant and FM at an amount of 0 are Off: they would read the
     /// plain wave anyway, to the bit (Sync but for the sign of a wave of
     /// exactly 0), so the oscillator reads it straight, and FM does not read
-    /// the other oscillator. Bend and Quantize at 0 are not quite the plain
-    /// wave, so they stay as they are.
+    /// the other oscillator. Spectral at 0 is Off too: it would make the
+    /// plain wave again, to within float rounding, so the oscillator reads the
+    /// plain wave itself and makes nothing. Bend and Quantize at 0 are not
+    /// quite the plain wave, so they stay as they are.
     #[must_use]
     pub fn new(mode: usize, amount: f32) -> Self {
         // Not `clamp`, which would let a NaN through.
         let amount = if amount > 0.0 { amount.min(1.0) } else { 0.0 };
-        if amount == 0.0 && matches!(mode, 2..=4) {
+        if amount == 0.0 && matches!(mode, 2..=4 | 6) {
             return Self::OFF;
         }
         let shape = match mode {
@@ -148,10 +162,13 @@ impl Warp {
             }
             4 => Shape::Fm(FM_DEPTH * amount),
             5 => Shape::Quantize((QUANTIZE_FINEST + (QUANTIZE_COARSEST - QUANTIZE_FINEST) * amount).exp2()),
+            6 => Shape::Spectral(1.0 + SPECTRAL_STRETCH * amount),
             _ => Shape::Off,
         };
         let octaves = match shape {
-            Shape::Off | Shape::Quantize(_) => 0.0,
+            // Spectral's cycle goes by at the note's speed, and keeps only
+            // the harmonics that fit under the Nyquist frequency there.
+            Shape::Off | Shape::Quantize(_) | Shape::Spectral(_) => 0.0,
             Shape::Bend(_) => BEND_OCTAVES * amount,
             Shape::Sync(_) => SYNC_OCTAVES * amount,
             Shape::Formant(..) => FORMANT_OCTAVES * amount,
@@ -172,6 +189,16 @@ impl Warp {
     #[must_use]
     pub fn is_off(&self) -> bool {
         matches!(self.shape, Shape::Off)
+    }
+
+    /// Spectral's exponent, if it is Spectral: a voice then reads its own
+    /// stretched cycle, not the table.
+    #[must_use]
+    pub fn spectral(&self) -> Option<f32> {
+        match self.shape {
+            Shape::Spectral(exponent) => Some(exponent),
+            _ => None,
+        }
     }
 }
 
@@ -268,20 +295,21 @@ mod tests {
     #[test]
     fn the_modes_are_the_parameters_choices_in_order() {
         let names: Vec<&str> = (0..WarpMode::variant_count()).map(|i| WarpMode::from_index(i).name()).collect();
-        assert_eq!(names, ["Off", "Bend", "Sync", "Formant", "FM", "Quantize"]);
+        assert_eq!(names, ["Off", "Bend", "Sync", "Formant", "FM", "Quantize", "Spectral"]);
         assert_eq!(WarpMode::variant_count(), WARP_MODES);
     }
 
     /// Each mode at an amount of 0 reads the cycle as it is, or as near as
-    /// Bend's straight line and Quantize's finest steps come: Sync, Formant
-    /// and FM, which would read it as it is, are Off. Off ignores the amount.
+    /// Bend's straight line and Quantize's finest steps come: Sync, Formant,
+    /// FM and Spectral, which would read it as it is, are Off. Off ignores
+    /// the amount.
     #[test]
     fn at_an_amount_of_0_each_mode_is_plain() {
         for mode in 0..WARP_MODES {
             let warp = Warp::new(mode, 0.0);
             assert_eq!(warp.octaves, 0.0, "mode {mode}");
             match warp.shape {
-                Shape::Off => assert!(matches!(mode, 0 | 2..=4), "mode {mode} is Off"),
+                Shape::Off => assert!(matches!(mode, 0 | 2..=4 | 6), "mode {mode} is Off"),
                 Shape::Bend(c) => assert_eq!((mode, c), (1, 1.0)),
                 Shape::Quantize(steps) => assert_eq!((mode, steps), (5, 2048.0)),
                 shape => panic!("mode {mode} at 0 is {shape:?}"),
@@ -291,6 +319,8 @@ mod tests {
         assert_eq!(Warp::new(2, 1e-6).shape, Shape::Sync((SYNC_OCTAVES * 1e-6).exp2()));
         assert!(matches!(Warp::new(3, 1e-6).shape, Shape::Formant(..)));
         assert!(Warp::new(4, 1e-6).is_fm());
+        assert_eq!(Warp::new(6, 1e-6).shape, Shape::Spectral(1.0 + SPECTRAL_STRETCH * 1e-6));
+        assert_eq!(Warp::new(6, 0.0).spectral(), None);
         for amount in [0.0, 0.3, 1.0, -5.0, 7.0, f32::NAN, f32::INFINITY] {
             assert_eq!(Warp::new(0, amount), Warp::OFF, "amount {amount}");
         }
@@ -312,6 +342,9 @@ mod tests {
         assert_eq!(Warp::new(3, 1.0).shape, Shape::Formant(8.0, 0.125));
         assert_eq!(Warp::new(4, 1.0).shape, Shape::Fm(1.0));
         assert_eq!(Warp::new(5, 1.0).shape, Shape::Quantize(2.0));
+        assert_eq!(Warp::new(6, 1.0).shape, Shape::Spectral(2.0));
+        assert_eq!(Warp::new(6, 0.5).spectral(), Some(1.5));
+        assert_eq!(Warp::new(5, 0.5).spectral(), None);
     }
 
     /// Bend keeps the cycle's ends where they are and never turns back.
@@ -436,6 +469,7 @@ mod tests {
             let fm = if amount == 0.0 { 0.0 } else { (1.0 + std::f32::consts::TAU * depth).log2() };
             assert_eq!(Warp::new(4, amount).octaves, fm);
             assert_eq!(Warp::new(5, amount).octaves, 0.0);
+            assert_eq!(Warp::new(6, amount).octaves, 0.0);
         }
     }
 }

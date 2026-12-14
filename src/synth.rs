@@ -12,6 +12,12 @@
 //! voice plays exactly what it did before there was unison, the same on both
 //! sides. Grains ignore the unison, as they ignore the warp.
 //!
+//! A slot warped by Spectral reads, in each voice, a cycle of the voice's own,
+//! made from the table's spectra with its harmonics moved (`crate::spectral`),
+//! and remade, and crossfaded to, at most every 10 ms while what it is made
+//! from changes. Each voice keeps two such cycles for each slot, allocated
+//! with the voices. Its unison copies all read the voice's cycles.
+//!
 //! Notes share the voices as the [`VoiceMode`] says: in Poly, the default,
 //! each note has a voice of its own; in Mono and Legato one note sounds at a
 //! time, the newest held, in one voice, and letting it go goes back to the
@@ -37,6 +43,7 @@ use crate::grain_view::{GrainPicture, GrainView};
 use crate::granular::{Feed, GrainCloud, GrainSettings, Source};
 use crate::oscillator::{Oscillator, Place};
 use crate::sample::{Sample, SampleBank, SLOTS};
+use crate::spectral::{self, Cycles, Recipe, Resynth};
 use crate::warp::{Warp, WARP_MODES};
 use crate::wavetable::Wavetable;
 
@@ -357,16 +364,67 @@ impl Warping {
         self.playing.is_off() && self.leaving_share == 0.0
     }
 
-    /// `osc`'s wave now, warped, at `places`, with `modulator` for FM. With
-    /// Off alone playing, it is [`Places::read`], to the bit.
-    fn read(&self, osc: &Oscillator, places: &Places<'_>, modulator: f32) -> f32 {
-        let mut wave = places.read_warped(osc, &self.playing, modulator);
+    /// Spectral's exponent, if either mode heard is Spectral, which reads
+    /// each voice's own cycles. The two modes are never both Spectral.
+    fn spectral(&self) -> Option<f32> {
+        let leaving = if self.leaving_share > 0.0 { self.leaving.spectral() } else { None };
+        self.playing.spectral().or(leaving)
+    }
+
+    /// `osc`'s wave now, warped, at `places`, with `modulator` for FM, and
+    /// in the voice's `cycles` for Spectral. With Off alone playing, it is
+    /// [`Places::read`], to the bit.
+    fn read(&self, osc: &Oscillator, places: &Places<'_>, modulator: f32, cycles: &Cycles) -> f32 {
+        let read = |warp: &Warp| {
+            if warp.spectral().is_some() { cycles.read(osc) } else { places.read_warped(osc, warp, modulator) }
+        };
+        let mut wave = read(&self.playing);
         if self.leaving_share > 0.0 {
-            let leaving = places.read_warped(osc, &self.leaving, modulator);
+            let leaving = read(&self.leaving);
             wave += (leaving - wave) * self.leaving_share;
         }
         wave
     }
+}
+
+/// Readies one voice's Spectral cycles for one slot this sample, for its
+/// `oscs`, the first `reading` of them heard: made as `recipe` says, bar the
+/// level, which keeps the harmonics that fit under the Nyquist frequency for
+/// the sharpest of them. With no recipe, as when Spectral is not heard, it
+/// forgets them.
+fn ready_cycles(
+    cycles: &mut Cycles,
+    recipe: Option<Recipe>,
+    oscs: &[Oscillator; MAX_UNISON],
+    reading: usize,
+    resynth: &mut Resynth,
+    tables: &[Wavetable],
+    period: u32,
+) {
+    match recipe {
+        Some(recipe) => {
+            let heard = &oscs[..reading.clamp(1, MAX_UNISON)];
+            let level = heard.iter().map(Oscillator::level).max().unwrap_or(recipe.level);
+            cycles.follow(&Recipe { level, ..recipe }, resynth, tables, period);
+        }
+        None => cycles.forget(),
+    }
+}
+
+/// What a slot's Spectral cycles are made from this sample, if Spectral is
+/// heard in `warp`, bar each voice's level: the table, or tables, playing in
+/// `tables`, at `position`.
+fn spectral_recipe(warp: &Warping, tables: &Fade, position: f32) -> Option<Recipe> {
+    let exponent = warp.spectral()?;
+    let leaving_share = tables.leaving_share;
+    Some(Recipe {
+        playing: tables.playing,
+        leaving: if leaving_share > 0.0 { tables.leaving } else { 0 },
+        leaving_share,
+        position,
+        exponent,
+        level: 0,
+    })
 }
 
 /// The warp a slot's mode playing was at, last worked out, and the mode and
@@ -579,7 +637,8 @@ fn feed<'a>(slot: &Osc, tables: &Fade, wavetables: &'a [Wavetable], samples: &'a
 /// `feed`, or both while one fades into the other. `granular` is how much of
 /// it is the cloud. A part not heard is not played, so a cloud holds still
 /// while its slot is a wavetable oscillator. `other` is the other slot's
-/// plain wave, for FM: it is worked out only if FM is heard.
+/// plain wave, for FM: it is worked out only if FM is heard. `cycles` are
+/// the voice's for Spectral, readied this sample if Spectral is heard.
 #[allow(clippy::too_many_arguments)]
 fn slot_wave(
     slot: &Osc,
@@ -589,13 +648,14 @@ fn slot_wave(
     other: impl FnOnce() -> f32,
     feed: &Feed<'_>,
     osc: &Oscillator,
+    cycles: &Cycles,
     cloud: &mut GrainCloud,
     sample_rate: f32,
 ) -> f32 {
     let mut wave = 0.0;
     if granular < 1.0 {
         let modulator = if warp.is_fm() { other() } else { 0.0 };
-        wave = warp.read(osc, places, modulator) * (1.0 - granular);
+        wave = warp.read(osc, places, modulator, cycles) * (1.0 - granular);
     }
     if granular > 0.0 {
         wave += cloud.next_from(feed, &slot.grains, sample_rate) * granular;
@@ -608,7 +668,8 @@ fn slot_wave(
 /// each copy in `oscs` warped as `warp` warps the one oscillator, and panned
 /// by its gains. With the warp off, the copies read their table together,
 /// the cheaper way, [`Places::read_copies`]. For FM, `other(k)` is the plain
-/// wave copy `k` reads: see [`Synth::tick`]. The grain cloud plays once, in the middle, as
+/// wave copy `k` reads: see [`Synth::tick`]. For Spectral, every copy reads
+/// the voice's `cycles`. The grain cloud plays once, in the middle, as
 /// it does with one copy.
 #[allow(clippy::too_many_arguments)]
 fn wide_slot_wave(
@@ -620,6 +681,7 @@ fn wide_slot_wave(
     feed: &Feed<'_>,
     oscs: &[Oscillator; MAX_UNISON],
     unison: &Unison,
+    cycles: &Cycles,
     cloud: &mut GrainCloud,
     sample_rate: f32,
 ) -> [f32; 2] {
@@ -637,7 +699,7 @@ fn wide_slot_wave(
             let copies = oscs.iter().zip(unison.gains).take(unison.reading);
             for (copy, (osc, [to_left, to_right])) in copies.enumerate() {
                 let modulator = if fm { other(copy) } else { 0.0 };
-                let copy_wave = warp.read(osc, places, modulator);
+                let copy_wave = warp.read(osc, places, modulator, cycles);
                 left += copy_wave * to_left;
                 right += copy_wave * to_right;
             }
@@ -846,6 +908,10 @@ pub struct Synth {
     warp_memo: [WarpMemo; SLOTS],
     /// Osc A's and Osc B's unison.
     unison: [Unison; SLOTS],
+    /// What Spectral makes cycles with, and each voice's cycles for Osc A
+    /// and Osc B: `cycles[i]` for `tones[i]`, moving with it.
+    resynth: Resynth,
+    cycles: Vec<[Cycles; SLOTS]>,
     /// Whether the voices played the two sides apart last sample: a slot
     /// not all grain cloud had more of its unison heard than its one copy at
     /// a gain of 1.
@@ -872,6 +938,22 @@ pub struct Synth {
     mono: Option<usize>,
 }
 
+/// Sets every voice's Spectral clocks, for each slot, spread evenly across a
+/// period at `sample_rate`, so the voices make their cycles in different
+/// samples, and forgets their cycles.
+fn spread_clocks(cycles: &mut [[Cycles; SLOTS]], sample_rate: f32) {
+    let period = spectral::period(sample_rate) as usize;
+    for (voice, slots) in cycles.iter_mut().enumerate() {
+        for (slot, cycles) in slots.iter_mut().enumerate() {
+            cycles.forget();
+            let nth = voice * SLOTS + slot;
+            #[allow(clippy::cast_possible_truncation)]
+            let countdown = (nth * period / (MAX_VOICES * SLOTS)) as u32;
+            cycles.set_clock(countdown);
+        }
+    }
+}
+
 /// Silent voices, each with its own noise and its own scatter of grains in
 /// each slot.
 fn fresh_tones() -> [Tone; MAX_VOICES] {
@@ -890,6 +972,9 @@ impl Synth {
     pub fn new(sample_rate: f32, attack: f32, release: f32) -> Self {
         let table = NoteVoiceTable::new(MAX_VOICES);
         let before = table.voices().to_vec();
+        let mut cycles: Vec<[Cycles; SLOTS]> =
+            (0..MAX_VOICES).map(|_| std::array::from_fn(|_| Cycles::new())).collect();
+        spread_clocks(&mut cycles, sample_rate);
         Self {
             sample_rate,
             table,
@@ -907,6 +992,8 @@ impl Synth {
             warp_b: Fade::default(),
             warp_memo: [WarpMemo::default(); SLOTS],
             unison: [Unison::default(); SLOTS],
+            resynth: Resynth::new(),
+            cycles,
             stereo: false,
             filter_memo: FilterMemo::default(),
             reading: [false; SLOTS],
@@ -961,6 +1048,7 @@ impl Synth {
         self.attack = attack;
         self.release = release;
         self.tones = fresh_tones();
+        spread_clocks(&mut self.cycles, sample_rate);
         self.reading = [false; SLOTS];
         self.mono = None;
         self.table.mark_all_silent(0);
@@ -1046,6 +1134,8 @@ impl Synth {
                 let key = voice.key.clamp(0, 127) as u8;
                 let ratios = [&self.unison[0].ratios, &self.unison[1].ratios];
                 tone.start(midi_note_to_freq(key), voice.velocity, self.sample_rate, ratios);
+                // A new note makes its Spectral cycles afresh.
+                self.cycles[i].iter_mut().for_each(Cycles::forget);
                 self.starts += 1;
                 self.started[i] = self.starts;
             } else if !voice.is_gated() {
@@ -1100,16 +1190,22 @@ impl Synth {
                 Some(s) if s == n && played != Some(n) => {}
                 Some(s) => {
                     let held = self.before[s].is_gated();
+                    // Its Spectral cycles move with it.
                     self.tones.swap(s, n);
+                    self.cycles.swap(s, n);
                     if self.voice_mode == VoiceMode::Legato && held {
                         self.tones[n].repitch(hz, self.sample_rate, ratios);
                     } else {
                         self.tones[n].start(hz, voice.velocity, self.sample_rate, ratios);
+                        self.cycles[n].iter_mut().for_each(Cycles::forget);
                     }
                 }
                 // Just in from Poly: the newest note's own tone plays on.
                 None if played != Some(n) && !self.tones[n].is_silent() => {}
-                None => self.tones[n].start(hz, voice.velocity, self.sample_rate, ratios),
+                None => {
+                    self.tones[n].start(hz, voice.velocity, self.sample_rate, ratios);
+                    self.cycles[n].iter_mut().for_each(Cycles::forget);
+                }
             }
             self.mono = Some(n);
         }
@@ -1198,12 +1294,24 @@ impl Synth {
         let feed_b = feed(&sources.osc_b, &self.table_b, self.wavetables, &self.samples[1]);
         let places_a = self.table_a.places(self.wavetables, sources.osc_a.position);
         let places_b = self.table_b.places(self.wavetables, sources.osc_b.position);
+        // Spectral's cycles, where its wavetable oscillator is heard: a slot
+        // turned all the way down, or all grain cloud, reads none.
+        let heard_a = osc_a != 0.0 && self.granular_a < 1.0;
+        let heard_b = osc_b != 0.0 && self.granular_b < 1.0;
+        let recipe_a = spectral_recipe(&warp_a, &self.table_a, sources.osc_a.position).filter(|_| heard_a);
+        let recipe_b = spectral_recipe(&warp_b, &self.table_b, sources.osc_b.position).filter(|_| heard_b);
+        let period = spectral::period(self.sample_rate);
         let sample_rate = self.sample_rate;
         let mut mix = [0.0, 0.0];
         for (i, tone) in self.tones.iter_mut().enumerate() {
             if tone.is_silent() {
                 continue;
             }
+            let [cycles_a, cycles_b] = &mut self.cycles[i];
+            let (resynth, tables) = (&mut self.resynth, self.wavetables);
+            ready_cycles(cycles_a, recipe_a, &tone.osc_a, unison_a.reading, resynth, tables, period);
+            ready_cycles(cycles_b, recipe_b, &tone.osc_b, unison_b.reading, resynth, tables, period);
+            let (cycles_a, cycles_b) = (&*cycles_a, &*cycles_b);
             // A source turned all the way down is not read at all. FM reads
             // the other slot's plain wavetable wave, whatever its level or
             // mode, and never its warped wave, so the two never feed back.
@@ -1216,8 +1324,18 @@ impl Synth {
                 if single_a {
                     let other = || places_b.read(&tone.osc_a[0]);
                     let (osc, cloud) = (&tone.osc_a[0], &mut tone.cloud_a);
-                    wave +=
-                        slot_wave(slot, granular, &places_a, &warp_a, other, &feed_a, osc, cloud, sample_rate) * osc_a;
+                    wave += slot_wave(
+                        slot,
+                        granular,
+                        &places_a,
+                        &warp_a,
+                        other,
+                        &feed_a,
+                        osc,
+                        cycles_a,
+                        cloud,
+                        sample_rate,
+                    ) * osc_a;
                 } else {
                     let other = |copy: usize| places_b.read(&tone.osc_a[copy]);
                     let (oscs, cloud) = (&tone.osc_a, &mut tone.cloud_a);
@@ -1230,6 +1348,7 @@ impl Synth {
                         &feed_a,
                         oscs,
                         unison_a,
+                        cycles_a,
                         cloud,
                         sample_rate,
                     );
@@ -1242,8 +1361,18 @@ impl Synth {
                 if single_b {
                     let other = || places_a.read(&tone.osc_b[0]);
                     let (osc, cloud) = (&tone.osc_b[0], &mut tone.cloud_b);
-                    wave +=
-                        slot_wave(slot, granular, &places_b, &warp_b, other, &feed_b, osc, cloud, sample_rate) * osc_b;
+                    wave += slot_wave(
+                        slot,
+                        granular,
+                        &places_b,
+                        &warp_b,
+                        other,
+                        &feed_b,
+                        osc,
+                        cycles_b,
+                        cloud,
+                        sample_rate,
+                    ) * osc_b;
                 } else {
                     let other = |copy: usize| places_a.read(&tone.osc_b[copy]);
                     let (oscs, cloud) = (&tone.osc_b, &mut tone.cloud_b);
@@ -1256,6 +1385,7 @@ impl Synth {
                         &feed_b,
                         oscs,
                         unison_b,
+                        cycles_b,
                         cloud,
                         sample_rate,
                     );
