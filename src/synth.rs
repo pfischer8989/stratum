@@ -12,6 +12,14 @@
 //! voice plays exactly what it did before there was unison, the same on both
 //! sides. Grains ignore the unison, as they ignore the warp.
 //!
+//! Notes share the voices as the [`VoiceMode`] says: in Poly, the default,
+//! each note has a voice of its own; in Mono and Legato one note sounds at a
+//! time, the newest held, in one voice, and letting it go goes back to the
+//! newest note still held. Mono starts the envelope again for each note it
+//! moves to; Legato only changes the pitch while a note is held, so a phrase
+//! of overlapping notes is one envelope. The one voice plays its slots'
+//! unison as any voice does.
+//!
 //! AURA's [`NoteVoiceTable`] keeps which note owns which voice and reports
 //! `NOTE_END`; [`Synth`] picks the voice to steal when all are taken; a
 //! [`Tone`] per slot makes the sound. Everything is sized in [`Synth::new`],
@@ -82,6 +90,21 @@ pub enum OscMode {
     Wavetable,
     /// A cloud of grains read from the table.
     Granular,
+}
+
+/// How notes share the voices. The Voice Mode parameter lists them in this
+/// order, and saved projects depend on the names and the order: new ones go
+/// at the end.
+#[derive(Debug, ParamEnum)]
+pub enum VoiceMode {
+    /// Each note in a voice of its own, up to [`MAX_VOICES`] at once.
+    Poly,
+    /// One note at a time, the newest held; each note it moves to starts
+    /// the envelope again.
+    Mono,
+    /// One note at a time, the newest held; a note played, or gone back to,
+    /// while another is held only changes the pitch, so the envelope runs on.
+    Legato,
 }
 
 /// What a slot's grains read in granular mode. Osc A's and Osc B's Grain
@@ -717,6 +740,24 @@ impl Tone {
         }
     }
 
+    /// Carries the note on at `hz`, as legato does: the envelope, the filter
+    /// and each oscillator's place in its cycle run on, so nothing starts
+    /// again and nothing jumps; only the pitch changes, at once. Each slot's
+    /// unison copies keep their tuning by `ratios`. Grains sounding play out
+    /// at their own pitch, and new ones start at the new one.
+    fn repitch(&mut self, hz: f32, sample_rate: f32, ratios: [&[f32; MAX_UNISON]; SLOTS]) {
+        let step = hz / sample_rate;
+        self.step = step;
+        for (oscs, ratios) in [&mut self.osc_a, &mut self.osc_b].into_iter().zip(ratios) {
+            for (osc, ratio) in oscs.iter_mut().zip(ratios) {
+                *osc = osc.retuned(step * ratio);
+            }
+        }
+        self.sub.step = step / 2.0;
+        self.cloud_a.retune(step);
+        self.cloud_b.retune(step);
+    }
+
     /// The two sides become the same, the right now filtered as the left:
     /// the right moves to the left from where it was, as a residual does.
     fn join_sides(&mut self) {
@@ -822,6 +863,13 @@ pub struct Synth {
     /// The amp envelope's attack and release, in seconds, as last set.
     attack: f32,
     release: f32,
+    /// How notes share the voices, as last set.
+    voice_mode: VoiceMode,
+    /// In Mono and Legato, the voice whose tone plays the one note: the
+    /// newest held note's, or once none is held, the last one's while it
+    /// fades. Its tone moves with the note, so the voice table's ends stay
+    /// with each note. `None` before the first note, or after Poly.
+    mono: Option<usize>,
 }
 
 /// Silent voices, each with its own noise and its own scatter of grains in
@@ -866,6 +914,8 @@ impl Synth {
             response: Fade::default(),
             attack,
             release,
+            voice_mode: VoiceMode::Poly,
+            mono: None,
         }
     }
 
@@ -912,6 +962,7 @@ impl Synth {
         self.release = release;
         self.tones = fresh_tones();
         self.reading = [false; SLOTS];
+        self.mono = None;
         self.table.mark_all_silent(0);
         // A reset kills the voices for the host too: it needs no NOTE_END.
         self.event.clear();
@@ -969,6 +1020,22 @@ impl Synth {
         self.event.push(event);
         self.table.apply(&self.event);
 
+        if self.voice_mode != VoiceMode::Poly {
+            // The voice the note-on went to, as Poly finds it below.
+            let went_to = |i: &usize| {
+                let voice = self.table.voices()[*i];
+                voice.is_gated() && ((event.note_id >= 0 && voice.note_id == event.note_id) || voice != self.before[*i])
+            };
+            let played = if is_on { (0..MAX_VOICES).find(went_to) } else { None };
+            if let Some(i) = played {
+                self.starts += 1;
+                self.started[i] = self.starts;
+            }
+            self.follow_newest(played, event.sample_offset);
+            self.table.flush_ends(ends);
+            return;
+        }
+
         for (i, tone) in self.tones.iter_mut().enumerate() {
             let voice = self.table.voices()[i];
             // The table does not say which voice a note-on went to: it is the
@@ -991,6 +1058,69 @@ impl Synth {
         // Flushed per event: the table's own queue has room for one end per
         // voice, and would allocate past that.
         self.table.flush_ends(ends);
+    }
+
+    /// Plays notes as `mode` says from now on. From Poly into Mono or
+    /// Legato, the newest held note plays on in its own voice and every
+    /// other voice lets go; the notes held stay held, to go back to. From
+    /// Mono or Legato into Poly, the note sounding plays on, and the held
+    /// notes it moved on from stay silent until they are let go. Any
+    /// `NOTE_END` this causes goes out with the next sample's. Never
+    /// allocates: for the start of each block.
+    pub fn set_voice_mode(&mut self, mode: VoiceMode) {
+        if mode == self.voice_mode {
+            return;
+        }
+        let from_poly = self.voice_mode == VoiceMode::Poly;
+        self.voice_mode = mode;
+        if from_poly {
+            self.mono = None;
+            self.follow_newest(None, 0);
+        }
+    }
+
+    /// In Mono and Legato, once the voice table has taken an event: the
+    /// newest held note sounds, in one tone, and every other tone lets go.
+    /// `played` is the voice a note-on just went to. The tone sounding moves
+    /// to the newest note's voice; it starts the note again, unless the mode
+    /// is Legato and the note it played was held until this event, when it
+    /// only changes the pitch. With no note held, it lets go. A voice let go
+    /// whose tone is silent ends at `sample_offset`.
+    fn follow_newest(&mut self, played: Option<usize>, sample_offset: u32) {
+        let voices = self.table.voices();
+        let newest = (0..MAX_VOICES).filter(|&i| voices[i].is_gated()).max_by_key(|&i| self.started[i]);
+        let sounding = self.mono.filter(|&i| !self.tones[i].is_silent());
+        if let Some(n) = newest {
+            let voice = voices[n];
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let hz = midi_note_to_freq(voice.key.clamp(0, 127) as u8);
+            let ratios = [&self.unison[0].ratios, &self.unison[1].ratios];
+            match sounding {
+                // The note sounding plays on.
+                Some(s) if s == n && played != Some(n) => {}
+                Some(s) => {
+                    let held = self.before[s].is_gated();
+                    self.tones.swap(s, n);
+                    if self.voice_mode == VoiceMode::Legato && held {
+                        self.tones[n].repitch(hz, self.sample_rate, ratios);
+                    } else {
+                        self.tones[n].start(hz, voice.velocity, self.sample_rate, ratios);
+                    }
+                }
+                // Just in from Poly: the newest note's own tone plays on.
+                None if played != Some(n) && !self.tones[n].is_silent() => {}
+                None => self.tones[n].start(hz, voice.velocity, self.sample_rate, ratios),
+            }
+            self.mono = Some(n);
+        }
+        for (i, tone) in self.tones.iter_mut().enumerate() {
+            if Some(i) != newest {
+                tone.release();
+            }
+            if tone.is_silent() && !self.table.voices()[i].is_gated() {
+                self.table.mark_silent(i, sample_offset);
+            }
+        }
     }
 
     /// The next sample, on the left and on the right: the same on both sides

@@ -5,9 +5,10 @@
 //! its wavetable as a wavetable oscillator, warped or not and in unison of 1
 //! to 8 copies or not, or as a cloud of grains read from the table or from a
 //! sample loaded into the slot, a sub oscillator and noise out, mixed in each
-//! of 16 voices and shaped by filter 1 and the amp envelope. Fifteen factory presets (`src/presets.rs`) set them
-//! up. The plugin state keeps any loaded sample (`src/saved_sample.rs`).
-//! `vision.md` says what is built so far.
+//! of 16 voices (or one, in Mono and Legato) and shaped by filter 1 and the
+//! amp envelope. Fifteen factory presets (`src/presets.rs`) set them up. The
+//! plugin state keeps any loaded sample (`src/saved_sample.rs`). `vision.md`
+//! says what is built so far.
 //!
 //! ```bash
 //! cargo aura build --clap --release
@@ -59,7 +60,7 @@ use crate::grain_view::GrainView;
 use crate::granular::{GrainSettings, Window};
 use crate::meter::OutputMeter;
 use crate::sample::{LoadError, Loaded, SampleBank};
-use crate::synth::{GrainSource, Osc, OscMode, Shaping, Sources, Synth, MAX_VOICES};
+use crate::synth::{GrainSource, Osc, OscMode, Shaping, Sources, Synth, VoiceMode, MAX_VOICES};
 use crate::warp::WarpMode;
 
 // ---------------------------------------------------------------------------
@@ -428,6 +429,16 @@ pub struct StratumParams {
     )]
     pub amp_release: FloatParam,
 
+    /// How notes share the 16 voices (`src/synth.rs`): Poly, each note in a
+    /// voice of its own; Mono, one note at a time, the newest held, each
+    /// note starting the envelope again; or Legato, one note at a time,
+    /// changing only the pitch while a note is held. Letting go of the
+    /// newest note goes back to the newest note still held. Poly to begin
+    /// with, so a new instance, and every project saved before there was a
+    /// choice, plays as it did. The faceplate has no control for it yet.
+    #[param(id = 1010, name = "Voice Mode", group = "Voice", default = 0)]
+    pub voice_mode: EnumParam<VoiceMode>,
+
     /// The master level.
     #[param(
         id = 1000,
@@ -606,7 +617,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The parameters' stable text keys, by ID, for presets and the AI schema.
 /// AURA has no place for them. Level has none yet.
-pub const PARAM_KEYS: [(u32, &str); 44] = [
+pub const PARAM_KEYS: [(u32, &str); 45] = [
     (100, "osc_a.wavetable"),
     (110, "osc_a.wt_pos"),
     (112, "osc_a.warp_mode"),
@@ -651,6 +662,7 @@ pub const PARAM_KEYS: [(u32, &str); 44] = [
     (510, "env1.decay"),
     (520, "env1.sustain"),
     (530, "env1.release"),
+    (1010, "voice.mode"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -708,6 +720,9 @@ impl PluginLogic for Stratum {
         let channels = buffer.num_outputs();
         let ends = &mut context.notes_out;
         state.take_samples(&params.samples);
+        // AURA splits the block wherever the host changes it, as for the
+        // choices below.
+        state.set_voice_mode(params.voice_mode.value());
         // `notes` holds the host's CLAP notes, and `ump` exactly the notes it
         // sent as MIDI instead. `midi` mirrors both, so it is not read.
         let mut notes = context.notes.iter().peekable();
@@ -1182,6 +1197,7 @@ mod tests {
             (510, "Amp Decay", 0.001, 10.0, 0.2, ParamUnit::Seconds),
             (520, "Amp Sustain", 0.0, 1.0, 1.0, ParamUnit::None),
             (530, "Amp Release", 0.001, 10.0, 0.02, ParamUnit::Seconds),
+            (1010, "Voice Mode", 0.0, 2.0, 0.0, ParamUnit::None),
             (1000, "Level", 0.0, 1.0, 0.8, ParamUnit::None),
         ];
         for (id, name, min, max, default, unit) in kept {
@@ -1275,6 +1291,17 @@ mod tests {
         }
     }
 
+    /// A later mode goes at the end, so every saved choice keeps its
+    /// meaning.
+    #[test]
+    fn the_voice_modes_keep_their_names_and_order() {
+        let params = StratumParams::default();
+        for (value, name) in [(0.0, "Poly"), (1.0, "Mono"), (2.0, "Legato")] {
+            assert_eq!(params.format_value(1010, value).as_deref(), Some(name));
+            assert_eq!(params.parse_value(1010, name), Some(value));
+        }
+    }
+
     #[test]
     fn parameters_keep_their_text_keys() {
         assert_eq!(
@@ -1324,6 +1351,7 @@ mod tests {
                 (510, "env1.decay"),
                 (520, "env1.sustain"),
                 (530, "env1.release"),
+                (1010, "voice.mode"),
             ]
         );
         let ids = StratumParams::default().collect_values().0;
@@ -1388,6 +1416,7 @@ mod tests {
             (510, 0.5),
             (520, 0.6),
             (530, 1.5),
+            (1010, 2.0),
             (1000, 0.3),
         ];
         let saved = StratumParams::default();
@@ -2736,6 +2765,254 @@ mod tests {
         }
     }
 
+    // ── Voice modes ────────────────────────────────────────────────
+
+    /// [`full_level`] in voice mode `mode`.
+    fn in_mode(mode: VoiceMode) -> StratumParams {
+        let params = full_level();
+        params.voice_mode.set_value(mode);
+        params
+    }
+
+    /// C4 (id 1) from 0, E4 (id 2) from 4,800 and G4 (id 3) from 9,600, all
+    /// held; then G4 let go at 14,400, C4 at 19,200 and E4 at 24,000.
+    fn stacked_notes() -> [NoteEvent; 6] {
+        [
+            NoteEvent::on(0, 1, 60, 1.0),
+            NoteEvent::on(4_800, 2, 64, 1.0),
+            NoteEvent::on(9_600, 3, 67, 1.0),
+            NoteEvent::off(14_400, 3, 67, 0.0),
+            NoteEvent::off(19_200, 1, 60, 0.0),
+            NoteEvent::off(24_000, 2, 64, 0.0),
+        ]
+    }
+
+    /// The RMS of `x` as a share of a full-level sine's.
+    fn sine_share(x: &[f32]) -> f32 {
+        rms(x) / (FULL_SOURCE / 2f32.sqrt())
+    }
+
+    /// Poly is the default. Changed to Mono and back while nothing sounds,
+    /// it plays every sample and ends every note as before, all three held
+    /// notes at once. With the tests above, which pin the poly sound, every
+    /// earlier sound stays as it was.
+    #[test]
+    fn poly_is_the_default_and_plays_as_before() {
+        assert_eq!(StratumParams::default().voice_mode.value(), VoiceMode::Poly);
+        let notes = stacked_notes().map(|mut event| {
+            event.sample_offset += 1_024;
+            event
+        });
+        let poly = render(&full_level(), SR, 512, &notes, &[], 32_000);
+        for key in [60, 64, 67] {
+            let level = tone_level(&poly.out[0][12_000..14_400], hz(key), SR);
+            assert!(is_full_source(level), "key {key}: level {level}");
+        }
+        let params = in_mode(VoiceMode::Mono);
+        let switched = render_changing(&params, SR, 512, &notes, &[], 32_000, |at| {
+            if at == 512 {
+                params.voice_mode.set_value(VoiceMode::Poly);
+            }
+        });
+        assert!(switched.out == poly.out, "a voice mode left behind changed Poly");
+        assert!(switched.ends == poly.ends, "a voice mode left behind changed the ends");
+    }
+
+    /// A project saved before the voice mode holds none. It loads in Poly,
+    /// and plays as its own settings do.
+    #[test]
+    fn a_project_saved_before_the_voice_mode_loads_as_poly() {
+        let saved: [(u32, f64); 5] = [(100, 9.0), (110, 0.4), (130, 3.0), (170, 0.5), (1000, 0.3)];
+        // AURA's oldest state format: how many, then each ID and value.
+        let mut state = 5u32.to_le_bytes().to_vec();
+        for (id, value) in saved {
+            state.extend(id.to_le_bytes());
+            state.extend(value.to_le_bytes());
+        }
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &state));
+        assert_eq!(loaded.get_plain(1010), Some(0.0));
+        assert_eq!(loaded.voice_mode.value(), VoiceMode::Poly);
+
+        let by_hand = StratumParams::default();
+        for (id, value) in saved {
+            by_hand.set_plain(id, value);
+        }
+        let played = render(&loaded, SR, 512, &stacked_notes(), &[], 30_000);
+        assert!(peak(&played.out) > 0.0);
+        assert!(render(&by_hand, SR, 512, &stacked_notes(), &[], 30_000).out == played.out);
+    }
+
+    /// Mono and Legato play one note at a time, the newest held: E4 takes
+    /// over from C4, and G4 from E4. Letting G4 go goes back to E4, the
+    /// newest still held, and letting C4 go, which is not sounding, changes
+    /// nothing. The host is told each note ended once it stops sounding: G4
+    /// and C4 as they are let go, and E4 after its release.
+    #[test]
+    fn mono_and_legato_play_the_newest_held_note() {
+        for mode in [VoiceMode::Mono, VoiceMode::Legato] {
+            let played = render(&in_mode(mode), SR, 512, &stacked_notes(), &[], 30_000);
+            assert!(sides_match(&played), "{mode:?}: one unison copy plays the same on both sides");
+            let x = &played.out[0];
+            for (from, key) in [(2_400, 60), (7_200, 64), (12_000, 67), (16_800, 64), (21_600, 64)] {
+                let window = &x[from..from + 2_400];
+                for other in [60, 64, 67] {
+                    let level = tone_level(window, hz(other), SR);
+                    assert_eq!(is_full_source(level), other == key, "{mode:?} from {from}: key {other} at {level}");
+                }
+            }
+            assert!(x[24_000 + RELEASE..].iter().all(|&s| s == 0.0), "{mode:?}: sound after the release");
+            assert_eq!(ended_ids(&played), [3, 1, 2], "{mode:?}");
+            let at: Vec<u32> = played.ends.iter().map(|end| end.sample_offset).collect();
+            assert_eq!(at[..2], [14_400u32, 19_200], "{mode:?}");
+            #[allow(clippy::cast_possible_truncation)]
+            let released = 24_000..24_000 + RELEASE as u32;
+            assert!(released.contains(&at[2]), "{mode:?}: E4 ended at {}", at[2]);
+        }
+    }
+
+    /// A4, then C5 played over it at 4,800 and let go at 5,809, back to the
+    /// A4 still held. Both changes come where the wave sounding crosses
+    /// zero, so what a restart leaves of it is next to nothing. Legato only
+    /// changes the pitch: the level runs on at full through each change.
+    /// Mono starts the envelope again at each, from silence. Neither clicks:
+    /// with Osc A alone, and with every source that has a pitch.
+    #[test]
+    fn legato_changes_the_pitch_without_starting_the_envelope_again() {
+        let notes = [
+            NoteEvent::on(0, 1, 69, 1.0),
+            NoteEvent::on(4_800, 2, 72, 1.0),
+            NoteEvent::off(5_809, 2, 72, 0.0),
+            NoteEvent::off(9_600, 1, 69, 0.0),
+        ];
+        for mode in [VoiceMode::Legato, VoiceMode::Mono] {
+            let played = render(&in_mode(mode), SR, 512, &notes, &[], 12_000);
+            let x = &played.out[0];
+            for at in [4_800, 5_809] {
+                let share = sine_share(&x[at..at + 240]);
+                if mode == VoiceMode::Legato {
+                    assert!(share > 0.9, "{mode:?}: at {share} of full level after {at}");
+                } else {
+                    assert!(share < 0.75, "{mode:?}: at {share} of full level after {at}, so not started again");
+                }
+            }
+            let step = max_step(x);
+            assert!(step < click_limit(72), "{mode:?}: stepped by {step}, limit {}", click_limit(72));
+
+            let pitched = pitched_sources();
+            pitched.voice_mode.set_value(mode);
+            let played = render(&pitched, SR, 512, &notes, &[], 12_000);
+            let (step, limit) = (max_step(&played.out[0]), 3.0 * click_limit(72));
+            assert!(step < limit, "{mode:?}, every pitched source: stepped by {step}, limit {limit}");
+        }
+    }
+
+    /// A note played in Legato once the one before has been let go starts the
+    /// envelope again, though the one before is still fading: nothing is
+    /// held for it to carry on from. It comes in at a zero crossing of the
+    /// fading A4, so what is left of that is next to nothing.
+    #[test]
+    fn legato_starts_again_after_every_note_is_let_go() {
+        let notes =
+            [NoteEvent::on(0, 1, 69, 1.0), NoteEvent::off(9_600, 1, 69, 0.0), NoteEvent::on(10_200, 2, 69, 1.0)];
+        let played = render(&in_mode(VoiceMode::Legato), SR, 512, &notes, &[], 12_000);
+        let x = &played.out[0];
+        let rising = sine_share(&x[10_200..10_440]);
+        assert!(rising < 0.75, "at {rising} of full level, so not started again");
+        let held = sine_share(&x[10_680..11_880]);
+        assert!(held > 0.9, "at {held} of full level once the attack is over");
+        assert_eq!(ended_ids(&played), [1]);
+        assert!(max_step(x) < click_limit(69), "stepped by {}", max_step(x));
+    }
+
+    /// In Mono and Legato, Osc A's five unison copies follow the one note:
+    /// once E4, played over a held C4, has taken over, both sides play E4
+    /// and not C4, and the two sides differ, as unison spreads the copies.
+    /// The middle copy is tuned to the note itself, and nine tenths of a
+    /// second tell it apart from the copies either side of it.
+    #[test]
+    fn unison_follows_the_one_note() {
+        let notes = [NoteEvent::on(0, 1, 60, 1.0), NoteEvent::on(4_800, 2, 64, 1.0)];
+        for mode in [VoiceMode::Mono, VoiceMode::Legato] {
+            let params = in_mode(mode);
+            params.osc_a_unison.set_value(5);
+            let played = render(&params, SR, 512, &notes, &[], 52_800);
+            assert_finite(&played.out, &format!("{mode:?}"));
+            assert!(!sides_match(&played), "{mode:?}: the left and the right are the same");
+            for (side, out) in ["left", "right"].into_iter().zip(&played.out) {
+                let window = &out[9_600..];
+                let (e4, c4) = (tone_level(window, hz(64), SR), tone_level(window, hz(60), SR));
+                assert!(e4 > 0.1 * FULL_SOURCE, "{mode:?}, the {side}: E4 at {e4}");
+                assert!(c4 < 0.1 * e4, "{mode:?}, the {side}: E4 at {e4}, C4 at {c4}");
+            }
+        }
+    }
+
+    /// From Poly into Mono under a held chord, at 4,608: the newest note
+    /// plays on alone and the others let go, without a click. They stay
+    /// held, and the host is told they ended only when they are let go.
+    /// Back into Poly at 14,848, the note sounding plays on, alone.
+    #[test]
+    fn changing_the_voice_mode_under_held_notes() {
+        let held = [(1, 60), (2, 64), (3, 67)];
+        let mut notes: Vec<NoteEvent> =
+            (0..).step_by(100).zip(held).map(|(at, (id, key))| NoteEvent::on(at, id, key, 1.0)).collect();
+        notes.extend(held.map(|(id, key)| NoteEvent::off(24_000, id, key, 0.0)));
+        let params = full_level();
+        let played = render_changing(&params, SR, 512, &notes, &[], 30_000, |at| match at {
+            4_608 => params.voice_mode.set_value(VoiceMode::Mono),
+            14_848 => params.voice_mode.set_value(VoiceMode::Poly),
+            _ => {}
+        });
+        let x = &played.out[0];
+        for (from, sounding) in [(2_400, &[60, 64, 67][..]), (7_200, &[67][..]), (17_200, &[67][..])] {
+            for key in [60, 64, 67] {
+                let level = tone_level(&x[from..from + 2_400], hz(key), SR);
+                assert_eq!(is_full_source(level), sounding.contains(&key), "from {from}: key {key} at {level}");
+            }
+        }
+        assert_eq!(ended_ids(&played), [1, 2, 3]);
+        assert!(played.ends.iter().all(|end| end.sample_offset >= 24_000), "a held note ended early");
+        let (step, limit) = (max_step(x), 3.0 * click_limit(67));
+        assert!(step < limit, "stepped by {step}, limit {limit}");
+    }
+
+    /// Mono and Legato with every source on, Osc A at eight unison copies
+    /// and Osc B's grains, under a run of overlapping notes, some let go and
+    /// some stolen: finite, within twice full scale, and the same, with the
+    /// same notes ended, at every block size.
+    #[test]
+    fn mono_and_legato_stay_finite_bounded_and_independent_of_block_size() {
+        // Note `i` starts at 150 i and, unless `i` is a multiple of 3, lets
+        // go 400 samples later.
+        let key = |i: u16| 36 + i16::try_from(i * 7 % 48).expect("a key");
+        let mut notes: Vec<NoteEvent> =
+            (0..40u16).map(|i| NoteEvent::on(u32::from(i) * 150, i.into(), key(i), 1.0)).collect();
+        let offs = (0..40u16).filter(|i| i % 3 != 0);
+        notes.extend(offs.map(|i| NoteEvent::off(u32::from(i) * 150 + 400, i.into(), key(i), 0.0)));
+        notes.sort_by_key(|event| event.sample_offset);
+        for mode in [VoiceMode::Mono, VoiceMode::Legato] {
+            let render_at = |block: usize| {
+                let params = every_source(TableChoice::HardReset, 0.37);
+                params.voice_mode.set_value(mode);
+                params.osc_a_unison.set_value(8);
+                for (id, value) in [(205, 1.0), (215, 40.0), (225, 100.0)] {
+                    params.set_plain(id, value);
+                }
+                render(&params, SR, block, &notes, &[], 12_000)
+            };
+            let first = render_at(1);
+            assert_finite(&first.out, &format!("{mode:?}"));
+            assert!(peak(&first.out) > 0.0 && peak(&first.out) <= 2.0, "{mode:?}: peak {}", peak(&first.out));
+            assert!(!first.ends.is_empty(), "{mode:?}: no note ended");
+            for block in [64, 512, 4_096] {
+                let other = render_at(block);
+                assert!(first.out == other.out, "{mode:?}: block {block} sounds different from block 1");
+                assert!(first.ends == other.ends, "{mode:?}: block {block} ends notes differently");
+            }
+        }
+    }
+
     // ── Samples ────────────────────────────────────────────────────
 
     /// A full-scale sine at `hz`, `len` samples at 48 kHz, as a 32-bit float
@@ -3619,6 +3896,9 @@ mod tests {
             // Every unison count in turn on each oscillator.
             params.osc_a_unison.set_value(i64::from(i % 8) + 1);
             params.osc_b_unison.set_value(i64::from((i + 3) % 8) + 1);
+            // Poly, Mono and Legato in turn, each changed into with notes
+            // held.
+            params.voice_mode.set_index(u32::from(i) % 3);
             // One slot granular in each block, the other a wavetable, and the
             // grains' settings from one end of their ranges to the other.
             params.gran_a_mode.set_index(u32::from(i) % 2);

@@ -3,9 +3,10 @@
 //! (`preset-discovery`, a "Factory" location inside the plugin) and load one
 //! by its key (`preset-load`).
 //!
-//! Every preset leaves both oscillators' warps off (`src/warp.rs`) and plays
-//! one unison copy of each (`src/synth.rs`): they all predate the warps and
-//! the unison, and sound as they did before them.
+//! Every preset leaves both oscillators' warps off (`src/warp.rs`), plays
+//! one unison copy of each and plays in Poly (`src/synth.rs`): they all
+//! predate the warps, the unison and the voice modes, and sound as they did
+//! before them.
 //!
 //! The first ten play both oscillator slots as wavetables. The five after
 //! them, also a starter set for Paul to replace, show off the hybrid: one
@@ -29,7 +30,7 @@ use aura::prelude::*;
 use crate::factory_tables::TableChoice;
 use crate::filter::FilterType;
 use crate::granular::Window;
-use crate::synth::{GrainSource, OscMode};
+use crate::synth::{GrainSource, OscMode, VoiceMode};
 use crate::warp::WarpMode;
 
 // The parameter IDs a preset sets, named after their text keys.
@@ -45,6 +46,7 @@ const OSC_B_WARP_MODE: u32 = 162;
 const OSC_B_WARP_AMOUNT: u32 = 163;
 const OSC_B_LEVEL: u32 = 170;
 const OSC_B_UNISON: u32 = 180;
+const VOICE_MODE: u32 = 1010;
 const FILT1_CUTOFF: u32 = 300;
 const FILT1_RESONANCE: u32 = 310;
 const FILT1_DRIVE: u32 = 320;
@@ -122,6 +124,11 @@ const fn warp(kind: WarpMode) -> f64 {
     kind as u8 as f64
 }
 
+/// A voice mode as the plain value its parameter takes: its index.
+const fn voice_mode(kind: VoiceMode) -> f64 {
+    kind as u8 as f64
+}
+
 /// A filter type as the plain value its parameter takes: its index.
 const fn response(kind: FilterType) -> f64 {
     kind as u8 as f64
@@ -183,6 +190,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 700.0),
             (FILT1_RESONANCE, 0.15),
             (FILT1_DRIVE, 0.15),
@@ -212,6 +220,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 1_600.0),
             (FILT1_RESONANCE, 0.2),
             (FILT1_DRIVE, 0.0),
@@ -241,6 +250,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 3_000.0),
             (FILT1_RESONANCE, 0.3),
             (FILT1_DRIVE, 0.1),
@@ -270,6 +280,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 10_000.0),
             (FILT1_RESONANCE, 0.0),
             (FILT1_DRIVE, 0.0),
@@ -299,6 +310,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 2_200.0),
             (FILT1_RESONANCE, 0.4),
             (FILT1_DRIVE, 0.1),
@@ -328,6 +340,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 5_500.0),
             (FILT1_RESONANCE, 0.25),
             (FILT1_DRIVE, 0.3),
@@ -357,6 +370,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 14_000.0),
             (FILT1_RESONANCE, 0.0),
             (FILT1_DRIVE, 0.0),
@@ -386,6 +400,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 5_000.0),
             (FILT1_RESONANCE, 0.1),
             (FILT1_DRIVE, 0.0),
@@ -415,6 +430,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 1_100.0),
             (FILT1_RESONANCE, 0.45),
             (FILT1_DRIVE, 0.45),
@@ -444,6 +460,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 4_500.0),
             (FILT1_RESONANCE, 0.1),
             (FILT1_DRIVE, 0.0),
@@ -478,6 +495,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 9_000.0),
             (FILT1_RESONANCE, 0.1),
             (FILT1_DRIVE, 0.0),
@@ -532,6 +550,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 4_500.0),
             (FILT1_RESONANCE, 0.15),
             (FILT1_DRIVE, 0.0),
@@ -587,6 +606,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 12_000.0),
             (FILT1_RESONANCE, 0.0),
             (FILT1_DRIVE, 0.0),
@@ -643,6 +663,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 2_800.0),
             (FILT1_RESONANCE, 0.3),
             (FILT1_DRIVE, 0.15),
@@ -697,6 +718,7 @@ pub static PATCHES: [Patch; 15] = [
             (OSC_B_WARP_AMOUNT, 0.0),
             (OSC_A_UNISON, 1.0),
             (OSC_B_UNISON, 1.0),
+            (VOICE_MODE, voice_mode(VoiceMode::Poly)),
             (FILT1_CUTOFF, 1_400.0),
             (FILT1_RESONANCE, 0.35),
             (FILT1_DRIVE, 0.4),
@@ -841,6 +863,7 @@ mod tests {
                         | OSC_B_WARP_MODE
                         | OSC_A_UNISON
                         | OSC_B_UNISON
+                        | VOICE_MODE
                         | FILT1_TYPE
                         | GRAN_A_MODE
                         | GRAN_B_MODE
@@ -887,7 +910,9 @@ mod tests {
         assert_eq!(shown("drifting-comb-texture", GRAN_A_WINDOW), "Tukey");
         assert_eq!(shown("round-sub-bass", OSC_A_WARP_MODE), "Off");
         assert_eq!(shown("drifting-comb-texture", OSC_B_WARP_MODE), "Off");
+        assert_eq!(shown("round-sub-bass", VOICE_MODE), "Poly");
         assert_eq!(warp(WarpMode::Quantize), 5.0);
+        assert_eq!(voice_mode(VoiceMode::Legato), 2.0);
         assert_eq!(table(TableChoice::NoiseToTone), 15.0);
         assert_eq!(response(FilterType::Notch), 3.0);
         assert_eq!(mode(OscMode::Granular), 1.0);
@@ -920,6 +945,17 @@ mod tests {
                 assert_eq!(value(patch, id), 1.0, "{}: param {id}", patch.key);
                 assert_eq!(Some(value(patch, id)), fresh.get_plain(id), "{}: param {id}", patch.key);
             }
+        }
+    }
+
+    /// Every preset plays in Poly, the default, so each sounds as it did
+    /// before there were voice modes.
+    #[test]
+    fn every_preset_plays_in_poly() {
+        let fresh = StratumParams::default();
+        for patch in &PATCHES {
+            assert_eq!(value(patch, VOICE_MODE), voice_mode(VoiceMode::Poly), "{}", patch.key);
+            assert_eq!(Some(value(patch, VOICE_MODE)), fresh.get_plain(VOICE_MODE), "{}", patch.key);
         }
     }
 

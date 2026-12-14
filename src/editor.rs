@@ -1056,13 +1056,14 @@ mod wiring_tests {
         // far frame spray scatters grains. Nor do each oscillator's Warp Mode,
         // Warp Amount and Unison yet: the faceplate's WARP and UNISON knobs
         // and mode labels are placeholders until the Phase 3 faceplate change
-        // wires them.
+        // wires them. Nor does the Voice Mode yet, which that change wires
+        // too.
         let mut unwired: Vec<u32> =
             Params::default().param_infos().iter().map(|info| info.id).filter(|id| !wired.contains(id)).collect();
         unwired.sort_unstable();
         assert_eq!(
             unwired,
-            [112, 113, 130, 162, 163, 180, 250, 255, 270, 275],
+            [112, 113, 130, 162, 163, 180, 250, 255, 270, 275, 1010],
             "the parameters no control drives"
         );
     }

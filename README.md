@@ -109,6 +109,23 @@ the other slot's wave at that copy's own pitch, so FM stays harmonic and the
 other slot's unison never changes it.
 Grains ignore the unison. The faceplate's UNISON controls are not wired yet.
 
+The Voice Mode (ID 1010, text key `voice.mode`: Poly, Mono or Legato) sets
+how notes share the voices (`src/synth.rs`). Poly, the default, plays each
+note in a voice of its own, as before, so a new instance, every factory
+preset and earlier projects sound as they did. Mono and Legato play one note
+at a time, the newest held; letting it go goes back to the newest note still
+held, and only the last note let go fades out through the release. Mono
+starts the envelope again for every note it moves to, as a new note does in
+Poly. Legato only changes the pitch, at once, while a note is held, so the
+envelope, the filter and each oscillator's place in its cycle run on through
+a phrase of overlapping notes; a note played once every note is let go
+starts the envelope again. There is no glide. Each slot's unison copies
+follow the one note. Changed from Poly under held notes, the newest plays on
+and the others fade out but stay held, to go back to. The host is told a note
+ended once it stops sounding: in Mono and Legato, a held note the one note
+moved on from ends when it is let go. The faceplate has no control for it
+yet: hosts can automate it.
+
 CI also times 16 voices playing every source through the filter in a release
 build at 48 kHz, once with both slots as wavetables, once with both warped
 (Osc A by FM, Osc B by Sync, against the wavetable budget), once with both at
