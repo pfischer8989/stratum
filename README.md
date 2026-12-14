@@ -96,8 +96,9 @@ A warp that reads the cycle faster reads a table level with fewer harmonics,
 so it aliases less. Sync's jump, with the bend in its slope, is smoothed
 over four samples, and on high notes its sped-up read is slowed smoothly
 before it nears the Nyquist frequency. Grains
-ignore the warp. The faceplate's WARP knobs and mode labels are not wired to
-these parameters yet: hosts can automate them.
+ignore the warp. On the faceplate, each oscillator's WARP knob sets its Warp
+Amount, and a click on the mode name above the knob steps its Warp Mode on to
+the next, round past the last.
 
 Each wavetable oscillator can also play in unison (`src/synth.rs`): Osc A's
 Unison (ID 130) and Osc B's (180) play 1 to 8 copies of the oscillator in
@@ -113,7 +114,8 @@ same on both sides, so a new instance, every factory preset and earlier
 projects sound as they did. Warps apply to every copy; for FM, each copy reads
 the other slot's wave at that copy's own pitch, so FM stays harmonic and the
 other slot's unison never changes it.
-Grains ignore the unison. The faceplate's UNISON controls are not wired yet.
+Grains ignore the unison. Each oscillator's UNISON knob on the faceplate sets
+its Unison, 1 to 8 copies (VOICES).
 
 The Voice Mode (ID 1010, text key `voice.mode`: Poly, Mono or Legato) sets
 how notes share the voices (`src/synth.rs`). Poly, the default, plays each
@@ -149,11 +151,13 @@ and stated in
 Black and grey machined metal with red LEDs, 1100 x 700, in Slint. The
 controls that have a parameter drive it, and host automation moves them: Osc A
 and Osc B TABLE (a stepper through the 16 factory tables), WAVETABLE and
-GRANULAR (the slot's mode), POSITION and LEVEL, SUB (beside Osc A's screen)
+GRANULAR (the slot's mode), POSITION, WARP (the knob, and the mode name above
+it, which a click steps on), UNISON and LEVEL, SUB (beside Osc A's screen)
 and NOISE (beside Osc B's), the GRAIN section, FILTER 1's type keys, CUTOFF,
 RES and DRIVE, ENV 1's ATK, DEC, SUS and REL (the amp envelope), and the Level
 knob under MASTER. A knob drag reaches the host as a normal parameter gesture,
-and a click on a key, a stepper key or FREEZE is one whole gesture.
+and a click on a key, a stepper key, a warp mode name or FREEZE is one whole
+gesture.
 
 The GRAIN section edits the slot its OSC A and OSC B keys pick (Osc A when the
 editor first opens): SOURCE (TABLE or SAMPLE, the slot's Grain Source), LOAD,
