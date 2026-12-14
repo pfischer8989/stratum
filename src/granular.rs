@@ -594,6 +594,14 @@ impl GrainCloud {
         };
     }
 
+    /// Carries the note on at `step` cycles per sample, as a legato change of
+    /// note does: grains sounding play out at their own pitch, those that
+    /// start from now on take the new one, and the read head and the phase
+    /// run on.
+    pub fn retune(&mut self, step: f32) {
+        self.step = within(step, 0.0, 1.0, 0.0);
+    }
+
     /// Grains sounding now.
     #[must_use]
     pub fn active(&self) -> usize {
