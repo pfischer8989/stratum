@@ -1,8 +1,9 @@
 //! Notes in, sound out: 16 voices, each mixing two oscillator slots (Osc A
-//! and Osc B), a sub oscillator and noise, then shaping the mix with filter 1
-//! and the amp envelope. Each slot plays its wavetable, either as a wavetable
-//! oscillator, warped or not (`crate::warp`), or as a cloud of grains read
-//! from the table or from a sample loaded into the slot (`crate::sample`).
+//! and Osc B), a sub oscillator and noise, then shaping the mix with filter 1,
+//! filter 2 (after filter 1 or beside it, or not at all) and the amp
+//! envelope. Each slot plays its wavetable, either as a wavetable oscillator,
+//! warped or not (`crate::warp`), or as a cloud of grains read from the table
+//! or from a sample loaded into the slot (`crate::sample`).
 //!
 //! Each slot's wavetable oscillator can play in unison: 1 to [`MAX_UNISON`]
 //! copies of itself in each note, detuned and spread across the stereo field
@@ -26,6 +27,12 @@
 //! of overlapping notes is one envelope. The one voice plays its slots'
 //! unison as any voice does.
 //!
+//! Filter 2, a ladder-style low pass (`crate::filter`), starts out of the
+//! signal path: off, a voice runs exactly the code it ran before there was a
+//! filter 2, so every earlier sound is unchanged to the bit. Turning it on,
+//! off or to the other routing under a sounding note crossfades, as filter
+//! 1's type does.
+//!
 //! AURA's [`NoteVoiceTable`] keeps which note owns which voice and reports
 //! `NOTE_END`; [`Synth`] picks the voice to steal when all are taken; a
 //! [`Tone`] per slot makes the sound. Everything is sized in [`Synth::new`],
@@ -38,7 +45,9 @@ use aura::prelude::*;
 
 use crate::envelope::{self, Adsr, Envelope};
 use crate::factory_tables::factory_tables;
-use crate::filter::{limit, Coefficients, FilterSettings, Responses, Svf, RESPONSES};
+use crate::filter::{
+    limit, Coefficients, Filter2Settings, FilterSettings, Ladder, LadderCoefficients, Svf, RESPONSES,
+};
 use crate::grain_view::{GrainPicture, GrainView};
 use crate::granular::{Feed, GrainCloud, GrainSettings, Source};
 use crate::oscillator::{Oscillator, Place};
@@ -62,7 +71,8 @@ pub const SOURCE_GAIN: f32 = 0.25;
 pub const STEAL_FADE_SECONDS: f32 = 0.005;
 /// The crossfade when the choice of table changes under a sounding note.
 pub const TABLE_FADE_SECONDS: f32 = 0.020;
-/// The crossfade when filter 1's type changes under a sounding note.
+/// The crossfade when filter 1's type changes under a sounding note, and
+/// when filter 2 is turned on or off or to the other routing.
 pub const FILTER_FADE_SECONDS: f32 = 0.020;
 /// The crossfade when an oscillator slot changes mode under a sounding note.
 pub const MODE_FADE_SECONDS: f32 = 0.020;
@@ -161,10 +171,12 @@ pub struct Sources {
     pub noise: f32,
 }
 
-/// How every voice's mix is shaped: by filter 1, then the amp envelope.
+/// How every voice's mix is shaped: by filter 1 and filter 2, then the amp
+/// envelope.
 #[derive(Clone, Copy)]
 pub struct Shaping {
     pub filter: FilterSettings,
+    pub filter_2: Filter2Settings,
     pub envelope: Adsr,
 }
 
@@ -283,12 +295,17 @@ impl Fade {
     }
 
     /// The filter's response, or responses, playing.
-    fn pick(&self, responses: &Responses) -> f32 {
+    fn pick<const N: usize>(&self, responses: &[f32; N]) -> f32 {
         let mut out = responses[self.playing];
         if self.leaving_share > 0.0 {
             out += (responses[self.leaving] - out) * self.leaving_share;
         }
         out
+    }
+
+    /// Whether `choice` alone plays, with nothing fading.
+    fn is_only(&self, choice: usize) -> bool {
+        self.playing == choice && self.leaving_share == 0.0
     }
 }
 
@@ -455,31 +472,73 @@ impl WarpMemo {
     }
 }
 
-/// Filter 1's coefficients, last worked out, and the settings and sample rate
-/// they were worked out for. [`Coefficients::new`] takes a tangent, a power
-/// and a `tanh` each time; while the cutoff, resonance and drive hold still,
+/// A filter's coefficients, last worked out, and the settings and sample
+/// rate they were worked out for. [`Coefficients::new`] and
+/// [`LadderCoefficients::new`] take a tangent and a `tanh` each time, and
+/// filter 1's a power too; while the cutoff, resonance and drive hold still,
 /// as they mostly do, this hands back the same coefficients without working
 /// them out again.
-#[derive(Clone, Copy, Default)]
-struct FilterMemo {
+#[derive(Clone, Copy)]
+struct FilterMemo<C> {
     /// The cutoff's, resonance's, drive's and sample rate's bits, so a NaN
     /// matches itself; none before the first.
     key: Option<[u32; 4]>,
-    coefficients: Option<Coefficients>,
+    coefficients: Option<C>,
 }
 
-impl FilterMemo {
-    /// What `Coefficients::new(settings, sample_rate)` gives.
-    fn coefficients(&mut self, settings: &FilterSettings, sample_rate: f32) -> Coefficients {
-        let key = [settings.cutoff, settings.resonance, settings.drive, sample_rate].map(f32::to_bits);
+impl<C> Default for FilterMemo<C> {
+    fn default() -> Self {
+        Self { key: None, coefficients: None }
+    }
+}
+
+impl<C: Copy> FilterMemo<C> {
+    /// What `work_out()` gives for `settings`: the cutoff, resonance and
+    /// drive it reads, and the sample rate.
+    fn coefficients(&mut self, settings: [f32; 4], work_out: impl FnOnce() -> C) -> C {
+        let key = settings.map(f32::to_bits);
         match self.coefficients {
             Some(coefficients) if self.key == Some(key) => coefficients,
             _ => {
-                let coefficients = Coefficients::new(settings, sample_rate);
+                let coefficients = work_out();
                 *self = Self { key: Some(key), coefficients: Some(coefficients) };
                 coefficients
             }
         }
+    }
+}
+
+/// Filter 2 out of the signal path, in `Synth::routing`: the voices play
+/// filter 1 alone. Filter 2 in series is this plus 1 plus
+/// [`crate::filter::FilterRouting::Series`]'s index, and in parallel plus 1
+/// plus Parallel's.
+const FILTER_2_OFF: usize = 0;
+
+/// How each of [`FILTER_2_OFF`], Series and Parallel, in that order, makes a
+/// voice from its two filters: filter 1's output's share of the voice, filter
+/// 2's output's share, and of filter 2's input, filter 1's output's share and
+/// the voice's mix's. A crossfade from one to the next moves each share from
+/// the one to the other, so filter 2's input and output move smoothly.
+const ROUTINGS: [[f32; 4]; 3] = [[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 1.0, 0.0], [0.5, 0.5, 0.0, 1.0]];
+
+/// How filter 2 plays in one sample, while it is in the signal path or
+/// fading in or out of it: every voice the same.
+#[derive(Clone, Copy)]
+struct Routing {
+    ladder: LadderCoefficients,
+    /// Filter 1's output's share of the voice, and filter 2's output's.
+    first: f32,
+    second: f32,
+    /// Filter 1's output's share of filter 2's input, and the voice's mix's.
+    from_first: f32,
+    from_mix: f32,
+}
+
+impl Routing {
+    /// For `fade`, among [`ROUTINGS`], with `ladder`.
+    fn new(fade: &Fade, ladder: LadderCoefficients) -> Self {
+        let share = |i: usize| fade.pick(&ROUTINGS.map(|routing| routing[i]));
+        Self { ladder, first: share(0), second: share(1), from_first: share(2), from_mix: share(3) }
     }
 }
 
@@ -719,6 +778,8 @@ fn wide_slot_wave(
 struct Shape {
     filter: Coefficients,
     response: Fade,
+    /// Filter 2, unless it is out of the signal path.
+    routing: Option<Routing>,
     envelope: Adsr,
     sample_rate: f32,
     /// How fast what a stolen voice was playing fades: its step per sample.
@@ -747,6 +808,9 @@ struct Tone {
     /// on the right while they are not.
     filter: Svf,
     filter_right: Svf,
+    /// The same for filter 2.
+    ladder: Ladder,
+    ladder_right: Ladder,
     envelope: Envelope,
     /// The note's velocity, which the envelope is scaled by.
     velocity: f32,
@@ -844,16 +908,13 @@ impl Tone {
     }
 
     /// The next sample, on the left and on the right, from the voice's mixed
-    /// sources there: through the filter, kept within twice full scale, then
+    /// sources there: through the filters, kept within twice full scale, then
     /// the envelope. Unless `stereo`, both sides are `input[0]`, filtered
     /// once.
     fn tick(&mut self, input: [f32; 2], stereo: bool, shape: &Shape) -> [f32; 2] {
-        let left = limit(shape.response.pick(&self.filter.process(input[0], &shape.filter)));
-        let right = if stereo {
-            limit(shape.response.pick(&self.filter_right.process(input[1], &shape.filter)))
-        } else {
-            left
-        };
+        let left = filtered(&mut self.filter, &mut self.ladder, input[0], shape);
+        let right =
+            if stereo { filtered(&mut self.filter_right, &mut self.ladder_right, input[1], shape) } else { left };
         let level = self.envelope.next(&shape.envelope, shape.sample_rate) * self.velocity;
         // The residual fades at least as fast as the envelope rises, so the
         // two together never pass the larger of them.
@@ -877,6 +938,19 @@ impl Tone {
         self.residual_share = (self.residual_share - shape.steal_fade).max(0.0);
         last
     }
+}
+
+/// One side of a voice, `mix`, through filter 1 and, unless it is out of the
+/// signal path, filter 2, then kept within twice full scale. Out of the
+/// path, filter 2 is not run at all, so the voice is what filter 1 alone made
+/// before there was a filter 2, to the bit.
+fn filtered(filter: &mut Svf, ladder: &mut Ladder, mix: f32, shape: &Shape) -> f32 {
+    let first = shape.response.pick(&filter.process(mix, &shape.filter));
+    let Some(routing) = &shape.routing else {
+        return limit(first);
+    };
+    let second = ladder.process(first * routing.from_first + mix * routing.from_mix, &routing.ladder);
+    limit(first * routing.first + second * routing.second)
 }
 
 pub struct Synth {
@@ -916,8 +990,9 @@ pub struct Synth {
     /// not all grain cloud had more of its unison heard than its one copy at
     /// a gain of 1.
     stereo: bool,
-    /// Filter 1's coefficients, last worked out.
-    filter_memo: FilterMemo,
+    /// Filter 1's and filter 2's coefficients, last worked out.
+    filter_memo: FilterMemo<Coefficients>,
+    ladder_memo: FilterMemo<LadderCoefficients>,
     /// Whether Osc A's and Osc B's grain clouds were played last sample:
     /// their slot granular, or fading to or from that, and not turned all
     /// the way down. For the faceplate's grain screen.
@@ -926,6 +1001,9 @@ pub struct Synth {
     samples: [SlotSamples; SLOTS],
     /// Filter 1's response every voice plays.
     response: Fade,
+    /// How every voice plays filter 2: [`FILTER_2_OFF`], or in series or
+    /// in parallel.
+    routing: Fade,
     /// The amp envelope's attack and release, in seconds, as last set.
     attack: f32,
     release: f32,
@@ -996,9 +1074,11 @@ impl Synth {
             cycles,
             stereo: false,
             filter_memo: FilterMemo::default(),
+            ladder_memo: FilterMemo::default(),
             reading: [false; SLOTS],
             samples: Default::default(),
             response: Fade::default(),
+            routing: Fade::default(),
             attack,
             release,
             voice_mode: VoiceMode::Poly,
@@ -1272,17 +1352,47 @@ impl Synth {
                 if stereo {
                     // The right starts where the left is.
                     tone.filter_right = tone.filter;
+                    tone.ladder_right = tone.ladder;
                 } else {
                     tone.join_sides();
                 }
             }
             self.stereo = stereo;
         }
+        let filter_fade = 1.0 / (FILTER_FADE_SECONDS * self.sample_rate);
         let response = shaping.filter.response.min(RESPONSES - 1);
-        self.response.follow(response, heard, 1.0 / (FILTER_FADE_SECONDS * self.sample_rate));
+        self.response.follow(response, heard, filter_fade);
+        let sample_rate = self.sample_rate;
+        let filter_1 = &shaping.filter;
+        let filter = self.filter_memo.coefficients(
+            [filter_1.cutoff, filter_1.resonance, filter_1.drive, sample_rate],
+            || Coefficients::new(filter_1, sample_rate),
+        );
+        let filter_2 = &shaping.filter_2;
+        let routing = if filter_2.on { 1 + filter_2.routing.min(ROUTINGS.len() - 2) } else { FILTER_2_OFF };
+        let was_off = self.routing.is_only(FILTER_2_OFF);
+        self.routing.follow(routing, heard, filter_fade);
+        let routing = if self.routing.is_only(FILTER_2_OFF) {
+            None
+        } else {
+            if was_off {
+                // Filter 2 comes into the path from silence, not from what
+                // it held when it last left.
+                for tone in &mut self.tones {
+                    tone.ladder = Ladder::default();
+                    tone.ladder_right = Ladder::default();
+                }
+            }
+            let ladder = self.ladder_memo.coefficients(
+                [filter_2.cutoff, filter_2.resonance, filter_2.drive, sample_rate],
+                || LadderCoefficients::new(filter_2, sample_rate),
+            );
+            Some(Routing::new(&self.routing, ladder))
+        };
         let shape = Shape {
-            filter: self.filter_memo.coefficients(&shaping.filter, self.sample_rate),
+            filter,
             response: self.response,
+            routing,
             envelope: shaping.envelope,
             sample_rate: self.sample_rate,
             steal_fade: self.steal_fade(),
@@ -1301,7 +1411,6 @@ impl Synth {
         let recipe_a = spectral_recipe(&warp_a, &self.table_a, sources.osc_a.position).filter(|_| heard_a);
         let recipe_b = spectral_recipe(&warp_b, &self.table_b, sources.osc_b.position).filter(|_| heard_b);
         let period = spectral::period(self.sample_rate);
-        let sample_rate = self.sample_rate;
         let mut mix = [0.0, 0.0];
         for (i, tone) in self.tones.iter_mut().enumerate() {
             if tone.is_silent() {
