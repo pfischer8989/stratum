@@ -5,7 +5,8 @@
 //! A knob drag reaches the host as a normal parameter gesture: begin when the
 //! knob is grabbed, a value for each move, end when it is let go. A click on a
 //! key (a filter type, an oscillator's mode, a grain source), a table stepper
-//! key or FREEZE is one whole gesture. Host automation, presets and state
+//! key, an oscillator's warp mode name (which steps it on to the next mode) or
+//! FREEZE is one whole gesture. Host automation, presets and state
 //! loads move the controls: each frame the editor copies every wired
 //! parameter's value from the host to its control.
 //!
@@ -40,6 +41,7 @@ use crate::file_chooser::{self, Chosen, Open};
 use crate::grain_view::{GrainPicture, Shown};
 use crate::meter::Ballistics;
 use crate::sample::{LoadError, Sample};
+use crate::warp::WarpMode;
 use crate::{StratumParams as Params, StratumParamsParamId as P};
 
 slint::include_modules!();
@@ -62,6 +64,12 @@ fn param(control: Control) -> Option<P> {
         Control::OscBTable => P::OscBTable,
         Control::OscBPosition => P::OscBPosition,
         Control::OscBLevel => P::OscBLevel,
+        Control::OscAWarpMode => P::OscAWarpMode,
+        Control::OscAWarpAmount => P::OscAWarpAmount,
+        Control::OscAUnison => P::OscAUnison,
+        Control::OscBWarpMode => P::OscBWarpMode,
+        Control::OscBWarpAmount => P::OscBWarpAmount,
+        Control::OscBUnison => P::OscBUnison,
         Control::Filter1Type => P::Filt1Type,
         Control::Filter1Cutoff => P::Filt1Cutoff,
         Control::Filter1Resonance => P::Filt1Resonance,
@@ -400,6 +408,12 @@ fn table_names() -> Vec<String> {
     TableChoice::variant_names().iter().map(|name| name.to_uppercase()).collect()
 }
 
+/// The warp modes' names, in the Warp Mode parameters' order, as the
+/// oscillators show them above their WARP knobs.
+fn warp_names() -> Vec<String> {
+    WarpMode::variant_names().iter().map(|name| name.to_uppercase()).collect()
+}
+
 /// Path strings as a Slint array.
 fn strings(paths: Vec<String>) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(paths.into_iter().map(SharedString::from).collect::<Vec<_>>()))
@@ -667,6 +681,7 @@ pub fn create_editor(params: Arc<Params>) -> Option<Box<dyn Editor>> {
             move |ctx| {
                 let ui = AppWindow::new().expect("slint component");
                 ui.set_table_names(strings(table_names()));
+                ui.set_warp_names(strings(warp_names()));
                 ui.set_grain_slot(grain_slot_kept.load(Ordering::Relaxed));
                 // A new window shows the stand-ins until it is drawn.
                 *new_window.lock().unwrap_or_else(PoisonError::into_inner) = Screens::default();
@@ -699,10 +714,16 @@ pub fn create_editor(params: Arc<Params>) -> Option<Box<dyn Editor>> {
                 sync_choice(ctx, P::OscATable, ui.get_osc_a_table(), |v| ui.set_osc_a_table(v));
                 sync_choice(ctx, P::GranAMode, ui.get_osc_a_mode(), |v| ui.set_osc_a_mode(v));
                 sync_knob(ctx, P::OscAPosition, ui.get_osc_a_position(), |v| ui.set_osc_a_position(v));
+                sync_choice(ctx, P::OscAWarpMode, ui.get_osc_a_warp_mode(), |v| ui.set_osc_a_warp_mode(v));
+                sync_knob(ctx, P::OscAWarpAmount, ui.get_osc_a_warp(), |v| ui.set_osc_a_warp(v));
+                sync_knob(ctx, P::OscAUnison, ui.get_osc_a_unison(), |v| ui.set_osc_a_unison(v));
                 sync_knob(ctx, P::OscALevel, ui.get_osc_a_level(), |v| ui.set_osc_a_level(v));
                 sync_choice(ctx, P::OscBTable, ui.get_osc_b_table(), |v| ui.set_osc_b_table(v));
                 sync_choice(ctx, P::GranBMode, ui.get_osc_b_mode(), |v| ui.set_osc_b_mode(v));
                 sync_knob(ctx, P::OscBPosition, ui.get_osc_b_position(), |v| ui.set_osc_b_position(v));
+                sync_choice(ctx, P::OscBWarpMode, ui.get_osc_b_warp_mode(), |v| ui.set_osc_b_warp_mode(v));
+                sync_knob(ctx, P::OscBWarpAmount, ui.get_osc_b_warp(), |v| ui.set_osc_b_warp(v));
+                sync_knob(ctx, P::OscBUnison, ui.get_osc_b_unison(), |v| ui.set_osc_b_unison(v));
                 sync_knob(ctx, P::OscBLevel, ui.get_osc_b_level(), |v| ui.set_osc_b_level(v));
                 sync_knob(ctx, P::SubLevel, ui.get_sub_level(), |v| ui.set_sub_level(v));
                 sync_knob(ctx, P::NoiseLevel, ui.get_noise_level(), |v| ui.set_noise_level(v));
@@ -944,7 +965,8 @@ mod wiring_tests {
 
     use super::{
         fit, grain_base, grain_bells, grain_note, grain_slot, load_chosen, param, read_loaded_samples, redraw,
-        sample_name, Control, Drawn, Host, Load, Loads, Params, Redraw, Showing, P, SLOTS,
+        sample_name, sync_choice, sync_knob, warp_names, Control, Drawn, Host, Load, Loads, Params, Redraw, Showing,
+        P, SLOTS,
     };
     use crate::displays;
     use crate::factory_tables::factory_tables;
@@ -954,13 +976,19 @@ mod wiring_tests {
     use aura::prelude::*;
 
     /// Every control `ui/widgets.slint` names, but `unwired`.
-    const CONTROLS: [Control; 35] = [
+    const CONTROLS: [Control; 41] = [
         Control::OscATable,
         Control::OscAPosition,
         Control::OscALevel,
         Control::OscBTable,
         Control::OscBPosition,
         Control::OscBLevel,
+        Control::OscAWarpMode,
+        Control::OscAWarpAmount,
+        Control::OscAUnison,
+        Control::OscBWarpMode,
+        Control::OscBWarpAmount,
+        Control::OscBUnison,
         Control::Filter1Type,
         Control::Filter1Cutoff,
         Control::Filter1Resonance,
@@ -1053,19 +1081,12 @@ mod wiring_tests {
         // Every parameter has a control on the faceplate, bar each slot's
         // Frame Spray and Pitch Scatter: the GRAIN section has no knob for
         // them yet, and where one goes is Paul's call. Its screen shows how
-        // far frame spray scatters grains. Nor do each oscillator's Warp Mode,
-        // Warp Amount and Unison yet: the faceplate's WARP and UNISON knobs
-        // and mode labels are placeholders until the Phase 3 faceplate change
-        // wires them. Nor does the Voice Mode yet, which that change wires
-        // too.
+        // far frame spray scatters grains. Nor does the Voice Mode yet, which
+        // the Phase 3 faceplate change wires.
         let mut unwired: Vec<u32> =
             Params::default().param_infos().iter().map(|info| info.id).filter(|id| !wired.contains(id)).collect();
         unwired.sort_unstable();
-        assert_eq!(
-            unwired,
-            [112, 113, 130, 162, 163, 180, 250, 255, 270, 275, 1010],
-            "the parameters no control drives"
-        );
+        assert_eq!(unwired, [250, 255, 270, 275, 1010], "the parameters no control drives");
     }
 
     /// The GRAIN section's keys, knobs and FREEZE drive the slot its OSC A
@@ -1139,8 +1160,15 @@ mod wiring_tests {
                 P::GranBPosition,
                 P::GranASpray,
                 P::GranBSpray,
+                P::OscAWarpAmount,
+                P::OscBWarpAmount,
             ] {
                 assert!((range(p).denormalize(position) - position).abs() < 1e-12, "{p:?} at {position}");
+            }
+            // UNISON: 1 + round(value * 7) voices.
+            for p in [P::OscAUnison, P::OscBUnison] {
+                let voices = range(p).denormalize(position);
+                assert_eq!(voices, 1.0 + (position * 7.0).round(), "{p:?} at {position}");
             }
             // The GRAIN section's knobs. SIZE: 5 * pow(100, value) ms.
             for p in [P::GranASize, P::GranBSize] {
@@ -1170,6 +1198,157 @@ mod wiring_tests {
         for (name, shown) in names.iter().zip(["HANN", "GAUSS", "TUKEY", "PERC"]) {
             assert!(name.to_uppercase().starts_with(shown), "{name} is shown as {shown}");
         }
+    }
+
+    /// Osc A's and Osc B's WARP knob, the warp mode name above it and its
+    /// UNISON knob, each with the parameter it drives.
+    const WARP_AND_UNISON: [(Control, P); 6] = [
+        (Control::OscAWarpMode, P::OscAWarpMode),
+        (Control::OscAWarpAmount, P::OscAWarpAmount),
+        (Control::OscAUnison, P::OscAUnison),
+        (Control::OscBWarpMode, P::OscBWarpMode),
+        (Control::OscBWarpAmount, P::OscBWarpAmount),
+        (Control::OscBUnison, P::OscBUnison),
+    ];
+
+    /// How many warp modes the Warp Mode parameters choose from.
+    fn warp_mode_count(params: &Params) -> usize {
+        let infos = params.param_infos();
+        let info = infos.iter().find(|info| info.id == P::OscAWarpMode.id()).expect("Osc A Warp Mode");
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let last = info.range.denormalize(1.0) as usize;
+        last + 1
+    }
+
+    #[test]
+    fn the_warp_and_unison_controls_drive_each_oscillators_parameters() {
+        for (i, (control, p)) in WARP_AND_UNISON.into_iter().enumerate() {
+            assert_eq!(param(control).map(|p| p.id()), Some(p.id()), "control {i}");
+        }
+        assert_eq!(WARP_AND_UNISON.map(|(_, p)| p.id()), [112, 113, 130, 162, 163, 180]);
+    }
+
+    /// Turning each WARP and UNISON knob, and clicking each warp mode name,
+    /// changes its parameter.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn turning_a_warp_or_unison_knob_changes_its_parameter() {
+        let params = Arc::new(Params::default());
+        let host = Host { ctx: PluginContext::new(params.clone()) };
+        let plain = |p: P| params.get_plain(p.id()).expect("a parameter");
+        let modes = warp_mode_count(&params);
+        for (amount, unison, mode) in [
+            (Control::OscAWarpAmount, Control::OscAUnison, Control::OscAWarpMode),
+            (Control::OscBWarpAmount, Control::OscBUnison, Control::OscBWarpMode),
+        ] {
+            let [amount_p, unison_p, mode_p] = [amount, unison, mode].map(|c| param(c).expect("wired"));
+            assert_eq!((plain(amount_p), plain(unison_p), plain(mode_p)), (0.0, 1.0, 0.0), "the defaults");
+
+            // WARP: the amount, 0 to 1, where the knob is turned to.
+            for position in [0.25, 0.6, 1.0, 0.0] {
+                host.begin(amount);
+                host.set(amount, position);
+                host.end(amount);
+                assert!((plain(amount_p) - position).abs() < 1e-6, "{amount_p:?} at {position}");
+            }
+
+            // UNISON: 1 to 8 copies, the one nearest the knob, as its
+            // readout (1 + round(value * 7) voices) shows them.
+            for copies in 1..=8 {
+                for nudge in [-0.06, 0.0, 0.06] {
+                    let position = (f64::from(copies - 1) / 7.0 + nudge).clamp(0.0, 1.0);
+                    host.set(unison, position);
+                    assert_eq!(plain(unison_p), f64::from(copies), "{unison_p:?} at {position}");
+                    assert_eq!(1 + (position * 7.0).round() as i32, copies, "the readout at {position}");
+                }
+            }
+
+            // The mode name: each mode the parameter has, in its order.
+            for index in (0..modes).rev() {
+                host.choose(mode, i32::try_from(index).expect("a mode"));
+                #[allow(clippy::cast_precision_loss)]
+                let expected = index as f64;
+                assert_eq!(plain(mode_p), expected, "{mode_p:?} at {index}");
+            }
+        }
+    }
+
+    /// With a host, each edit is a gesture on its parameter's ID.
+    #[test]
+    fn warp_and_unison_edits_reach_the_host_as_gestures() {
+        let (host, recorder) = hosted();
+        host.begin(Control::OscAWarpAmount);
+        host.set(Control::OscAWarpAmount, 0.5);
+        host.end(Control::OscAWarpAmount);
+        host.begin(Control::OscBUnison);
+        host.set(Control::OscBUnison, 1.0);
+        host.end(Control::OscBUnison);
+        host.choose(Control::OscBWarpMode, 2);
+        host.choose(Control::OscAWarpMode, 0);
+        #[allow(clippy::cast_precision_loss)]
+        let last = (warp_mode_count(&Params::default()) - 1) as f64;
+        assert_eq!(
+            recorder.take(),
+            [
+                Sent::Begin(113),
+                Sent::Value(113, 0.5),
+                Sent::End(113),
+                Sent::Begin(180),
+                Sent::Value(180, 1.0),
+                Sent::End(180),
+                Sent::Begin(162),
+                Sent::Value(162, 2.0 / last),
+                Sent::End(162),
+                Sent::Begin(112),
+                Sent::Value(112, 0.0),
+                Sent::End(112),
+            ]
+        );
+    }
+
+    /// Host automation, a preset or a state load moves the WARP and UNISON
+    /// knobs and the warp mode name: each frame copies the parameter to them,
+    /// and leaves a control that already shows it alone.
+    #[test]
+    fn the_warp_and_unison_parameters_move_their_controls() {
+        let params = Arc::new(Params::default());
+        let ctx = PluginContext::new(params.clone());
+        for (mode, amount, unison) in
+            [(P::OscAWarpMode, P::OscAWarpAmount, P::OscAUnison), (P::OscBWarpMode, P::OscBWarpAmount, P::OscBUnison)]
+        {
+            params.set_plain(mode.id(), 3.0);
+            params.set_plain(amount.id(), 0.75);
+            params.set_plain(unison.id(), 6.0);
+
+            let mut shown = None;
+            sync_choice(&ctx, mode, 0, |v| shown = Some(v));
+            assert_eq!(shown, Some(3), "{mode:?}");
+            let mut shown = None;
+            sync_knob(&ctx, amount, 0.2, |v| shown = Some(v));
+            assert_eq!(shown, Some(0.75), "{amount:?}");
+            // The knob's position for 6 copies: 5 of its 7 steps.
+            let mut shown = None;
+            sync_knob(&ctx, unison, 0.0, |v| shown = Some(v));
+            let position = shown.expect("the UNISON knob moves");
+            assert!((position - 5.0 / 7.0).abs() < 1e-6, "{unison:?}: {position}");
+            #[allow(clippy::cast_possible_truncation)]
+            let voices = 1 + (position * 7.0).round() as i32;
+            assert_eq!(voices, 6, "the readout");
+
+            // Controls already showing the values are left alone.
+            sync_choice(&ctx, mode, 3, |_| panic!("{mode:?} set again"));
+            sync_knob(&ctx, amount, 0.75, |_| panic!("{amount:?} set again"));
+            sync_knob(&ctx, unison, position, |_| panic!("{unison:?} set again"));
+        }
+    }
+
+    /// The names above the WARP knobs are the Warp Mode parameters' own, one
+    /// for each mode, in order.
+    #[test]
+    fn the_warp_mode_names_are_the_parameters() {
+        let names = warp_names();
+        assert_eq!(names.len(), warp_mode_count(&Params::default()));
+        assert_eq!(names, ["OFF", "BEND", "SYNC", "FORMANT", "FM", "QUANTIZE", "SPECTRAL"]);
     }
 
     #[test]
@@ -1564,6 +1743,25 @@ mod faceplate_states {
         values
     }
 
+    /// Osc A's and Osc B's warp mode names, WARP and UNISON knobs as `params`
+    /// set them, as the editor shows them.
+    fn warp_and_unison(params: &StratumParams) -> Vec<(String, Value)> {
+        #[allow(clippy::cast_possible_truncation)]
+        let plain = |p: P| params.get_plain(p.id()).expect("a parameter") as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let knob = |p: P| params.get_normalized(p.id()).expect("a parameter") as f32;
+        let mut values = vec![("warp-names".to_owned(), Value::Texts(super::warp_names()))];
+        values.extend(numbers(&[
+            ("osc-a-warp-mode", plain(P::OscAWarpMode)),
+            ("osc-a-warp", knob(P::OscAWarpAmount)),
+            ("osc-a-unison", knob(P::OscAUnison)),
+            ("osc-b-warp-mode", plain(P::OscBWarpMode)),
+            ("osc-b-warp", knob(P::OscBWarpAmount)),
+            ("osc-b-unison", knob(P::OscBUnison)),
+        ]));
+        values
+    }
+
     /// The MASTER meter lit to `level` dBFS, with its peak hold at `hold`.
     fn meter(level: f32, hold: f32) -> Vec<(String, Value)> {
         let lit = ladder_position(level);
@@ -1666,11 +1864,24 @@ mod faceplate_states {
         new_instance.extend(numbers(&AMP_DEFAULTS));
         new_instance.extend(meter(-100.0, -100.0));
         new_instance.extend(numbers(&[("osc-a-mode", 0.0), ("osc-b-mode", 0.0)]));
+        new_instance.extend(warp_and_unison(&StratumParams::default()));
         let silent = with_tables(TableChoice::SineToSquare, TableChoice::SineToSquare);
         new_instance.extend(grain_section(&silent, 0, &[], 256));
 
-        // Other tables part way through, the sub and noise up, a resonant low
+        // Other tables part way through, Osc A bent in 4-voice unison and Osc
+        // B in FM in 2-voice unison, the sub and noise up, a resonant low
         // pass, and a note playing.
+        let warped = StratumParams::default();
+        for (p, value) in [
+            (P::OscAWarpMode, 1.0),
+            (P::OscAWarpAmount, 0.4),
+            (P::OscAUnison, 4.0),
+            (P::OscBWarpMode, 4.0),
+            (P::OscBWarpAmount, 0.6),
+            (P::OscBUnison, 2.0),
+        ] {
+            warped.set_plain(p.id(), value);
+        }
         let mut tables = vec![("table-names".to_owned(), Value::Texts(super::table_names()))];
         tables.extend(oscillator("a", TableChoice::VowelWalk, 0.5));
         tables.extend(oscillator("b", TableChoice::StruckBell, 0.3));
@@ -1688,6 +1899,7 @@ mod faceplate_states {
         tables.extend(numbers(&AMP_DEFAULTS));
         tables.extend(meter(-9.0, -4.0));
         tables.extend(numbers(&[("osc-a-mode", 0.0), ("osc-b-mode", 0.0)]));
+        tables.extend(warp_and_unison(&warped));
         let both = with_tables(TableChoice::VowelWalk, TableChoice::StruckBell);
         tables.extend(grain_section(&both, 0, &[], 256));
 
@@ -1709,6 +1921,7 @@ mod faceplate_states {
         filter.extend(numbers(&AMP_DEFAULTS));
         filter.extend(meter(-3.0, -1.0));
         filter.extend(numbers(&[("osc-a-mode", 0.0), ("osc-b-mode", 0.0)]));
+        filter.extend(warp_and_unison(&StratumParams::default()));
         let both = with_tables(TableChoice::NarrowingPulse, TableChoice::GlassHarmonics);
         filter.extend(grain_section(&both, 1, &[], 256));
 
@@ -1737,6 +1950,7 @@ mod faceplate_states {
         ]));
         granular.extend(numbers(&AMP_DEFAULTS));
         granular.extend(meter(-30.0, -28.0));
+        granular.extend(warp_and_unison(&params));
         granular.extend(grain_section(&params, 0, &chord(&[48, 55, 64]), 24_000));
 
         // A sample loaded into Osc B, its grains reading it, frozen at a
@@ -1765,6 +1979,7 @@ mod faceplate_states {
         ]));
         sample.extend(numbers(&AMP_DEFAULTS));
         sample.extend(meter(-24.0, -20.0));
+        sample.extend(warp_and_unison(&params));
         sample.extend(grain_section(&params, 1, &chord(&[60, 67]), 24_000));
 
         vec![

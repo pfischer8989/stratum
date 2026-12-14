@@ -2,8 +2,9 @@
 // LEDs. The layout follows the wireframe in docs/stratum-plan.md.
 //
 // The controls that have a parameter drive it (the properties on AppWindow
-// below): Osc A and Osc B Table, Mode, Position and Level, SUB and NOISE, the
-// GRAIN section's keys, knobs and FREEZE, filter 1's type keys, Cutoff, Res
+// below): Osc A and Osc B Table, Mode, Position, Warp (the knob and the mode
+// name above it), Unison and Level, SUB and NOISE, the GRAIN section's keys,
+// knobs and FREEZE, filter 1's type keys, Cutoff, Res
 // and Drive, ENV 1's knobs (the amp envelope) and the master Level. The
 // editor glue in src/editor.rs keeps them in step with the host. It also
 // draws the oscillator screens from the factory tables, the grain screen from
@@ -14,7 +15,7 @@
 // oscillator and grain screens until the editor draws them, show the stand-in
 // pictures in placeholder.slint.
 import {
-    BigKey, Control, Dial, Emblem, Engraved, Keys, Knob, Ladder, Led, LedText, MakerMark, PushKey,
+    BigKey, Control, Dial, Emblem, Engraved, Gestures, Keys, Knob, Ladder, Led, LedText, MakerMark, PushKey,
     Readout, SampleLoad, Screen, Section, Stepper, StratumTheme, WideKnob, Wordmark
 } from "widgets.slint";
 import { Grain, Placeholder } from "placeholder.slint";
@@ -68,7 +69,9 @@ component Oscillator inherits Section {
     in property <string> trace: "";
     // How many frames the table has.
     in property <int> frames: 49;
-    in property <[string]> warps: ["OFF", "BEND", "SYNC", "FORMANT", "FM", "QUANTIZE"];
+    // The warp modes' names, in the order a click on the WARP knob's mode
+    // name steps through them.
+    in property <[string]> warps: ["OFF", "BEND", "SYNC", "FORMANT", "FM", "QUANTIZE", "SPECTRAL"];
     in-out property <int> mode: 0;
     in-out property <float> position: 0.35;
     in-out property <float> warp: 0.2;
@@ -78,11 +81,14 @@ component Oscillator inherits Section {
     // The knob beside the screen.
     in property <string> side-label;
     in-out property <float> side-level: 0;
-    // The parameters Table, the mode keys, Position, Level and the side knob
-    // drive; Warp and Unison are placeholders.
+    // The parameters Table, the mode keys, Position, the warp mode name,
+    // Warp, Unison, Level and the side knob drive.
     in property <Control> table-param: Control.unwired;
     in property <Control> mode-param: Control.unwired;
     in property <Control> position-param: Control.unwired;
+    in property <Control> warp-mode-param: Control.unwired;
+    in property <Control> warp-param: Control.unwired;
+    in property <Control> unison-param: Control.unwired;
     in property <Control> level-param: Control.unwired;
     in property <Control> side-param: Control.unwired;
 
@@ -90,6 +96,17 @@ component Oscillator inherits Section {
     property <int> last: root.lines.length - 1;
     property <int> frame: round(root.position * root.last);
     property <int> voices: 1 + round(root.unison * 7);
+
+    // A click on the warp mode's name steps on to the next mode, round past
+    // the last, as one whole gesture on `warp-mode-param`.
+    function step-warp() {
+        if root.warps.length > 0 {
+            root.warp-mode = mod(root.warp-mode + 1, root.warps.length);
+            if root.warp-mode-param != Control.unwired {
+                Gestures.chosen(root.warp-mode-param, root.warp-mode);
+            }
+        }
+    }
 
     width: 528px;
     height: 196px;
@@ -199,6 +216,7 @@ component Oscillator inherits Section {
         y: 133px;
         label: "WARP";
         value <=> root.warp;
+        param: root.warp-param;
         value-text: round(root.warp * 100) + "%";
         Engraved {
             y: -2px;
@@ -206,12 +224,20 @@ component Oscillator inherits Section {
             text: root.warps[root.warp-mode];
             ink: StratumTheme.ink-dim;
         }
+        // The mode's name is its selector. It draws nothing of its own.
+        TouchArea {
+            y: -2px;
+            height: 13px;
+            mouse-cursor: pointer;
+            clicked => { root.step-warp(); }
+        }
     }
     WideKnob {
         x: 270px;
         y: 133px;
         label: "UNISON";
         value <=> root.unison;
+        param: root.unison-param;
         value-text: root.voices + (root.voices == 1 ? " VOICE" : " VOICES");
         Ladder { y: 2px; height: 5px; segments: 8; lit: root.voices / 8; }
     }
@@ -876,6 +902,14 @@ export component AppWindow inherits Window {
     in-out property <float> level: 0.8;
     in-out property <int> osc-a-mode: 0;
     in-out property <int> osc-b-mode: 0;
+    // Each oscillator's warp mode (an index into warp-names), WARP and
+    // UNISON knobs.
+    in-out property <int> osc-a-warp-mode: 1;
+    in-out property <float> osc-a-warp: 0.2;
+    in-out property <float> osc-a-unison: 0.43;
+    in-out property <int> osc-b-warp-mode: 0;
+    in-out property <float> osc-b-warp: 0;
+    in-out property <float> osc-b-unison: 0.14;
     // The GRAIN section: the slot it edits (0 for Osc A, 1 for Osc B), and
     // that slot's Grain Source key, knobs and FREEZE.
     in-out property <int> grain-slot: 1;
@@ -922,6 +956,9 @@ export component AppWindow inherits Window {
         "FOLDING SINE", "SINE STAIRCASE", "COMB SAW", "RESONANT SAW",
         "VOWEL WALK", "STRUCK BELL", "GLASS HARMONICS", "NOISE TO TONE"
     ];
+    // The warp modes' names, in their order. The editor sets them from
+    // src/warp.rs (WarpMode); this list is what slint-viewer shows.
+    in property <[string]> warp-names: ["OFF", "BEND", "SYNC", "FORMANT", "FM", "QUANTIZE", "SPECTRAL"];
 
     // ── Size ─────────────────────────────────────────────────
     // The host may give the editor any size from 550 x 350 to 2200 x 1400
@@ -999,6 +1036,10 @@ export component AppWindow inherits Window {
             trace: root.osc-a-trace;
             frames: root.osc-a-frames;
             position <=> root.osc-a-position;
+            warps: root.warp-names;
+            warp-mode <=> root.osc-a-warp-mode;
+            warp <=> root.osc-a-warp;
+            unison <=> root.osc-a-unison;
             level <=> root.osc-a-level;
             side-label: "SUB";
             side-level <=> root.sub-level;
@@ -1006,6 +1047,9 @@ export component AppWindow inherits Window {
             mode <=> root.osc-a-mode;
             mode-param: Control.osc-a-mode;
             position-param: Control.osc-a-position;
+            warp-mode-param: Control.osc-a-warp-mode;
+            warp-param: Control.osc-a-warp-amount;
+            unison-param: Control.osc-a-unison;
             level-param: Control.osc-a-level;
             side-param: Control.sub-level;
         }
@@ -1019,9 +1063,10 @@ export component AppWindow inherits Window {
             trace: root.osc-b-trace;
             frames: root.osc-b-frames;
             position <=> root.osc-b-position;
-            warp: 0;
-            warp-mode: 0;
-            unison: 0.14;
+            warps: root.warp-names;
+            warp-mode <=> root.osc-b-warp-mode;
+            warp <=> root.osc-b-warp;
+            unison <=> root.osc-b-unison;
             level <=> root.osc-b-level;
             side-label: "NOISE";
             side-level <=> root.noise-level;
@@ -1029,6 +1074,9 @@ export component AppWindow inherits Window {
             mode <=> root.osc-b-mode;
             mode-param: Control.osc-b-mode;
             position-param: Control.osc-b-position;
+            warp-mode-param: Control.osc-b-warp-mode;
+            warp-param: Control.osc-b-warp-amount;
+            unison-param: Control.osc-b-unison;
             level-param: Control.osc-b-level;
             side-param: Control.noise-level;
         }

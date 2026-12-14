@@ -39,7 +39,8 @@ echo '{ "level": 0.35, "frozen": true }' > "$states/frozen.json"
 # A new plugin instance: the wired controls at their parameters' defaults
 # (src/lib.rs), as knob positions. Attack 5 ms, Decay 200 ms and Release 20 ms
 # on their 1 ms to 10 s log ranges, the filter open at 20 kHz, and the meter
-# dark. Both oscillators on WAVETABLE, so the GRAIN section's LED is dark; it
+# dark. Both oscillators' warps OFF at 0 % and their unison at 1 voice. Both
+# oscillators on WAVETABLE, so the GRAIN section's LED is dark; it
 # shows Osc A, its grains 100 ms long on the 5 to 500 ms log range and 20 a
 # second on the 1 to 200 log range, the pitch at 0 st, and no grains. The
 # oscillator and grain screens keep their stand-in pictures, and the tables
@@ -53,6 +54,8 @@ cat > "$states/new-instance.json" <<'JSON'
   "amp-attack": 0.1747, "amp-decay": 0.5753, "amp-sustain": 1, "amp-release": 0.3253,
   "level": 0.8, "meter-left": 0, "meter-right": 0, "meter-hold": 0,
   "osc-a-mode": 0, "osc-b-mode": 0,
+  "osc-a-warp-mode": 0, "osc-a-warp": 0, "osc-a-unison": 0,
+  "osc-b-warp-mode": 0, "osc-b-warp": 0, "osc-b-unison": 0,
   "grain-slot": 0, "grain-source": 0, "grain-size": 0.6505, "grain-density": 0.5654,
   "grain-position": 0, "grain-spray": 0, "grain-pitch": 0.5, "grain-window": 0, "frozen": false,
   "grain-granular": false, "grains": [], "grain-head": -1, "grain-spread": 0, "grain-count": 0,
