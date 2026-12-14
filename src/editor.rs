@@ -1348,10 +1348,7 @@ mod wiring_tests {
     fn the_warp_mode_names_are_the_parameters() {
         let names = warp_names();
         assert_eq!(names.len(), warp_mode_count(&Params::default()));
-        assert_eq!(names.first().map(String::as_str), Some("OFF"), "Off, the default, first");
-        for (name, shown) in crate::warp::WarpMode::variant_names().iter().zip(&names) {
-            assert_eq!(&name.to_uppercase(), shown);
-        }
+        assert_eq!(names, ["OFF", "BEND", "SYNC", "FORMANT", "FM", "QUANTIZE", "SPECTRAL"]);
     }
 
     #[test]
