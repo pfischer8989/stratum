@@ -104,8 +104,9 @@ spread evenly. Each copy's gain is set so that, detuned, the copies together
 are about as loud as one. A count change under a held note fades the copies
 in and out over 20 ms. Both start at 1, which plays exactly as before, the
 same on both sides, so a new instance, every factory preset and earlier
-projects sound as they did. Warps apply to every copy; for FM, copy k of one
-slot reads copy k of the other (wrapping round past the other's last copy).
+projects sound as they did. Warps apply to every copy; for FM, each copy reads
+the other slot's wave at that copy's own pitch, so FM stays harmonic and the
+other slot's unison never changes it.
 Grains ignore the unison. The faceplate's UNISON controls are not wired yet.
 
 CI also times 16 voices playing every source through the filter in a release

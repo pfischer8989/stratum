@@ -991,11 +991,11 @@ impl Synth {
     /// release gives up its slot and pushes a `NOTE_END` at `sample_offset`
     /// to `ends`.
     ///
-    /// For FM, unison copy `k` of one slot reads the plain wave of copy `k`
-    /// of the other, wrapping round past the other's last copy: with the
-    /// same unison in both slots, each copy is paired with the copy tuned as
-    /// it is, and with one copy in the other slot, every copy reads its one
-    /// wave, at the note's pitch.
+    /// For FM, each unison copy of one slot reads the other slot's plain
+    /// wave at that copy's own pitch and phase, whatever the other slot's
+    /// unison: FM stays harmonic, a single copy reads it at the note's pitch
+    /// as before unison, and with the same unison in both slots copy `k` is
+    /// modulated exactly as by the other's copy `k`.
     pub fn tick(
         &mut self,
         sample_offset: u32,
@@ -1061,7 +1061,6 @@ impl Synth {
         let feed_b = feed(&sources.osc_b, &self.table_b, self.wavetables, &self.samples[1]);
         let places_a = self.table_a.places(self.wavetables, sources.osc_a.position);
         let places_b = self.table_b.places(self.wavetables, sources.osc_b.position);
-        let (voices_a, voices_b) = (unison_a.voices, unison_b.voices);
         let sample_rate = self.sample_rate;
         let mut mix = [0.0, 0.0];
         for (i, tone) in self.tones.iter_mut().enumerate() {
@@ -1078,12 +1077,12 @@ impl Synth {
             if osc_a != 0.0 {
                 let (slot, granular) = (&sources.osc_a, self.granular_a);
                 if single_a {
-                    let other = || places_b.read(&tone.osc_b[0]);
+                    let other = || places_b.read(&tone.osc_a[0]);
                     let (osc, cloud) = (&tone.osc_a[0], &mut tone.cloud_a);
                     wave +=
                         slot_wave(slot, granular, &places_a, &warp_a, other, &feed_a, osc, cloud, sample_rate) * osc_a;
                 } else {
-                    let other = |copy: usize| places_b.read(&tone.osc_b[copy % voices_b]);
+                    let other = |copy: usize| places_b.read(&tone.osc_a[copy]);
                     let (oscs, cloud) = (&tone.osc_a, &mut tone.cloud_a);
                     let [left, right] = wide_slot_wave(
                         slot,
@@ -1104,12 +1103,12 @@ impl Synth {
             if osc_b != 0.0 {
                 let (slot, granular) = (&sources.osc_b, self.granular_b);
                 if single_b {
-                    let other = || places_a.read(&tone.osc_a[0]);
+                    let other = || places_a.read(&tone.osc_b[0]);
                     let (osc, cloud) = (&tone.osc_b[0], &mut tone.cloud_b);
                     wave +=
                         slot_wave(slot, granular, &places_b, &warp_b, other, &feed_b, osc, cloud, sample_rate) * osc_b;
                 } else {
-                    let other = |copy: usize| places_a.read(&tone.osc_a[copy % voices_a]);
+                    let other = |copy: usize| places_a.read(&tone.osc_b[copy]);
                     let (oscs, cloud) = (&tone.osc_b, &mut tone.cloud_b);
                     let [left, right] = wide_slot_wave(
                         slot,

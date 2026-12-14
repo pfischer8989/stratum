@@ -2648,7 +2648,7 @@ mod tests {
     }
 
     /// Sixteen loud notes with every source on and both slots at eight
-    /// unison copies, plain and warped (Osc A by FM from Osc B's copies, Osc
+    /// unison copies, plain and warped (Osc A by FM from Osc B, Osc
     /// B by Sync), at the lowest and highest sample rates: finite, and each
     /// voice within twice full scale, so all of them together too. And with
     /// the unison changing as it plays, the same at every block size.
@@ -2696,6 +2696,43 @@ mod tests {
             let other = render_at(block);
             assert!(first.out == other.out, "block {block} sounds different from block 1");
             assert!(first.ends == other.ends, "block {block} ends notes differently");
+        }
+    }
+
+    /// Osc A alone, FM-warped by Osc B's sine turned down, at `copies_a`
+    /// unison copies, with Osc B at `copies_b`: what a held chord plays.
+    fn fm_from_unison(copies_a: i64, copies_b: i64) -> Rendered {
+        let params = warped(WARPS[0], WarpMode::Fm, 0.7);
+        params.osc_a_unison.set_value(copies_a);
+        params.osc_b_unison.set_value(copies_b);
+        render(&params, SR, 512, &chord([45, 69]), &[], 9_600)
+    }
+
+    /// Osc A at one copy, FM-warped by Osc B turned down: Osc B's unison,
+    /// which is not heard, never detunes the modulator. Every count plays
+    /// what Osc B at one copy plays, to the bit, the same on both sides, as
+    /// FM from a wave at the note's pitch did before there was unison.
+    #[test]
+    fn one_fm_copy_reads_the_other_slot_at_the_notes_pitch() {
+        let one = fm_from_unison(1, 1);
+        assert!(peak(&one.out) > 0.0);
+        assert!(sides_match(&one));
+        for copies_b in [2, 5, 8] {
+            let played = fm_from_unison(1, copies_b);
+            assert!(sides_match(&played), "Osc B at {copies_b} copies: the left and the right differ");
+            assert!(played.out == one.out, "Osc B at {copies_b} copies changed Osc A's FM");
+        }
+    }
+
+    /// Osc A at three copies, FM-warped by Osc B turned down: each copy is
+    /// modulated at its own pitch, so Osc B's unison changes nothing.
+    #[test]
+    fn fm_copies_read_the_other_slot_at_their_own_pitch() {
+        let three = fm_from_unison(3, 3);
+        assert!(peak(&three.out) > 0.0);
+        assert!(!sides_match(&three));
+        for copies_b in [1, 8] {
+            assert!(fm_from_unison(3, copies_b).out == three.out, "Osc B at {copies_b} copies changed Osc A's FM");
         }
     }
 
