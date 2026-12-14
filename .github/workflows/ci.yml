@@ -155,8 +155,9 @@ jobs:
         # `cargo test` above is unoptimised, so its timing test only reports.
         # This runs it alone in a release build, prints the share of one core
         # 16 voices take, and fails on a gross overrun of the stated budgets
-        # (src/lib.rs: `CPU_BUDGET` for wavetables, `GRANULAR_CPU_BUDGET` for
-        # granular).
+        # (src/lib.rs: `CPU_BUDGET` for wavetables, `UNISON_CPU_BUDGET` for
+        # 8-copy unison, `GRANULAR_CPU_BUDGET` for granular and
+        # `GRANULAR_UNISON_CPU_BUDGET` for granular at 8 unison copies).
         run: cargo test --release --locked --features clap cpu_budget
 
       - name: X11 first-frame test (Xvfb)
@@ -245,8 +246,9 @@ jobs:
         # `cargo test` above is unoptimised, so its timing test only reports.
         # This runs it alone in a release build, prints the share of one core
         # 16 voices take, and fails on a gross overrun of the stated budgets
-        # (src/lib.rs: `CPU_BUDGET` for wavetables, `GRANULAR_CPU_BUDGET` for
-        # granular).
+        # (src/lib.rs: `CPU_BUDGET` for wavetables, `UNISON_CPU_BUDGET` for
+        # 8-copy unison, `GRANULAR_CPU_BUDGET` for granular and
+        # `GRANULAR_UNISON_CPU_BUDGET` for granular at 8 unison copies).
         run: cargo test --release --locked --features clap cpu_budget
 
       - name: Install cargo-aura
