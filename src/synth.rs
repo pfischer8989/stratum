@@ -1033,9 +1033,13 @@ pub struct Synth {
     /// aftertouch and the macros. They change nothing in the sound yet.
     shared: Shared,
     /// Draws each note's Random modulation source: the same every time
-    /// from a reset, and apart from every voice's noise.
+    /// from a reset, and apart from every voice's noise and grain clouds.
     random: Noise,
 }
+
+/// The seed of each note's Random modulation source: past the voices' noise
+/// (`0..MAX_VOICES`) and their grain clouds (`MAX_VOICES..3 * MAX_VOICES`).
+const RANDOM_SEED: usize = 3 * MAX_VOICES;
 
 /// Sets every voice's Spectral clocks, for each slot, spread evenly across a
 /// period at `sample_rate`, so the voices make their cycles in different
@@ -1105,7 +1109,7 @@ impl Synth {
             voice_mode: VoiceMode::Poly,
             mono: None,
             shared: Shared::default(),
-            random: Noise::seeded(MAX_VOICES),
+            random: Noise::seeded(RANDOM_SEED),
         }
     }
 
@@ -1155,7 +1159,7 @@ impl Synth {
         self.reading = [false; SLOTS];
         self.mono = None;
         self.shared.restart();
-        self.random = Noise::seeded(MAX_VOICES);
+        self.random = Noise::seeded(RANDOM_SEED);
         self.table.mark_all_silent(0);
         // A reset kills the voices for the host too: it needs no NOTE_END.
         self.event.clear();
