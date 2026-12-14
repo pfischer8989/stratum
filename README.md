@@ -89,7 +89,9 @@ A's, whatever that one's level or mode), and Quantize reads it in steps. Both
 start off, so a new instance, every factory preset and earlier projects sound
 exactly as they did; a mode change under a held note crossfades over 20 ms.
 A warp that reads the cycle faster reads a table level with fewer harmonics,
-and Sync's jump is smoothed with a polyBLEP, so they alias less. Grains
+so it aliases less. Sync's jump, with the bend in its slope, is smoothed
+over four samples, and on high notes its sped-up read is slowed smoothly
+before it nears the Nyquist frequency. Grains
 ignore the warp. The faceplate's WARP knobs and mode labels are not wired to
 these parameters yet: hosts can automate them.
 

@@ -12,9 +12,13 @@
 //!   [`BEND_OCTAVES`]).
 //! - **Sync** reads the cycle `r` times as fast and starts it again with each
 //!   cycle of the note: hard sync. `r` goes from 1 up to 16 (2 to the
-//!   [`SYNC_OCTAVES`]), but never so far that the sped-up read passes the
-//!   Nyquist frequency. The jump where it starts again is smoothed with a
-//!   polyBLEP, so it aliases less.
+//!   [`SYNC_OCTAVES`]). On high notes the sped-up read is slowed smoothly
+//!   before it nears the Nyquist frequency: up to [`SYNC_KNEE`] of a cycle a
+//!   sample it is as fast as `r` says, and past that it gets ever closer to,
+//!   but never reaches, [`SYNC_TOP`] (see [`sync_ratio`]). Where it starts
+//!   again, both the jump and the bend in the wave's slope are smoothed over
+//!   two samples either side (see [`blep`] and [`blamp`]), so it aliases
+//!   less.
 //! - **Formant** squeezes the whole cycle into the first `1 / r` of each
 //!   cycle of the note and holds the cycle's first value for the rest:
 //!   the wave's spectrum moves up by `r` while the pitch stays. `r` goes
@@ -35,10 +39,10 @@
 //! A warp can read the cycle faster than the note's pitch does, which would
 //! bring harmonics past the Nyquist frequency. The oscillator reads a table
 //! level with fewer harmonics as the read speeds up, blending smoothly
-//! between levels (see `Oscillator::levels`). What is left aliases: hard
-//! sync's jump, Quantize's steps, and FM or Sync on the highest notes, where
-//! even a sine is too much. A test measures and prints Sync's and FM's
-//! aliasing on a high note.
+//! between levels (see `Oscillator::levels`). What is left aliases: what is
+//! left of hard sync's jump, Quantize's steps, and FM on the highest notes,
+//! where even a sine is too much. A test measures and prints Sync's and
+//! FM's aliasing on a high note.
 //!
 //! In granular mode the warp does nothing: grains read their table or sample
 //! as they always have. While a slot crossfades between the two modes, the
@@ -73,6 +77,13 @@ pub const WARP_MODES: usize = 6;
 pub const BEND_OCTAVES: f32 = 3.0;
 /// Sync reads the cycle up to 2 to the [`SYNC_OCTAVES`] times as fast.
 pub const SYNC_OCTAVES: f32 = 4.0;
+/// How fast Sync's sped-up read goes before it is slowed, in cycles of the
+/// wave a sample, and how fast it can never quite reach: 0.4 and 0.45 are
+/// 19.2 and 21.6 kHz at 48 kHz, just below the Nyquist frequency's 0.5, so
+/// only the highest notes are slowed, where the read used to be capped at
+/// the Nyquist frequency.
+pub const SYNC_KNEE: f32 = 0.4;
+pub const SYNC_TOP: f32 = 0.45;
 /// Formant squeezes the cycle into as little as 1 over 2 to the
 /// [`FORMANT_OCTAVES`] of the note's cycle.
 pub const FORMANT_OCTAVES: f32 = 3.0;
@@ -101,7 +112,8 @@ pub enum Shape {
 }
 
 /// A warp, ready to read with: its shape, and how many octaves faster than
-/// the note it reads the cycle at most, for picking the table level.
+/// the note it reads the cycle at most, for picking the table level. Sync's
+/// is how fast its read would go before high notes slow it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Warp {
     pub shape: Shape,
@@ -183,20 +195,67 @@ pub fn quantize(phase: f32, steps: f32) -> f32 {
     0.5 * (start + end)
 }
 
-/// A polyBLEP: what a jump of 2 down, the size of a saw's, less this is
-/// smoothed by, at `phase` (the note's, from 0 up to 1, the jump at 0) with
-/// `step` of a cycle a sample. A jump of `j` up is smoothed by adding
-/// `j / 2` times it. Two samples are touched: the one before the jump and
-/// the one after. Elsewhere it is 0.
+/// How many times as fast Sync reads the cycle for a speed-up of `ratio`, on
+/// a note that goes by `step` of a cycle a sample. Up to [`SYNC_KNEE`] of
+/// the wave's cycle a sample the read is as fast as `ratio` says. Past that
+/// it is slowed, gently at first, so it gets ever closer to [`SYNC_TOP`]
+/// without reaching it, and never below the note's own speed: on high notes
+/// the top of the amount speeds it up less and less, rather than up to the
+/// Nyquist frequency, where the harmonics each jump spreads around the read
+/// would fold back.
 #[inline]
 #[must_use]
-pub fn poly_blep(phase: f32, step: f32) -> f32 {
-    if phase < step {
-        let t = phase / step;
-        t + t - t * t - 1.0
-    } else if phase > 1.0 - step {
-        let t = (phase - 1.0) / step;
-        t * t + t + t + 1.0
+pub fn sync_ratio(ratio: f32, step: f32) -> f32 {
+    let speed = ratio * step;
+    if speed <= SYNC_KNEE {
+        return ratio;
+    }
+    // From 0 at the knee up, and the same curve as `past / (1 + past)` from
+    // 0 towards 1: as steep as the speed at the knee, then ever flatter.
+    let past = (speed - SYNC_KNEE) / (SYNC_TOP - SYNC_KNEE);
+    let speed = SYNC_KNEE + (SYNC_TOP - SYNC_KNEE) * past / (1.0 + past);
+    (speed / step).max(1.0)
+}
+
+/// A four-point BLEP: what a jump of 1 up is smoothed by, added to the wave
+/// `t` samples after the jump, `t` below 0 before it. It spreads the jump
+/// over two samples either side, the way a cubic B-spline does, so what is
+/// left of it past the Nyquist frequency falls away much faster than with a
+/// two-point polyBLEP. It is half a jump down at the jump, and 0 from two
+/// samples away.
+#[inline]
+#[must_use]
+pub fn blep(t: f32) -> f32 {
+    let u = t.abs();
+    let after = if u < 1.0 {
+        (((3.0 * u - 8.0) * u * u + 16.0) * u - 12.0) / 24.0
+    } else if u < 2.0 {
+        let v = 2.0 - u;
+        -(v * v) * (v * v) / 24.0
+    } else {
+        0.0
+    };
+    // Before the jump it rises to meet it as much as it falls after.
+    if t < 0.0 {
+        -after
+    } else {
+        after
+    }
+}
+
+/// The four-point BLAMP that goes with [`blep`], its integral: what a bend
+/// of 1 up in the wave's slope, in full scale a sample, is smoothed by,
+/// added to the wave `t` samples after the bend, `t` below 0 before it. It
+/// is 7/30 at the bend, the same either side, and 0 from two samples away.
+#[inline]
+#[must_use]
+pub fn blamp(t: f32) -> f32 {
+    let u = t.abs();
+    if u < 1.0 {
+        ((((3.0 * u - 10.0) * u * u + 40.0) * u - 60.0) * u + 28.0) / 120.0
+    } else if u < 2.0 {
+        let v = 2.0 - u;
+        v * v * v * v * v / 120.0
     } else {
         0.0
     }
@@ -288,15 +347,95 @@ mod tests {
         }
     }
 
-    /// The polyBLEP rises from 0 to 1 just before the jump and from -1 back
-    /// to 0 just after, so a saw less it meets in the middle of its jump.
+    /// The BLEP is half a jump down just after the jump and half a jump up
+    /// just before it, so a jump with it added meets in the middle; it is
+    /// the same either side but for the sign, has no breaks of its own, and
+    /// is 0 from two samples away. A jump of 1 up with it added rises all
+    /// the way, never turning back.
     #[test]
-    fn the_poly_blep_meets_in_the_middle_of_the_jump() {
-        let step = 0.01;
-        assert_eq!(poly_blep(0.5, step), 0.0);
-        assert_eq!(poly_blep(0.0, step), -1.0);
-        assert!((poly_blep(1.0 - 1e-7, step) - 1.0).abs() < 1e-3);
-        assert!(poly_blep(1.0 - step + 1e-6, step).abs() < 1e-3);
-        assert!(poly_blep(step - 1e-6, step).abs() < 1e-3);
+    #[allow(clippy::cast_precision_loss)]
+    fn the_blep_meets_in_the_middle_of_the_jump() {
+        assert_eq!(blep(0.0), -0.5);
+        assert!((blep(-1e-6) - 0.5).abs() < 1e-5);
+        for t in [-3.0, -2.0, 2.0, 2.5, 100.0, f32::NAN] {
+            assert_eq!(blep(t), 0.0, "at {t}");
+        }
+        for edge in [-2.0, -1.0, 1.0, 2.0] {
+            assert!((blep(edge - 1e-4) - blep(edge + 1e-4)).abs() < 1e-4, "at {edge}");
+        }
+        let mut last = f32::NEG_INFINITY;
+        for i in -250..=250 {
+            let t = i as f32 / 100.0;
+            if t != 0.0 {
+                assert_eq!(blep(-t), -blep(t), "at {t}");
+            }
+            let smoothed = (if t < 0.0 { 0.0 } else { 1.0 }) + blep(t);
+            assert!(smoothed >= last - 1e-6 && (-1e-6..=1.0 + 1e-6).contains(&smoothed), "at {t}: {smoothed}");
+            last = smoothed;
+        }
+    }
+
+    /// The BLAMP is the BLEP's integral: its slope is the BLEP, it is 7/30
+    /// at the bend, the same either side, and 0 from two samples away.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn the_blamp_is_the_bleps_integral() {
+        assert!((blamp(0.0) - 7.0 / 30.0).abs() < 1e-6);
+        for t in [-3.0, -2.0, 2.0, 2.5, 100.0, f32::NAN] {
+            assert_eq!(blamp(t), 0.0, "at {t}");
+        }
+        for edge in [-1.0, 1.0] {
+            assert!((blamp(edge - 1e-4) - blamp(edge + 1e-4)).abs() < 1e-4, "at {edge}");
+        }
+        let h = 1e-3;
+        for i in -39..=39 {
+            let t = i as f32 / 20.0 + 0.025;
+            assert_eq!(blamp(-t), blamp(t), "at {t}");
+            let slope = (blamp(t + h) - blamp(t - h)) / (2.0 * h);
+            assert!((slope - blep(t)).abs() < 1e-3, "at {t}: slope {slope}, BLEP {}", blep(t));
+        }
+    }
+
+    /// Sync's read is as fast as its ratio says up to the knee, to the bit,
+    /// and past it slows smoothly, never reaching the top or turning back as
+    /// the ratio rises, and never slower than the note.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn syncs_read_slows_smoothly_short_of_the_top() {
+        assert_eq!(sync_ratio(4.0, 0.01), 4.0);
+        assert_eq!(sync_ratio(16.0, SYNC_KNEE / 16.0), 16.0);
+        assert_eq!(sync_ratio(16.0, 0.0), 16.0);
+        for step in [0.005, 0.0125, SYNC_KNEE / 8.0, 0.0436, 0.1, 0.25, 0.4, 0.5] {
+            let mut last = 1.0;
+            for i in 0..=1_500 {
+                let ratio = 1.0 + i as f32 / 100.0;
+                let read = sync_ratio(ratio, step);
+                assert!((1.0..=ratio).contains(&read), "step {step}, ratio {ratio}: {read}");
+                assert!(read * step < SYNC_TOP || read == 1.0, "step {step}, ratio {ratio}: {read}");
+                // Never faster than the ratio itself rises, nor backwards.
+                assert!(read >= last && read - last <= 0.01 + 1e-5, "step {step}, ratio {ratio}: {read} after {last}");
+                last = read;
+            }
+        }
+    }
+
+    /// Every mode picks its table level as it did before Sync's smoothing:
+    /// Sync's is its speed-up before high notes slow it, to the bit, 0 at an
+    /// amount of 0, as Off's is.
+    #[test]
+    fn each_mode_picks_its_level_as_before() {
+        assert_eq!(Warp::new(2, 0.0).octaves, 0.0);
+        assert_eq!(Warp::new(2, 0.0).octaves, Warp::new(0, 0.0).octaves);
+        for i in 0..=100u8 {
+            let amount = f32::from(i) / 100.0;
+            assert_eq!(Warp::new(2, amount).octaves, SYNC_OCTAVES * amount, "amount {amount}");
+            assert_eq!(Warp::new(1, amount).octaves, BEND_OCTAVES * amount);
+            let formant = if amount == 0.0 { 0.0 } else { FORMANT_OCTAVES * amount };
+            assert_eq!(Warp::new(3, amount).octaves, formant);
+            let depth = FM_DEPTH * amount;
+            let fm = if amount == 0.0 { 0.0 } else { (1.0 + std::f32::consts::TAU * depth).log2() };
+            assert_eq!(Warp::new(4, amount).octaves, fm);
+            assert_eq!(Warp::new(5, amount).octaves, 0.0);
+        }
     }
 }
