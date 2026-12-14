@@ -1053,13 +1053,18 @@ mod wiring_tests {
         // Every parameter has a control on the faceplate, bar each slot's
         // Frame Spray and Pitch Scatter: the GRAIN section has no knob for
         // them yet, and where one goes is Paul's call. Its screen shows how
-        // far frame spray scatters grains. Nor do each oscillator's Warp Mode
-        // and Warp Amount yet: the faceplate's WARP knobs and mode labels are
-        // placeholders until the Phase 3 faceplate change wires them.
+        // far frame spray scatters grains. Nor do each oscillator's Warp Mode,
+        // Warp Amount and Unison yet: the faceplate's WARP and UNISON knobs
+        // and mode labels are placeholders until the Phase 3 faceplate change
+        // wires them.
         let mut unwired: Vec<u32> =
             Params::default().param_infos().iter().map(|info| info.id).filter(|id| !wired.contains(id)).collect();
         unwired.sort_unstable();
-        assert_eq!(unwired, [112, 113, 162, 163, 250, 255, 270, 275], "the parameters no control drives");
+        assert_eq!(
+            unwired,
+            [112, 113, 130, 162, 163, 180, 250, 255, 270, 275],
+            "the parameters no control drives"
+        );
     }
 
     /// The GRAIN section's keys, knobs and FREEZE drive the slot its OSC A

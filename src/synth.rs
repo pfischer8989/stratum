@@ -4,6 +4,14 @@
 //! oscillator, warped or not (`crate::warp`), or as a cloud of grains read
 //! from the table or from a sample loaded into the slot (`crate::sample`).
 //!
+//! Each slot's wavetable oscillator can play in unison: 1 to [`MAX_UNISON`]
+//! copies of itself in each note, detuned and spread across the stereo field
+//! by fixed curves of how many there are (see [`Unison`]). The copies are
+//! inside the note, not notes of their own: the 16 voices, and which one a
+//! new note steals, are the same at any unison. At one copy, the default, a
+//! voice plays exactly what it did before there was unison, the same on both
+//! sides. Grains ignore the unison, as they ignore the warp.
+//!
 //! AURA's [`NoteVoiceTable`] keeps which note owns which voice and reports
 //! `NOTE_END`; [`Synth`] picks the voice to steal when all are taken; a
 //! [`Tone`] per slot makes the sound. Everything is sized in [`Synth::new`],
@@ -45,6 +53,25 @@ pub const FILTER_FADE_SECONDS: f32 = 0.020;
 pub const MODE_FADE_SECONDS: f32 = 0.020;
 /// The crossfade when an oscillator's warp mode changes under a sounding note.
 pub const WARP_FADE_SECONDS: f32 = 0.020;
+/// The most copies of its wavetable oscillator a slot plays in each note.
+pub const MAX_UNISON: usize = 8;
+/// How long the gain of each unison copy takes, at most, to move to where a
+/// change of the unison under a sounding note puts it.
+pub const UNISON_FADE_SECONDS: f32 = 0.020;
+/// By how many copies play, from 0: how far, in cents, the flattest copy is
+/// tuned below the note and the sharpest above it. The copies between are
+/// spread evenly, so two copies are 12 cents apart and eight 48 cents from
+/// end to end.
+pub const UNISON_DETUNE_CENTS: [f32; MAX_UNISON + 1] = [0.0, 0.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0];
+/// By how many copies play, from 0: how far the flattest copy is panned to
+/// the left and the sharpest to the right, as a share of the way to hard left
+/// and hard right. The copies between are spread evenly.
+pub const UNISON_SPREAD: [f32; MAX_UNISON + 1] = [0.0, 0.0, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
+/// Where in its cycle each copy starts a note: copy 0 at the start, as the
+/// one oscillator always has, and each after it the golden ratio's fraction
+/// of a cycle on from the one before, so no two start a note together.
+const UNISON_START_PHASES: [f32; MAX_UNISON] =
+    [0.0, 0.618_034, 0.236_068, 0.854_102, 0.472_136, 0.090_170, 0.708_204, 0.326_238];
 
 /// What an oscillator slot plays its wavetable as. Osc A's and Osc B's Mode
 /// parameters list them in this order, and saved projects depend on the
@@ -80,6 +107,9 @@ pub struct Osc {
     /// index, and its amount, from 0 to 1. Grains ignore both.
     pub warp: usize,
     pub warp_amount: f32,
+    /// How many copies of its wavetable oscillator each note plays, from 1 to
+    /// [`MAX_UNISON`]; outside that, the nearest. Grains ignore it.
+    pub unison: usize,
     pub level: f32,
     /// Whether it plays its grain cloud rather than its wavetable oscillator.
     pub granular: bool,
@@ -251,6 +281,20 @@ impl Places<'_> {
         wave
     }
 
+    /// What [`Self::read`] gives for each of the first `reading` of `oscs`,
+    /// to within float rounding, and 0 for the rest, all worked out together
+    /// the cheaper way: see [`Oscillator::read_copies`]. For unison copies.
+    fn read_copies(&self, oscs: &[Oscillator; MAX_UNISON], reading: usize) -> [f32; MAX_UNISON] {
+        let mut waves = Oscillator::read_copies(&self.playing, oscs, reading);
+        if let Some(leaving) = &self.leaving {
+            let leaving = Oscillator::read_copies(leaving, oscs, reading);
+            for (wave, leaving) in waves.iter_mut().zip(leaving) {
+                *wave += (leaving - *wave) * self.leaving_share;
+            }
+        }
+        waves
+    }
+
     /// `osc`'s wave now as `warp` reads it, with `modulator` for FM: see
     /// [`Oscillator::read_warped`]. Off is [`Self::read`], to the bit.
     fn read_warped(&self, osc: &Oscillator, warp: &Warp, modulator: f32) -> f32 {
@@ -283,6 +327,11 @@ impl Warping {
     /// Whether either mode heard is FM, so reads the other oscillator.
     fn is_fm(&self) -> bool {
         self.playing.is_fm() || (self.leaving_share > 0.0 && self.leaving.is_fm())
+    }
+
+    /// Whether Off alone is heard: the cycle read as it is.
+    fn is_off(&self) -> bool {
+        self.playing.is_off() && self.leaving_share == 0.0
     }
 
     /// `osc`'s wave now, warped, at `places`, with `modulator` for FM. With
@@ -351,6 +400,109 @@ impl FilterMemo {
             }
         }
     }
+}
+
+/// Copy `copy` of `voices` playing in unison: its step as a share of the
+/// note's, and its gain into the left and the right.
+///
+/// The copies lie evenly from the flattest and leftmost, copy 0, to the
+/// sharpest and rightmost, `voices - 1`: copy `k` sits at `t = 2k / (voices -
+/// 1) - 1`, from -1 to 1, is detuned by `t` times [`UNISON_DETUNE_CENTS`] and
+/// panned to `p`, `t` times [`UNISON_SPREAD`]. The pan keeps the power: the
+/// gains are `sqrt((1 - p) / voices)` and `sqrt((1 + p) / voices)`, so with
+/// their cycles out of step, as detuned copies soon are, the copies together
+/// are as loud as one, on each side and in the middle. One copy alone is the
+/// note at its own pitch, at a gain of exactly 1 on both sides.
+#[allow(clippy::cast_precision_loss)]
+fn unison_copy(voices: usize, copy: usize) -> (f32, [f32; 2]) {
+    if voices <= 1 {
+        return (1.0, [1.0, 1.0]);
+    }
+    let voices = voices.min(MAX_UNISON);
+    let t = 2.0 * copy as f32 / (voices - 1) as f32 - 1.0;
+    let cents = t * UNISON_DETUNE_CENTS[voices];
+    let pan = t * UNISON_SPREAD[voices];
+    let n = voices as f32;
+    ((cents / 1200.0).exp2(), [((1.0 - pan) / n).sqrt(), ((1.0 + pan) / n).sqrt()])
+}
+
+/// An oscillator slot's unison, the same for every voice: how many copies of
+/// its wavetable oscillator each note plays, each copy's tuning, and its gain
+/// into each side. When the count changes under a sounding note, each gain
+/// moves to its new place in a straight line, within [`UNISON_FADE_SECONDS`],
+/// so copies fade in and out rather than click; the tuning changes at once,
+/// which only bends the pitch of a copy a few cents.
+#[derive(Clone, Copy)]
+struct Unison {
+    /// How many copies play, from 1 to [`MAX_UNISON`].
+    voices: usize,
+    /// Each copy's step as a share of the note's. A copy past `voices` keeps
+    /// the one it had while it fades out.
+    ratios: [f32; MAX_UNISON],
+    /// Each copy's gain into the left and the right now, and where it is
+    /// going.
+    gains: [[f32; 2]; MAX_UNISON],
+    targets: [[f32; 2]; MAX_UNISON],
+    /// Copies from 0 up to this one are heard, and their oscillators run;
+    /// the rest are silent and hold still.
+    reading: usize,
+}
+
+impl Default for Unison {
+    /// One copy: the note at its own pitch, at a gain of 1 on both sides.
+    fn default() -> Self {
+        let mut gains = [[0.0; 2]; MAX_UNISON];
+        gains[0] = [1.0, 1.0];
+        Self { voices: 1, ratios: [1.0; MAX_UNISON], gains, targets: gains, reading: 1 }
+    }
+}
+
+impl Unison {
+    /// Moves towards `voices` copies, the gains by at most `fade` a sample.
+    /// With nothing heard, the gains go there at once. Whether the copies'
+    /// tunings changed, so the voices' oscillators need retuning.
+    fn follow(&mut self, voices: usize, heard: bool, fade: f32) -> bool {
+        let voices = voices.clamp(1, MAX_UNISON);
+        let changed = voices != self.voices;
+        if changed {
+            self.voices = voices;
+            for (copy, (ratio, target)) in self.ratios.iter_mut().zip(&mut self.targets).enumerate() {
+                if copy < voices {
+                    (*ratio, *target) = unison_copy(voices, copy);
+                } else {
+                    *target = [0.0, 0.0];
+                }
+            }
+            self.reading = self.reading.max(voices);
+        }
+        if !heard {
+            self.gains = self.targets;
+            self.reading = voices;
+        } else if self.gains != self.targets {
+            for (gains, targets) in self.gains.iter_mut().zip(&self.targets) {
+                for (gain, &target) in gains.iter_mut().zip(targets) {
+                    *gain = if *gain < target { (*gain + fade).min(target) } else { (*gain - fade).max(target) };
+                }
+            }
+            while self.reading > voices && self.gains[self.reading - 1] == [0.0, 0.0] {
+                self.reading -= 1;
+            }
+        }
+        changed
+    }
+
+    /// Whether only copy 0 is heard, at a gain of exactly 1 on both sides:
+    /// the one oscillator as it was before there was unison.
+    fn is_single(&self) -> bool {
+        self.reading == 1 && self.gains[0] == [1.0, 1.0]
+    }
+}
+
+/// Copy `copy` of a note's wavetable oscillator, `step` of a cycle going by
+/// each sample, at the start of the note.
+fn unison_oscillator(step: f32, copy: usize) -> Oscillator {
+    let osc = Oscillator::new(step);
+    if copy == 0 { osc } else { osc.at_phase(UNISON_START_PHASES[copy]) }
 }
 
 /// Moves `granular`, how much of an oscillator slot is its grain cloud, from
@@ -428,6 +580,56 @@ fn slot_wave(
     wave
 }
 
+/// One oscillator slot's wave now, on the left and on the right, as
+/// [`slot_wave`] gives it, with its wavetable oscillator playing in `unison`:
+/// each copy in `oscs` warped as `warp` warps the one oscillator, and panned
+/// by its gains. With the warp off, the copies read their table together,
+/// the cheaper way, [`Places::read_copies`]. For FM, `other(k)` is the plain
+/// wave copy `k` reads: see [`Synth::tick`]. The grain cloud plays once, in the middle, as
+/// it does with one copy.
+#[allow(clippy::too_many_arguments)]
+fn wide_slot_wave(
+    slot: &Osc,
+    granular: f32,
+    places: &Places<'_>,
+    warp: &Warping,
+    other: impl Fn(usize) -> f32,
+    feed: &Feed<'_>,
+    oscs: &[Oscillator; MAX_UNISON],
+    unison: &Unison,
+    cloud: &mut GrainCloud,
+    sample_rate: f32,
+) -> [f32; 2] {
+    let mut wave = [0.0, 0.0];
+    if granular < 1.0 {
+        let (mut left, mut right) = (0.0, 0.0);
+        if warp.is_off() {
+            let waves = places.read_copies(oscs, unison.reading);
+            for (copy_wave, [to_left, to_right]) in waves.into_iter().zip(unison.gains).take(unison.reading) {
+                left += copy_wave * to_left;
+                right += copy_wave * to_right;
+            }
+        } else {
+            let fm = warp.is_fm();
+            let copies = oscs.iter().zip(unison.gains).take(unison.reading);
+            for (copy, (osc, [to_left, to_right])) in copies.enumerate() {
+                let modulator = if fm { other(copy) } else { 0.0 };
+                let copy_wave = warp.read(osc, places, modulator);
+                left += copy_wave * to_left;
+                right += copy_wave * to_right;
+            }
+        }
+        let share = 1.0 - granular;
+        wave = [left * share, right * share];
+    }
+    if granular > 0.0 {
+        let grains = cloud.next_from(feed, &slot.grains, sample_rate) * granular;
+        wave[0] += grains;
+        wave[1] += grains;
+    }
+    wave
+}
+
 /// What every voice is shaped by in one sample.
 struct Shape {
     filter: Coefficients,
@@ -436,13 +638,19 @@ struct Shape {
     sample_rate: f32,
     /// How fast what a stolen voice was playing fades: its step per sample.
     steal_fade: f32,
+    /// How many of each slot's unison copies are heard, so run on.
+    reading: [usize; SLOTS],
 }
 
 /// One voice's sound.
 #[derive(Clone, Copy, Default)]
 struct Tone {
-    osc_a: Oscillator,
-    osc_b: Oscillator,
+    /// Each slot's wavetable oscillator, one copy for each voice of its
+    /// unison: copy 0 alone at one voice.
+    osc_a: [Oscillator; MAX_UNISON],
+    osc_b: [Oscillator; MAX_UNISON],
+    /// The note's step: how much of a cycle goes by each sample.
+    step: f32,
     /// Each slot's grains. Each scatters its grains its own way, from note to
     /// note: only a reset starts that again.
     cloud_a: GrainCloud,
@@ -450,30 +658,42 @@ struct Tone {
     sub: Sub,
     /// Runs on from note to note: only a reset starts it again.
     noise: Noise,
+    /// Filter 1 on the left, or on both sides while they are the same, and
+    /// on the right while they are not.
     filter: Svf,
+    filter_right: Svf,
     envelope: Envelope,
     /// The note's velocity, which the envelope is scaled by.
     velocity: f32,
-    /// The last sample it made.
-    last: f32,
+    /// The last sample it made, on the left and on the right.
+    last: [f32; 2],
     /// What is left of the note this one cut off, so a stolen or retriggered
     /// voice starts without a jump: the old note's last value, times a share
     /// falling in a straight line from 1 to exactly 0.
-    residual: f32,
+    residual: [f32; 2],
     residual_share: f32,
+    /// How far the right was from the left when the two sides last became
+    /// the same, so the right moves to the left without a jump: that, times
+    /// a share falling in a straight line from 1 to exactly 0.
+    skew: f32,
+    skew_share: f32,
 }
 
 impl Tone {
-    /// Starts a note.
-    fn start(&mut self, hz: f32, velocity: f32, sample_rate: f32) {
-        let residual = if self.is_silent() { 0.0 } else { self.last };
+    /// Starts a note, each slot's unison copies tuned by its `ratios`.
+    fn start(&mut self, hz: f32, velocity: f32, sample_rate: f32, ratios: [&[f32; MAX_UNISON]; SLOTS]) {
+        let residual = if self.is_silent() { [0.0; 2] } else { self.last };
         let step = hz / sample_rate;
         let (mut cloud_a, mut cloud_b) = (self.cloud_a, self.cloud_b);
         cloud_a.start(step);
         cloud_b.start(step);
+        let copies = |ratios: &[f32; MAX_UNISON]| -> [Oscillator; MAX_UNISON] {
+            std::array::from_fn(|k| unison_oscillator(step * ratios[k], k))
+        };
         *self = Self {
-            osc_a: Oscillator::new(step),
-            osc_b: Oscillator::new(step),
+            osc_a: copies(ratios[0]),
+            osc_b: copies(ratios[1]),
+            step,
             cloud_a,
             cloud_b,
             sub: Sub { phase: 0.0, step: step / 2.0 },
@@ -482,9 +702,29 @@ impl Tone {
             velocity,
             last: residual,
             residual,
-            residual_share: if residual == 0.0 { 0.0 } else { 1.0 },
+            residual_share: if residual == [0.0; 2] { 0.0 } else { 1.0 },
             ..Self::default()
         };
+    }
+
+    /// Tunes slot `slot`'s first `voices` unison copies by `ratios`, each
+    /// where it is in its cycle.
+    fn retune(&mut self, slot: usize, ratios: &[f32; MAX_UNISON], voices: usize) {
+        let step = self.step;
+        let oscs = if slot == 0 { &mut self.osc_a } else { &mut self.osc_b };
+        for (osc, ratio) in oscs.iter_mut().zip(ratios).take(voices) {
+            *osc = osc.retuned(step * ratio);
+        }
+    }
+
+    /// The two sides become the same, the right now filtered as the left:
+    /// the right moves to the left from where it was, as a residual does.
+    fn join_sides(&mut self) {
+        if self.is_silent() {
+            return;
+        }
+        self.skew = self.last[1] - self.last[0];
+        self.skew_share = if self.skew == 0.0 { 0.0 } else { 1.0 };
     }
 
     fn release(&mut self) {
@@ -492,7 +732,7 @@ impl Tone {
     }
 
     fn is_silent(&self) -> bool {
-        self.envelope.is_idle() && self.residual_share == 0.0
+        self.envelope.is_idle() && self.residual_share == 0.0 && self.skew_share == 0.0
     }
 
     /// How loud the note is now, from 0 to its velocity.
@@ -500,19 +740,39 @@ impl Tone {
         self.envelope.level() * self.velocity
     }
 
-    /// The next sample, from the voice's mixed sources there: through the
-    /// filter, kept within twice full scale, then the envelope.
-    fn tick(&mut self, wave: f32, shape: &Shape) -> f32 {
-        let filtered = limit(shape.response.pick(&self.filter.process(wave, &shape.filter)));
+    /// The next sample, on the left and on the right, from the voice's mixed
+    /// sources there: through the filter, kept within twice full scale, then
+    /// the envelope. Unless `stereo`, both sides are `input[0]`, filtered
+    /// once.
+    fn tick(&mut self, input: [f32; 2], stereo: bool, shape: &Shape) -> [f32; 2] {
+        let left = limit(shape.response.pick(&self.filter.process(input[0], &shape.filter)));
+        let right = if stereo {
+            limit(shape.response.pick(&self.filter_right.process(input[1], &shape.filter)))
+        } else {
+            left
+        };
         let level = self.envelope.next(&shape.envelope, shape.sample_rate) * self.velocity;
         // The residual fades at least as fast as the envelope rises, so the
         // two together never pass the larger of them.
-        self.last = filtered * level + self.residual * self.residual_share;
-        self.osc_a.advance();
-        self.osc_b.advance();
+        let share = self.residual_share;
+        let mut last = [left * level + self.residual[0] * share, right * level + self.residual[1] * share];
+        if self.skew_share > 0.0 {
+            last[1] += self.skew * self.skew_share;
+            self.skew_share = (self.skew_share - shape.steal_fade).max(0.0);
+        }
+        self.last = last;
+        // Copy 0 always runs; the rest only while their slot is in unison.
+        self.osc_a[0].advance();
+        self.osc_b[0].advance();
+        for osc in &mut self.osc_a[1..shape.reading[0]] {
+            osc.advance();
+        }
+        for osc in &mut self.osc_b[1..shape.reading[1]] {
+            osc.advance();
+        }
         self.sub.advance();
         self.residual_share = (self.residual_share - shape.steal_fade).max(0.0);
-        self.last
+        last
     }
 }
 
@@ -543,6 +803,12 @@ pub struct Synth {
     warp_b: Fade,
     /// The warps Osc A's and Osc B's modes playing were at, last worked out.
     warp_memo: [WarpMemo; SLOTS],
+    /// Osc A's and Osc B's unison.
+    unison: [Unison; SLOTS],
+    /// Whether the voices played the two sides apart last sample: a slot
+    /// not all grain cloud had more of its unison heard than its one copy at
+    /// a gain of 1.
+    stereo: bool,
     /// Filter 1's coefficients, last worked out.
     filter_memo: FilterMemo,
     /// Whether Osc A's and Osc B's grain clouds were played last sample:
@@ -592,6 +858,8 @@ impl Synth {
             warp_a: Fade::default(),
             warp_b: Fade::default(),
             warp_memo: [WarpMemo::default(); SLOTS],
+            unison: [Unison::default(); SLOTS],
+            stereo: false,
             filter_memo: FilterMemo::default(),
             reading: [false; SLOTS],
             samples: Default::default(),
@@ -709,7 +977,8 @@ impl Synth {
             if is_on && voice.is_gated() && (retriggered || voice != self.before[i]) {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let key = voice.key.clamp(0, 127) as u8;
-                tone.start(midi_note_to_freq(key), voice.velocity, self.sample_rate);
+                let ratios = [&self.unison[0].ratios, &self.unison[1].ratios];
+                tone.start(midi_note_to_freq(key), voice.velocity, self.sample_rate, ratios);
                 self.starts += 1;
                 self.started[i] = self.starts;
             } else if !voice.is_gated() {
@@ -724,9 +993,23 @@ impl Synth {
         self.table.flush_ends(ends);
     }
 
-    /// The next sample. A voice that has finished its release gives up its
-    /// slot and pushes a `NOTE_END` at `sample_offset` to `ends`.
-    pub fn tick(&mut self, sample_offset: u32, sources: &Sources, shaping: &Shaping, ends: &mut NoteBuffer) -> f32 {
+    /// The next sample, on the left and on the right: the same on both sides
+    /// while each slot plays one unison copy. A voice that has finished its
+    /// release gives up its slot and pushes a `NOTE_END` at `sample_offset`
+    /// to `ends`.
+    ///
+    /// For FM, each unison copy of one slot reads the other slot's plain
+    /// wave at that copy's own pitch and phase, whatever the other slot's
+    /// unison: FM stays harmonic, a single copy reads it at the note's pitch
+    /// as before unison, and with the same unison in both slots copy `k` is
+    /// modulated exactly as by the other's copy `k`.
+    pub fn tick(
+        &mut self,
+        sample_offset: u32,
+        sources: &Sources,
+        shaping: &Shaping,
+        ends: &mut NoteBuffer,
+    ) -> [f32; 2] {
         self.attack = shaping.envelope.attack;
         self.release = shaping.envelope.release;
         let fade = 1.0 / (TABLE_FADE_SECONDS * self.sample_rate);
@@ -742,6 +1025,33 @@ impl Synth {
         let [memo_a, memo_b] = &mut self.warp_memo;
         let warp_a = Warping::new(&self.warp_a, sources.osc_a.warp_amount, memo_a);
         let warp_b = Warping::new(&self.warp_b, sources.osc_b.warp_amount, memo_b);
+        let unison_fade = 1.0 / (UNISON_FADE_SECONDS * self.sample_rate);
+        for (slot, voices) in [sources.osc_a.unison, sources.osc_b.unison].into_iter().enumerate() {
+            let unison = &mut self.unison[slot];
+            if unison.follow(voices, heard, unison_fade) {
+                for tone in self.tones.iter_mut().filter(|tone| !tone.is_silent()) {
+                    tone.retune(slot, &unison.ratios, unison.voices);
+                }
+            }
+        }
+        let [unison_a, unison_b] = &self.unison;
+        // A slot that is all grain cloud plays as one copy whatever its
+        // unison: grains ignore it, and its wavetable oscillators are not
+        // heard.
+        let single_a = unison_a.is_single() || self.granular_a >= 1.0;
+        let single_b = unison_b.is_single() || self.granular_b >= 1.0;
+        let stereo = !(single_a && single_b);
+        if stereo != self.stereo {
+            for tone in &mut self.tones {
+                if stereo {
+                    // The right starts where the left is.
+                    tone.filter_right = tone.filter;
+                } else {
+                    tone.join_sides();
+                }
+            }
+            self.stereo = stereo;
+        }
         let response = shaping.filter.response.min(RESPONSES - 1);
         self.response.follow(response, heard, 1.0 / (FILTER_FADE_SECONDS * self.sample_rate));
         let shape = Shape {
@@ -750,6 +1060,7 @@ impl Synth {
             envelope: shaping.envelope,
             sample_rate: self.sample_rate,
             steal_fade: self.steal_fade(),
+            reading: [unison_a.reading, unison_b.reading],
         };
         let [osc_a, osc_b, sub, noise] = sources.gains();
         self.reading = [osc_a != 0.0 && self.granular_a > 0.0, osc_b != 0.0 && self.granular_b > 0.0];
@@ -757,7 +1068,8 @@ impl Synth {
         let feed_b = feed(&sources.osc_b, &self.table_b, self.wavetables, &self.samples[1]);
         let places_a = self.table_a.places(self.wavetables, sources.osc_a.position);
         let places_b = self.table_b.places(self.wavetables, sources.osc_b.position);
-        let mut mix = 0.0;
+        let sample_rate = self.sample_rate;
+        let mut mix = [0.0, 0.0];
         for (i, tone) in self.tones.iter_mut().enumerate() {
             if tone.is_silent() {
                 continue;
@@ -765,20 +1077,61 @@ impl Synth {
             // A source turned all the way down is not read at all. FM reads
             // the other slot's plain wavetable wave, whatever its level or
             // mode, and never its warped wave, so the two never feed back.
+            // `wave` is what plays the same on both sides, `wide` what a slot
+            // in unison adds to each side.
             let mut wave = 0.0;
+            let mut wide = [0.0, 0.0];
             if osc_a != 0.0 {
                 let (slot, granular) = (&sources.osc_a, self.granular_a);
-                let other = || places_b.read(&tone.osc_b);
-                let (osc, cloud) = (&tone.osc_a, &mut tone.cloud_a);
-                let sample_rate = self.sample_rate;
-                wave += slot_wave(slot, granular, &places_a, &warp_a, other, &feed_a, osc, cloud, sample_rate) * osc_a;
+                if single_a {
+                    let other = || places_b.read(&tone.osc_a[0]);
+                    let (osc, cloud) = (&tone.osc_a[0], &mut tone.cloud_a);
+                    wave +=
+                        slot_wave(slot, granular, &places_a, &warp_a, other, &feed_a, osc, cloud, sample_rate) * osc_a;
+                } else {
+                    let other = |copy: usize| places_b.read(&tone.osc_a[copy]);
+                    let (oscs, cloud) = (&tone.osc_a, &mut tone.cloud_a);
+                    let [left, right] = wide_slot_wave(
+                        slot,
+                        granular,
+                        &places_a,
+                        &warp_a,
+                        other,
+                        &feed_a,
+                        oscs,
+                        unison_a,
+                        cloud,
+                        sample_rate,
+                    );
+                    wide[0] += left * osc_a;
+                    wide[1] += right * osc_a;
+                }
             }
             if osc_b != 0.0 {
                 let (slot, granular) = (&sources.osc_b, self.granular_b);
-                let other = || places_a.read(&tone.osc_a);
-                let (osc, cloud) = (&tone.osc_b, &mut tone.cloud_b);
-                let sample_rate = self.sample_rate;
-                wave += slot_wave(slot, granular, &places_b, &warp_b, other, &feed_b, osc, cloud, sample_rate) * osc_b;
+                if single_b {
+                    let other = || places_a.read(&tone.osc_b[0]);
+                    let (osc, cloud) = (&tone.osc_b[0], &mut tone.cloud_b);
+                    wave +=
+                        slot_wave(slot, granular, &places_b, &warp_b, other, &feed_b, osc, cloud, sample_rate) * osc_b;
+                } else {
+                    let other = |copy: usize| places_a.read(&tone.osc_b[copy]);
+                    let (oscs, cloud) = (&tone.osc_b, &mut tone.cloud_b);
+                    let [left, right] = wide_slot_wave(
+                        slot,
+                        granular,
+                        &places_b,
+                        &warp_b,
+                        other,
+                        &feed_b,
+                        oscs,
+                        unison_b,
+                        cloud,
+                        sample_rate,
+                    );
+                    wide[0] += left * osc_b;
+                    wide[1] += right * osc_b;
+                }
             }
             if sub != 0.0 {
                 wave += tone.sub.read() * sub;
@@ -789,13 +1142,16 @@ impl Synth {
             if noise != 0.0 {
                 wave += white * noise;
             }
-            mix += tone.tick(wave, &shape);
+            let input = if stereo { [wave + wide[0], wave + wide[1]] } else { [wave, wave] };
+            let [left, right] = tone.tick(input, stereo, &shape);
+            mix[0] += left;
+            mix[1] += right;
             if tone.is_silent() && !self.table.voices()[i].is_gated() {
                 self.table.mark_silent(i, sample_offset);
             }
         }
         self.table.flush_ends(ends);
-        mix * VOICE_GAIN
+        [mix[0] * VOICE_GAIN, mix[1] * VOICE_GAIN]
     }
 
     /// Hands the faceplate's grain screen what each slot's grains are doing
@@ -840,6 +1196,83 @@ impl Synth {
 mod tests {
     use super::*;
     use crate::test_support::harmonic_levels;
+
+    /// One copy is the note at its own pitch, in the middle, at a gain of
+    /// exactly 1. Two to eight lie evenly and symmetrically from the
+    /// flattest and leftmost to the sharpest and rightmost, out to the
+    /// curves' detune and spread, which grow with the count; and together
+    /// they keep the power of one copy on each side.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn unison_copies_lie_on_their_curves() {
+        assert_eq!(unison_copy(1, 0), (1.0, [1.0, 1.0]));
+        for voices in 2..=MAX_UNISON {
+            assert!(UNISON_DETUNE_CENTS[voices] > UNISON_DETUNE_CENTS[voices - 1]);
+            assert!(UNISON_SPREAD[voices] > UNISON_SPREAD[voices - 1] && UNISON_SPREAD[voices] < 1.0);
+            let copies: Vec<(f32, [f32; 2])> = (0..voices).map(|copy| unison_copy(voices, copy)).collect();
+            let cents: Vec<f32> = copies.iter().map(|(ratio, _)| 1200.0 * ratio.log2()).collect();
+            // The pan, from the gains: (r^2 - l^2) / (r^2 + l^2).
+            let pans: Vec<f32> = copies.iter().map(|(_, [l, r])| (r * r - l * l) / (r * r + l * l)).collect();
+            let gap = 2.0 / (voices - 1) as f32;
+            for copy in 0..voices {
+                let t = -1.0 + gap * copy as f32;
+                let what = format!("{voices} copies, copy {copy}");
+                assert!((cents[copy] - t * UNISON_DETUNE_CENTS[voices]).abs() < 1e-3, "{what}: {} cents", cents[copy]);
+                assert!((pans[copy] - t * UNISON_SPREAD[voices]).abs() < 1e-5, "{what}: panned to {}", pans[copy]);
+                assert!((cents[copy] + cents[voices - 1 - copy]).abs() < 1e-3, "{what}: not symmetric");
+            }
+            for side in 0..2 {
+                let power: f32 = copies.iter().map(|(_, gains)| gains[side] * gains[side]).sum();
+                assert!((power - 1.0).abs() < 1e-5, "{voices} copies, side {side}: power {power}");
+            }
+        }
+        // The start phases: copy 0 at the start, no two the same.
+        assert_eq!(UNISON_START_PHASES[0], 0.0);
+        for (i, a) in UNISON_START_PHASES.iter().enumerate() {
+            assert!((0.0..1.0).contains(a));
+            assert!(UNISON_START_PHASES[i + 1..].iter().all(|b| (a - b).abs() > 0.05), "copy {i} starts with another");
+        }
+    }
+
+    /// A change of the unison moves each copy's gain in a straight line to
+    /// its new place, by the fade a sample, while copies that leave fade out
+    /// before they stop being read; with nothing heard it goes at once. Back
+    /// at one copy, it is the one oscillator again.
+    #[test]
+    fn the_unison_fades_from_one_count_to_another() {
+        let mut unison = Unison::default();
+        assert!(unison.is_single());
+        assert!(!unison.follow(1, true, 0.1), "nothing changed");
+        assert!(unison.follow(3, true, 0.1));
+        assert_eq!((unison.voices, unison.reading), (3, 3));
+        assert!(!unison.is_single());
+        // One step of the fade: copy 0 down from 1, the new copies up from 0.
+        assert!(unison.gains[0].iter().all(|&gain| (gain - 0.9).abs() < 1e-6), "{:?}", unison.gains[0]);
+        assert!(unison.gains[1].iter().all(|&gain| (gain - 0.1).abs() < 1e-6), "{:?}", unison.gains[1]);
+        for _ in 0..10 {
+            unison.follow(3, true, 0.1);
+        }
+        assert_eq!(unison.gains, unison.targets);
+        assert!(unison.ratios[0] < 1.0 && unison.ratios[1] == 1.0 && unison.ratios[2] > 1.0);
+
+        // Back to one: copies 1 and 2 still read while they fade out.
+        assert!(unison.follow(1, true, 0.1));
+        assert_eq!((unison.voices, unison.reading), (1, 3));
+        assert_eq!(unison.ratios[0], 1.0);
+        for _ in 0..10 {
+            unison.follow(1, true, 0.1);
+        }
+        assert_eq!(unison.reading, 1);
+        assert!(unison.is_single());
+
+        // Unheard, a change goes at once; and a count past the ends is the
+        // nearest end.
+        assert!(unison.follow(20, false, 0.1));
+        assert_eq!((unison.voices, unison.reading), (MAX_UNISON, MAX_UNISON));
+        assert_eq!(unison.gains, unison.targets);
+        assert!(unison.follow(0, false, 0.1));
+        assert!(unison.is_single());
+    }
 
     /// Each voice's noise, straight from the generator: within full scale,
     /// spread evenly from -1 to 1 (so its RMS is 1 / sqrt(3)), and white: as

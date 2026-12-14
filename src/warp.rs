@@ -24,7 +24,8 @@
 //!   modulation): Osc A by Osc B's and Osc B by Osc A's. The modulator is
 //!   the other slot's plain wavetable wave, at its table and position, at full
 //!   scale and with no warp of its own, whatever its level or mode, so the
-//!   two never feed back into each other. At an amount of 1 a full-scale
+//!   two never feed back into each other. Each unison copy reads it at that
+//!   copy's own pitch and phase, whatever the other slot's unison. At an amount of 1 a full-scale
 //!   modulator moves the phase by up to [`FM_DEPTH`] cycles either way (2π
 //!   radians), in a straight line with the amount.
 //! - **Quantize** reads the cycle in steps, each the middle of its step:
@@ -153,6 +154,12 @@ impl Warp {
     #[must_use]
     pub fn is_fm(&self) -> bool {
         matches!(self.shape, Shape::Fm(_))
+    }
+
+    /// Whether it is Off: the cycle read as it is.
+    #[must_use]
+    pub fn is_off(&self) -> bool {
+        matches!(self.shape, Shape::Off)
     }
 }
 
