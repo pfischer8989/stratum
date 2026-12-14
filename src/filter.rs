@@ -1,11 +1,20 @@
-//! Filter 1: a state-variable filter with drive, one per voice. It is a low
-//! pass, a high pass, a band pass or a notch.
+//! The voice's two filters, each with drive, one of each per voice.
 //!
-//! This is the textbook analog state-variable filter turned digital with
-//! trapezoidal integrators (the "topology-preserving transform"), so its
+//! Filter 1 is a state-variable filter: a low pass, a high pass, a band pass
+//! or a notch. It is the textbook analog state-variable filter turned digital
+//! with trapezoidal integrators (the "topology-preserving transform"), so its
 //! cutoff is where it is set and it stays stable at every cutoff below the
 //! Nyquist frequency and every resonance, also while they move. Drive pushes
 //! the filter's input into a soft saturation.
+//!
+//! Filter 2 is a ladder-style low pass ([`Ladder`]): the textbook four-pole
+//! ladder, four one-pole low passes in a row with the last one's output fed
+//! back to the input, turned digital the same way and solved without a
+//! sample's delay in the loop. Resonance is that feedback, from none to just
+//! short of where the ladder rings on its own. Drive pushes the ladder's input,
+//! after the feedback is taken off, into the same soft saturation as filter
+//! 1's, so drive tames the resonance as it rises. It plays after filter 1
+//! (series) or beside it (parallel), or not at all: see [`FilterRouting`].
 
 #![allow(clippy::cast_precision_loss)]
 
@@ -26,6 +35,18 @@ pub enum FilterType {
     Notch,
 }
 
+/// How filter 2 joins filter 1, in the order the host lists them. Saved
+/// projects depend on the names and the order: new ones go at the end.
+///
+/// In series, filter 2 filters what filter 1 lets through. In parallel, each
+/// filters the voice's mix, and the voice is half of each, so with both open
+/// it is the mix as it was.
+#[derive(Debug, ParamEnum)]
+pub enum FilterRouting {
+    Series,
+    Parallel,
+}
+
 /// How many [`FilterType`]s there are.
 pub const RESPONSES: usize = 4;
 /// What [`Svf::process`] gives: each [`FilterType`]'s response at its index.
@@ -42,6 +63,11 @@ const MIN_Q: f32 = FRAC_1_SQRT_2;
 /// The filter's Q at full resonance: a narrow peak, 26 dB up in a low or
 /// high pass.
 pub const MAX_Q: f32 = 20.0;
+/// Filter 2's feedback at full resonance. At 4 the ladder rings on its own at
+/// its cutoff; at this it rings long but dies away: a sine at the cutoff
+/// comes out 14 dB louder than it went in (26 dB louder than with no
+/// resonance), and the lows 14 dB quieter, as a ladder's are.
+pub const MAX_FEEDBACK: f32 = 3.8;
 /// How far full drive pushes the input up into the saturation: 24 dB.
 const MAX_DRIVE_GAIN: f32 = 16.0;
 /// Less drive than this gain is none.
@@ -63,6 +89,56 @@ pub struct FilterSettings {
     pub drive: f32,
 }
 
+/// What filter 2 is set to.
+#[derive(Clone, Copy, Debug)]
+pub struct Filter2Settings {
+    /// Off, the voices play through filter 1 alone, exactly as they did
+    /// before there was a filter 2.
+    pub on: bool,
+    /// The [`FilterRouting`] index.
+    pub routing: usize,
+    /// In Hz.
+    pub cutoff: f32,
+    /// From 0, no feedback, to 1, a feedback of [`MAX_FEEDBACK`].
+    pub resonance: f32,
+    /// From 0, none, to 1, the input 24 dB into the saturation.
+    pub drive: f32,
+}
+
+/// A cutoff in Hz as trapezoidal integrators take it at `sample_rate`: kept
+/// within the cutoff's range and below the Nyquist frequency, and bent as
+/// they bend frequencies. NaN is the bottom of the range.
+fn prewarp(cutoff: f32, sample_rate: f32) -> f32 {
+    // `max` and `min`, not `clamp`, which would let a NaN through.
+    let cutoff = cutoff.max(MIN_CUTOFF).min(MAX_CUTOFF).min(MAX_CUTOFF_SHARE * sample_rate);
+    (PI * cutoff / sample_rate).tan()
+}
+
+/// A filter's drive: none, or a soft saturation.
+#[derive(Clone, Copy, Debug)]
+struct Drive {
+    /// The gain into the saturation, 0 for none, and the saturation's level
+    /// at full scale, which it is divided by.
+    gain: f32,
+    full_scale: f32,
+}
+
+impl Drive {
+    /// From 0, none, to 1, the input 24 dB into the saturation. Out of range
+    /// is kept within it, and NaN is none.
+    fn new(drive: f32) -> Self {
+        let gain = drive.max(0.0).min(1.0) * MAX_DRIVE_GAIN;
+        let gain = if gain < MIN_DRIVE_GAIN { 0.0 } else { gain };
+        Self { gain, full_scale: gain.tanh() }
+    }
+
+    /// `x` after the drive: as it is with no drive, else a soft saturation
+    /// that leaves full scale where it is.
+    fn saturate(&self, x: f32) -> f32 {
+        if self.gain == 0.0 { x } else { (self.gain * x).tanh() / self.full_scale }
+    }
+}
+
 /// The filter's settings worked out for one sample rate, the same for every
 /// voice.
 #[derive(Clone, Copy, Debug)]
@@ -72,10 +148,7 @@ pub struct Coefficients {
     a1: f32,
     a2: f32,
     a3: f32,
-    /// The drive's gain into the saturation, 0 for none, and the saturation's
-    /// level at full scale, which it is divided by.
-    drive: f32,
-    drive_full_scale: f32,
+    drive: Drive,
 }
 
 impl Coefficients {
@@ -83,22 +156,18 @@ impl Coefficients {
     /// it, and NaN is the bottom of each range.
     #[must_use]
     pub fn new(settings: &FilterSettings, sample_rate: f32) -> Self {
+        let g = prewarp(settings.cutoff, sample_rate);
         // `max` and `min`, not `clamp`, which would let a NaN through.
-        let cutoff = settings.cutoff.max(MIN_CUTOFF).min(MAX_CUTOFF).min(MAX_CUTOFF_SHARE * sample_rate);
-        let g = (PI * cutoff / sample_rate).tan();
         let resonance = settings.resonance.max(0.0).min(1.0);
         let k = 1.0 / (MIN_Q * (MAX_Q / MIN_Q).powf(resonance));
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
-        let drive = settings.drive.max(0.0).min(1.0) * MAX_DRIVE_GAIN;
-        let drive = if drive < MIN_DRIVE_GAIN { 0.0 } else { drive };
-        Self { k, a1, a2, a3: g * a2, drive, drive_full_scale: drive.tanh() }
+        Self { k, a1, a2, a3: g * a2, drive: Drive::new(settings.drive) }
     }
 
-    /// `x` after the drive: as it is with no drive, else a soft saturation
-    /// that leaves full scale where it is.
+    /// `x` after the drive: see [`Drive::saturate`].
     fn saturate(&self, x: f32) -> f32 {
-        if self.drive == 0.0 { x } else { (self.drive * x).tanh() / self.drive_full_scale }
+        self.drive.saturate(x)
     }
 }
 
@@ -122,6 +191,62 @@ impl Svf {
         let notch = v0 - c.k * band;
         // The band pass is scaled to a peak of 1 at any resonance.
         [low, notch - low, c.k * band, notch]
+    }
+}
+
+/// Filter 2's settings worked out for one sample rate, the same for every
+/// voice.
+#[derive(Clone, Copy, Debug)]
+pub struct LadderCoefficients {
+    /// Each one-pole stage's share of its input: g / (1 + g), for the bent
+    /// cutoff g.
+    g: f32,
+    /// The feedback.
+    k: f32,
+    /// 1 / (1 + k g⁴): what solves the loop in the same sample.
+    gain: f32,
+    drive: Drive,
+}
+
+impl LadderCoefficients {
+    /// For `settings`' cutoff, resonance and drive at `sample_rate`. Settings
+    /// out of range are kept within it, and NaN is the bottom of each range.
+    #[must_use]
+    pub fn new(settings: &Filter2Settings, sample_rate: f32) -> Self {
+        let g = prewarp(settings.cutoff, sample_rate);
+        let g = g / (1.0 + g);
+        // `max` and `min`, not `clamp`, which would let a NaN through.
+        let k = settings.resonance.max(0.0).min(1.0) * MAX_FEEDBACK;
+        Self { g, k, gain: 1.0 / (1.0 + k * g * g * g * g), drive: Drive::new(settings.drive) }
+    }
+}
+
+/// One voice's filter 2, on one side.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ladder {
+    /// The four one-pole stages' integrator states.
+    s: [f32; 4],
+}
+
+impl Ladder {
+    /// Filters one sample, `x`.
+    ///
+    /// Each stage gives g times its input plus (1 - g) times its state, so
+    /// the last stage gives g⁴ times the ladder's input plus what the states
+    /// add. With the feedback taken off the input, that solves for the input
+    /// in the same sample, with no delay in the loop. The drive then
+    /// saturates the input, and the stages run on it.
+    pub fn process(&mut self, x: f32, c: &LadderCoefficients) -> f32 {
+        let g = c.g;
+        let held = self.s.map(|s| (1.0 - g) * s);
+        let from_states = ((held[0] * g + held[1]) * g + held[2]) * g + held[3];
+        let mut y = c.drive.saturate((x - c.k * from_states) * c.gain);
+        for s in &mut self.s {
+            let v = (y - *s) * g;
+            y = v + *s;
+            *s = flush(y + v);
+        }
+        y
     }
 }
 
@@ -295,6 +420,159 @@ mod tests {
         }
         // It bends away from full scale without a kink.
         assert!((limit(1.001) - 1.001).abs() < 1e-6);
+    }
+
+    fn ladder(cutoff: f32, resonance: f32, drive: f32) -> Filter2Settings {
+        Filter2Settings { on: true, routing: 0, cutoff, resonance, drive }
+    }
+
+    /// [`sine_through`] for filter 2.
+    fn sine_through_ladder(filter: &Filter2Settings, hz: f32, sample_rate: f32) -> f32 {
+        let c = LadderCoefficients::new(filter, sample_rate);
+        let mut ladder = Ladder::default();
+        let len = sample_rate as usize;
+        let mut peak = 0.0f32;
+        for i in 0..len {
+            let x = (std::f64::consts::TAU * f64::from(hz) * i as f64 / f64::from(sample_rate)).sin() as f32;
+            let y = ladder.process(x, &c);
+            if i > len - len / 10 {
+                peak = peak.max(y.abs());
+            }
+        }
+        peak
+    }
+
+    /// With no resonance, filter 2 at its cutoff, and an octave and two
+    /// either side: the textbook analog four-pole low pass's level, 1 / |1 +
+    /// s|⁴, within 0.25 dB, at every sample rate, once the frequencies are
+    /// bent as trapezoidal integrators bend them.
+    #[test]
+    fn the_ladder_has_its_textbook_shape() {
+        let textbook = |r: f32| 1.0 / (1.0 + r * r).powi(2);
+        let bent = |hz: f32, sample_rate: f32| (PI * hz / sample_rate).tan();
+        for sample_rate in SAMPLE_RATES {
+            for cutoff in [1_000.0, 5_000.0] {
+                for r in [0.25, 0.5, 1.0, 2.0, 4.0] {
+                    let hz = r * cutoff;
+                    let got = sine_through_ladder(&ladder(cutoff, 0.0, 0.0), hz, sample_rate);
+                    let want = textbook(bent(hz, sample_rate) / bent(cutoff, sample_rate));
+                    let what = format!("cutoff {cutoff}, at {hz} Hz, {sample_rate} Hz");
+                    if want < 0.01 {
+                        assert!(got < 0.02, "{what}: {got}, not about {want}");
+                    } else {
+                        let db = 20.0 * (got / want).log10();
+                        assert!(db.abs() < 0.25, "{what}: {got}, not {want} ({db:.2} dB)");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The feedback k lifts the cutoff to 1 / (4 - k) and takes the lows down
+    /// to 1 / (1 + k), as a ladder's: at full resonance, 5 and about 0.21.
+    #[test]
+    fn the_ladders_resonance_peaks_at_the_cutoff_and_thins_the_lows() {
+        for resonance in [0.0, 0.5, 1.0] {
+            let k = resonance * MAX_FEEDBACK;
+            let peak = sine_through_ladder(&ladder(1_000.0, resonance, 0.0), 1_000.0, 48_000.0);
+            let lows = sine_through_ladder(&ladder(1_000.0, resonance, 0.0), 20.0, 48_000.0);
+            let (want_peak, want_lows) = (1.0 / (4.0 - k), 1.0 / (1.0 + k));
+            assert!((peak / want_peak - 1.0).abs() < 0.02, "resonance {resonance}: the cutoff at {peak}");
+            assert!((lows / want_lows - 1.0).abs() < 0.02, "resonance {resonance}: the lows at {lows}");
+        }
+    }
+
+    /// Every cutoff, resonance and drive, at every sample rate, with a
+    /// full-scale square wave, with one at the cutoff, and with the settings
+    /// jumping about: every sample is finite and within twice the most the
+    /// ladder raises a sine, and it falls silent once the input stops.
+    #[test]
+    fn the_ladder_stays_stable_and_bounded_everywhere() {
+        let bound = 2.0 / (4.0 - MAX_FEEDBACK);
+        let cutoffs = [0.0, 20.0, 200.0, 2_000.0, 12_000.0, 20_000.0, 1e9, f32::NAN];
+        let resonances = [0.0, 0.5, 1.0, f32::NAN];
+        let drives = [0.0, 0.5, 1.0, f32::NAN];
+        for sample_rate in SAMPLE_RATES {
+            for &cutoff in &cutoffs {
+                for &resonance in &resonances {
+                    for &drive in &drives {
+                        let c = LadderCoefficients::new(&ladder(cutoff, resonance, drive), sample_rate);
+                        // Half a cycle of a square at the cutoff, or of
+                        // one at 648 Hz at 48 kHz.
+                        let at_cutoff = if cutoff.is_finite() && cutoff >= 20.0 {
+                            ((sample_rate / cutoff.min(MAX_CUTOFF_SHARE * sample_rate) / 2.0) as usize).max(1)
+                        } else {
+                            37
+                        };
+                        for half in [37, at_cutoff] {
+                            let mut filter = Ladder::default();
+                            for i in 0..8_192 {
+                                let x = if (i / half) % 2 == 0 { 1.0 } else { -1.0 };
+                                let y = filter.process(x, &c);
+                                assert!(
+                                    y.is_finite() && y.abs() <= bound,
+                                    "{cutoff} Hz, resonance {resonance}, drive {drive}, {sample_rate} Hz, \
+                                     a square {half} samples a half: sample {i} is {y}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // The settings jumping about every 7 samples, then silence.
+            let mut filter = Ladder::default();
+            let mut turn = 0usize;
+            for i in 0..200_000 {
+                if i % 7 == 0 {
+                    turn += 1;
+                }
+                let settings = ladder(cutoffs[turn % 6], resonances[turn % 3], drives[turn % 3]);
+                let c = LadderCoefficients::new(&settings, sample_rate);
+                let x = if i < 100_000 && (i / 37) % 2 == 0 { 1.0 } else if i < 100_000 { -1.0 } else { 0.0 };
+                let y = filter.process(x, &c);
+                assert!(y.is_finite() && y.abs() <= bound, "moving, {sample_rate} Hz: sample {i} is {y}");
+            }
+            let c = LadderCoefficients::new(&ladder(1_000.0, 0.5, 0.0), sample_rate);
+            for _ in 0..sample_rate as usize {
+                filter.process(0.0, &c);
+            }
+            assert_eq!(filter.process(0.0, &c), 0.0, "{sample_rate} Hz: the ladder does not fall silent");
+            assert_eq!(filter.s, [0.0; 4], "{sample_rate} Hz: the ladder does not fall silent");
+        }
+    }
+
+    /// Full drive keeps a full-scale input's lows at full scale with no
+    /// resonance, lifts a quiet one, and squeezes the resonance's peak.
+    #[test]
+    fn the_ladders_drive_saturates_softly() {
+        let full = |resonance: f32, drive: f32, hz: f32, level: f32| {
+            let c = LadderCoefficients::new(&ladder(1_000.0, resonance, drive), 48_000.0);
+            let mut filter = Ladder::default();
+            let mut peak = 0.0f32;
+            for i in 0..48_000 {
+                let x = level * (std::f64::consts::TAU * f64::from(hz) * f64::from(i) / 48_000.0).sin() as f32;
+                let y = filter.process(x, &c);
+                if i > 43_200 {
+                    peak = peak.max(y.abs());
+                }
+            }
+            peak
+        };
+        let lows = full(0.0, 1.0, 20.0, 1.0);
+        assert!(lows <= 1.0 + 1e-3 && lows > 0.95, "full drive takes full-scale lows to {lows}");
+        let quiet = full(0.0, 1.0, 20.0, 0.1);
+        assert!(quiet > 0.5, "full drive leaves a quiet input at {quiet}");
+        assert!((full(0.0, 0.0, 20.0, 0.1) - 0.1).abs() < 0.005, "no drive changes a quiet input");
+        let squeezed = full(1.0, 1.0, 1_000.0, 1.0);
+        assert!(squeezed < 1.0, "full drive leaves the full resonance's peak at {squeezed}");
+    }
+
+    #[test]
+    fn the_routing_choices_are_in_order() {
+        let names: Vec<_> =
+            (0..FilterRouting::variant_count()).map(|i| FilterRouting::from_index(i).name()).collect();
+        assert_eq!(names, ["Series", "Parallel"]);
+        assert_eq!(FilterRouting::Parallel.to_index(), 1);
     }
 
     #[test]

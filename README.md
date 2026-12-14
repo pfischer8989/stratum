@@ -134,10 +134,27 @@ ended once it stops sounding: in Mono and Legato, a held note the one note
 moved on from ends when it is let go. The faceplate has no control for it
 yet: hosts can automate it.
 
+Filter 2 (`src/filter.rs`) is a ladder-style low pass: the textbook four-pole
+ladder, four one-pole low passes in a row with the last one's output fed back
+to the input, with drive. Five parameters set it: Filter 2 Cutoff (ID 340,
+text key `filt2.cutoff`, 20 Hz to 20 kHz, default 20 kHz), Resonance (350,
+`filt2.resonance`, 0 to 1, default 0: the feedback, up to just short of where
+the ladder rings on its own), Drive (360, `filt2.drive`, 0 to 1, default 0:
+up to 24 dB into a soft saturation inside the feedback loop), Routing (370,
+`filt2.routing`: Series or Parallel, default Series) and On (380,
+`filt2.on`, default off). In series, filter 2 filters what filter 1 lets
+through; in parallel, each filters the mix and the voice is half of each.
+Off, the default, filter 2 is out of the signal path and not run at all, so a
+new instance, every factory preset and earlier projects sound exactly as they
+did. Turning it on or off, or to the other routing, under a held note
+crossfades over 20 ms. In unison it filters each side. The faceplate's
+FILTER 2 controls are not wired yet: hosts can automate it.
+
 CI also times 16 voices playing every source through the filter in a release
 build at 48 kHz, once with both slots as wavetables, once with both warped
-(Osc A by FM, Osc B by Sync, against the wavetable budget), once with both at
-8 unison copies, and once with both granular at their most grains (32 a note
+(Osc A by FM, Osc B by Sync, against the wavetable budget), once through
+filter 2 in series as well (against the wavetable budget), once with both at
+8 unison copies, without and with filter 2 (against the unison budget), and once with both granular at their most grains (32 a note
 in each slot), with 1 and with 8 unison copies, and prints the share of one
 core they take. Each has its own budget, set in `src/lib.rs` (`CPU_BUDGET`,
 `UNISON_CPU_BUDGET`, `GRANULAR_CPU_BUDGET` and `GRANULAR_UNISON_CPU_BUDGET`)

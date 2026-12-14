@@ -5,10 +5,10 @@
 //! its wavetable as a wavetable oscillator, warped or not and in unison of 1
 //! to 8 copies or not, or as a cloud of grains read from the table or from a
 //! sample loaded into the slot, a sub oscillator and noise out, mixed in each
-//! of 16 voices (or one, in Mono and Legato) and shaped by filter 1 and the
-//! amp envelope. Fifteen factory presets (`src/presets.rs`) set them up. The
-//! plugin state keeps any loaded sample (`src/saved_sample.rs`). `vision.md`
-//! says what is built so far.
+//! of 16 voices (or one, in Mono and Legato) and shaped by filter 1, filter 2
+//! (off to begin with) and the amp envelope. Fifteen factory presets
+//! (`src/presets.rs`) set them up. The plugin state keeps any loaded sample
+//! (`src/saved_sample.rs`). `vision.md` says what is built so far.
 //!
 //! ```bash
 //! cargo aura build --clap --release
@@ -56,7 +56,7 @@ mod wavetable;
 
 use crate::envelope::Adsr;
 use crate::factory_tables::TableChoice;
-use crate::filter::{FilterSettings, FilterType};
+use crate::filter::{Filter2Settings, FilterRouting, FilterSettings, FilterType};
 use crate::grain_view::GrainView;
 use crate::granular::{GrainSettings, Window};
 use crate::meter::OutputMeter;
@@ -364,6 +364,56 @@ pub struct StratumParams {
     #[param(id = 330, name = "Filter 1 Type", group = "Filter 1", default = 0)]
     pub filt1_type: EnumParam<FilterType>,
 
+    /// Filter 2's cutoff: a ladder-style four-pole low pass (`src/filter.rs`).
+    /// At the top to begin with, so turning filter 2 on leaves the sound
+    /// nearly as it was.
+    #[param(
+        id = 340,
+        name = "Filter 2 Cutoff",
+        group = "Filter 2",
+        range = "log(20, 20000)",
+        default = 20000.0,
+        unit = "Hz",
+        smooth = "log(10)"
+    )]
+    pub filt2_cutoff: FloatParam,
+
+    /// From no feedback to just short of where the ladder rings on its own:
+    /// at full, a sine at the cutoff 14 dB up and the lows 14 dB down, as a
+    /// ladder's are.
+    #[param(
+        id = 350,
+        name = "Filter 2 Resonance",
+        group = "Filter 2",
+        range = "linear(0, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub filt2_resonance: FloatParam,
+
+    /// From none to the ladder's input pushed 24 dB into a soft saturation,
+    /// inside its feedback loop, so it also tames the resonance.
+    #[param(
+        id = 360,
+        name = "Filter 2 Drive",
+        group = "Filter 2",
+        range = "linear(0, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub filt2_drive: FloatParam,
+
+    /// Series, filter 2 after filter 1; or Parallel, each filtering the mix,
+    /// the voice half of each.
+    #[param(id = 370, name = "Filter 2 Routing", group = "Filter 2", default = 0)]
+    pub filt2_routing: EnumParam<FilterRouting>,
+
+    /// Off to begin with: filter 2 is out of the signal path, so a new
+    /// instance, and every project saved before there was a filter 2, plays
+    /// exactly as it did. The faceplate has no control for filter 2 yet.
+    #[param(id = 380, name = "Filter 2 On", group = "Filter 2", default = false)]
+    pub filt2_on: BoolParam,
+
     /// A sine an octave below the note. Off to begin with.
     #[param(
         id = 400,
@@ -618,7 +668,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The parameters' stable text keys, by ID, for presets and the AI schema.
 /// AURA has no place for them. Level has none yet.
-pub const PARAM_KEYS: [(u32, &str); 45] = [
+pub const PARAM_KEYS: [(u32, &str); 50] = [
     (100, "osc_a.wavetable"),
     (110, "osc_a.wt_pos"),
     (112, "osc_a.warp_mode"),
@@ -657,6 +707,11 @@ pub const PARAM_KEYS: [(u32, &str); 45] = [
     (310, "filt1.resonance"),
     (320, "filt1.drive"),
     (330, "filt1.type"),
+    (340, "filt2.cutoff"),
+    (350, "filt2.resonance"),
+    (360, "filt2.drive"),
+    (370, "filt2.routing"),
+    (380, "filt2.on"),
     (400, "sub.level"),
     (410, "noise.level"),
     (500, "env1.attack"),
@@ -738,6 +793,8 @@ impl PluginLogic for Stratum {
         let (granular_a, from_sample_a, grains_a) = grain_settings(params, Slot::A);
         let (granular_b, from_sample_b, grains_b) = grain_settings(params, Slot::B);
         let filter_type = params.filt1_type.value().to_index();
+        let filter_2_on = params.filt2_on.value();
+        let filter_2_routing = params.filt2_routing.value().to_index();
         // The block's peak, for the MASTER meter. Read from what is output, so
         // the meter never changes the sound.
         let mut peak = 0.0f32;
@@ -785,6 +842,13 @@ impl PluginLogic for Stratum {
                     cutoff: params.filt1_cutoff.read(),
                     resonance: params.filt1_resonance.read(),
                     drive: params.filt1_drive.read(),
+                },
+                filter_2: Filter2Settings {
+                    on: filter_2_on,
+                    routing: filter_2_routing,
+                    cutoff: params.filt2_cutoff.read(),
+                    resonance: params.filt2_resonance.read(),
+                    drive: params.filt2_drive.read(),
                 },
                 envelope: Adsr {
                     attack: params.amp_attack.value(),
@@ -1192,6 +1256,11 @@ mod tests {
             (310, "Filter 1 Resonance", 0.0, 1.0, 0.0, ParamUnit::None),
             (320, "Filter 1 Drive", 0.0, 1.0, 0.0, ParamUnit::None),
             (330, "Filter 1 Type", 0.0, 3.0, 0.0, ParamUnit::None),
+            (340, "Filter 2 Cutoff", 20.0, 20_000.0, 20_000.0, ParamUnit::Hz),
+            (350, "Filter 2 Resonance", 0.0, 1.0, 0.0, ParamUnit::None),
+            (360, "Filter 2 Drive", 0.0, 1.0, 0.0, ParamUnit::None),
+            (370, "Filter 2 Routing", 0.0, 1.0, 0.0, ParamUnit::None),
+            (380, "Filter 2 On", 0.0, 1.0, 0.0, ParamUnit::None),
             (400, "Sub Level", 0.0, 1.0, 0.0, ParamUnit::None),
             (410, "Noise Level", 0.0, 1.0, 0.0, ParamUnit::None),
             (500, "Amp Attack", 0.001, 10.0, 0.005, ParamUnit::Seconds),
@@ -1292,6 +1361,17 @@ mod tests {
         }
     }
 
+    /// A later routing goes at the end, so every saved choice keeps its
+    /// meaning.
+    #[test]
+    fn the_filter_2_routings_keep_their_names_and_order() {
+        let params = StratumParams::default();
+        for (value, name) in [(0.0, "Series"), (1.0, "Parallel")] {
+            assert_eq!(params.format_value(370, value).as_deref(), Some(name));
+            assert_eq!(params.parse_value(370, name), Some(value));
+        }
+    }
+
     /// A later mode goes at the end, so every saved choice keeps its
     /// meaning.
     #[test]
@@ -1346,6 +1426,11 @@ mod tests {
                 (310, "filt1.resonance"),
                 (320, "filt1.drive"),
                 (330, "filt1.type"),
+                (340, "filt2.cutoff"),
+                (350, "filt2.resonance"),
+                (360, "filt2.drive"),
+                (370, "filt2.routing"),
+                (380, "filt2.on"),
                 (400, "sub.level"),
                 (410, "noise.level"),
                 (500, "env1.attack"),
@@ -1411,6 +1496,11 @@ mod tests {
             (310, 0.3),
             (320, 0.45),
             (330, 2.0),
+            (340, 456.0),
+            (350, 0.7),
+            (360, 0.2),
+            (370, 1.0),
+            (380, 1.0),
             (400, 0.25),
             (410, 0.1),
             (500, 0.05),
@@ -3994,6 +4084,257 @@ mod tests {
         }
     }
 
+    // ── Filter 2 ───────────────────────────────────────────────────
+
+    /// [`full_level`] with filter 2 on, routed as `routing`, a low pass at
+    /// `cutoff` with no resonance and no drive.
+    fn with_filter_2(routing: FilterRouting, cutoff: f64) -> StratumParams {
+        let params = full_level();
+        params.filt2_on.set_value(true);
+        params.filt2_routing.set_value(routing);
+        params.filt2_cutoff.set_value(cutoff);
+        params.filt2_resonance.set_value(0.0);
+        params.filt2_drive.set_value(0.0);
+        params
+    }
+
+    /// Filter 2 starts off. Off, it is out of the signal path: whatever it is
+    /// set to, and turned on and off again while nothing sounds, every source
+    /// through filter 1, in unison or not, plays to the bit as with filter 2
+    /// at its defaults. With the tests above, which pin the sound, every
+    /// earlier sound stays as it was.
+    #[test]
+    fn filter_2_starts_off_and_off_changes_nothing() {
+        let fresh = StratumParams::default();
+        assert!(!fresh.filt2_on.value());
+        assert_eq!(fresh.filt2_routing.value(), FilterRouting::Series);
+        let notes =
+            [NoteEvent::on(1_024, 1, 45, 1.0), NoteEvent::on(3_000, 2, 76, 0.8), NoteEvent::off(9_000, 1, 45, 0.0)];
+        for unison in [1, 3] {
+            let patch = || {
+                let params = every_source(TableChoice::VowelWalk, 0.6);
+                params.filt1_type.set_value(FilterType::BandPass);
+                params.filt1_cutoff.set_value(900.0);
+                params.filt1_resonance.set_value(0.6);
+                params.filt1_drive.set_value(0.3);
+                params.osc_a_unison.set_value(unison);
+                params
+            };
+            let plain = render(&patch(), SR, 512, &notes, &[], 16_000);
+            assert!(peak(&plain.out) > 0.0);
+            let unusual = patch();
+            unusual.filt2_cutoff.set_value(300.0);
+            unusual.filt2_resonance.set_value(1.0);
+            unusual.filt2_drive.set_value(1.0);
+            unusual.filt2_routing.set_value(FilterRouting::Parallel);
+            assert!(render(&unusual, SR, 512, &notes, &[], 16_000).out == plain.out, "unison {unison}: set, off");
+            unusual.filt2_on.set_value(true);
+            let switched = render_changing(&unusual, SR, 512, &notes, &[], 16_000, |at| {
+                if at == 512 {
+                    unusual.filt2_on.set_value(false);
+                }
+            });
+            assert!(switched.out == plain.out, "unison {unison}: on, then off before the notes");
+            assert!(switched.ends == plain.ends, "unison {unison}: the ends moved");
+        }
+    }
+
+    /// A project saved before filter 2 holds none of its parameters. It loads
+    /// with filter 2 off and at its defaults, and plays as its own settings
+    /// do.
+    #[test]
+    fn a_project_saved_before_filter_2_loads_with_it_off() {
+        let saved: [(u32, f64); 8] =
+            [(100, 9.0), (110, 0.4), (170, 0.5), (300, 1_234.0), (310, 0.3), (320, 0.45), (330, 2.0), (1000, 0.3)];
+        // AURA's oldest state format: how many, then each ID and value.
+        let mut state = 8u32.to_le_bytes().to_vec();
+        for (id, value) in saved {
+            state.extend(id.to_le_bytes());
+            state.extend(value.to_le_bytes());
+        }
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &state));
+        for (id, default) in [(340, 20_000.0), (350, 0.0), (360, 0.0), (370, 0.0), (380, 0.0)] {
+            assert_eq!(loaded.get_plain(id), Some(default), "param {id}");
+        }
+        assert!(!loaded.filt2_on.value());
+
+        let by_hand = StratumParams::default();
+        for (id, value) in saved {
+            by_hand.set_plain(id, value);
+        }
+        let notes = [NoteEvent::on(0, 1, 57, 1.0), NoteEvent::off(9_000, 1, 57, 0.0)];
+        let played = render(&loaded, SR, 512, &notes, &[], 16_000);
+        assert!(peak(&played.out) > 0.0);
+        assert!(render(&by_hand, SR, 512, &notes, &[], 16_000).out == played.out);
+    }
+
+    /// A saw at 110 Hz: how much of its 2nd harmonic (220 Hz), 9th (990 Hz)
+    /// and 30th (3.3 kHz) `params` lets through, against filter 1 open and
+    /// filter 2 off.
+    fn saw_shares(params: &StratumParams) -> [f32; 3] {
+        let saw = |params: &StratumParams| {
+            params.osc_a_table.set_value(TableChoice::RisingHarmonics);
+            params.osc_a_position.set_value(1.0);
+            render(params, SR, 512, &chord([45]), &[], 48_000)
+        };
+        let level = |played: &Rendered, nth: f32| tone_level(&played.out[0][9_600..], nth * hz(45), SR);
+        let (dry, played) = (saw(&full_level()), saw(params));
+        [2.0, 9.0, 30.0].map(|nth| level(&played, nth) / level(&dry, nth))
+    }
+
+    /// Filter 2 alone, after filter 1 open, at 990 Hz: the four-pole low
+    /// pass's level at each harmonic, 1 / (1 + r²)², for r the harmonic over
+    /// the cutoff.
+    #[test]
+    fn filter_2_is_a_four_pole_low_pass() {
+        let shares = saw_shares(&with_filter_2(FilterRouting::Series, 990.0));
+        for (share, (least, most)) in shares.into_iter().zip([(0.88, 0.93), (0.23, 0.27), (0.0, 0.02)]) {
+            assert!((least..=most).contains(&share), "{shares:?}");
+        }
+    }
+
+    /// Filter 1 a high pass at 2 kHz and filter 2 a low pass at 500 Hz: in
+    /// series, what one lets through the other stops, so little of the saw
+    /// is left; in parallel, the voice is half of each, so half of the 30th
+    /// harmonic, through the high pass, and about a third of the 2nd,
+    /// through the low pass, are left.
+    #[test]
+    fn filter_2_plays_in_series_or_in_parallel() {
+        let both = |routing| {
+            let params = with_filter_2(routing, 500.0);
+            params.filt1_type.set_value(FilterType::HighPass);
+            params.filt1_cutoff.set_value(2_000.0);
+            saw_shares(&params)
+        };
+        let series = both(FilterRouting::Series);
+        assert!(series.iter().all(|&share| share < 0.05), "series: {series:?}");
+        let parallel = both(FilterRouting::Parallel);
+        assert!((0.25..0.45).contains(&parallel[0]), "parallel: {parallel:?}");
+        assert!((0.4..0.52).contains(&parallel[2]), "parallel: {parallel:?}");
+    }
+
+    /// In unison, which plays the two sides apart, filter 2 filters each
+    /// side: a saw at 110 Hz through it at 50 Hz is far quieter on both.
+    #[test]
+    fn filter_2_filters_both_sides_in_unison() {
+        let saw = |params: StratumParams| {
+            params.osc_a_table.set_value(TableChoice::RisingHarmonics);
+            params.osc_a_position.set_value(1.0);
+            params.osc_a_unison.set_value(4);
+            render(&params, SR, 512, &chord([45]), &[], 24_000)
+        };
+        let dry = saw(full_level());
+        let low = saw(with_filter_2(FilterRouting::Series, 50.0));
+        assert!(!sides_match(&low), "unison plays the sides apart");
+        for side in 0..2 {
+            let share = rms(&low.out[side][9_600..]) / rms(&dry.out[side][9_600..]);
+            assert!(share < 0.1, "side {side} at {share} of the dry saw");
+        }
+    }
+
+    /// Sixteen loud notes through filter 2 at the ends of its ranges, in
+    /// series and in parallel, after filter 1 at full resonance, at every
+    /// sample rate, and with every setting jumping about, filter 2 turning on
+    /// and off among them, in unison: finite, and each voice within twice
+    /// full scale, so all of them together too.
+    #[test]
+    fn filter_2_stays_finite_and_bounded_everywhere() {
+        let notes = chord((24..=114).step_by(6));
+        assert_eq!(notes.len(), 16);
+        let corners = [(20.0, 0.0, 0.0), (20_000.0, 1.0, 1.0), (2_000.0, 1.0, 0.0), (200.0, 1.0, 1.0)];
+        let routings = [FilterRouting::Series, FilterRouting::Parallel];
+        for sr in SAMPLE_RATES {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let frames = (0.05 * sr) as usize;
+            for routing in routings {
+                for (cutoff, resonance, drive) in corners {
+                    let params = every_source(TableChoice::NarrowingPulse, 1.0);
+                    params.filt1_cutoff.set_value(2_000.0);
+                    params.filt1_resonance.set_value(1.0);
+                    params.filt2_on.set_value(true);
+                    params.filt2_routing.set_value(routing);
+                    params.filt2_cutoff.set_value(cutoff);
+                    params.filt2_resonance.set_value(resonance);
+                    params.filt2_drive.set_value(drive);
+                    let played = render(&params, sr, 512, &notes, &[], frames);
+                    let what = format!("sr={sr}, {routing:?} at {cutoff} Hz, resonance {resonance}, drive {drive}");
+                    assert_finite(&played.out, &what);
+                    assert!(peak(&played.out) <= 2.0, "{what}: peak {}", peak(&played.out));
+                }
+            }
+            let params = every_source(TableChoice::HardReset, 0.37);
+            params.osc_a_unison.set_value(5);
+            let mut turn = 0usize;
+            let played = render_changing(&params, sr, 64, &notes, &[], 4 * frames, |_| {
+                let (cutoff, resonance, drive) = corners[turn % corners.len()];
+                params.filt1_resonance.set_value(resonance);
+                params.filt2_on.set_value(turn % 5 != 0);
+                params.filt2_routing.set_index(u32::try_from(turn / 3 % 2).unwrap_or(0));
+                params.filt2_cutoff.set_value(cutoff);
+                params.filt2_resonance.set_value(resonance);
+                params.filt2_drive.set_value(drive);
+                turn += 1;
+            });
+            assert_finite(&played.out, &format!("sr={sr}, settings moving"));
+            assert!(peak(&played.out) <= 2.0, "sr={sr}, settings moving: peak {}", peak(&played.out));
+        }
+    }
+
+    /// Filter 2 off, in series, in parallel, off again, and round, under a
+    /// held 110 Hz sine: each change crossfades, with no click.
+    #[test]
+    fn turning_filter_2_on_off_or_to_the_other_routing_does_not_click() {
+        let params = with_filter_2(FilterRouting::Series, 1_000.0);
+        params.filt2_on.set_value(false);
+        let turns = [(true, FilterRouting::Series), (true, FilterRouting::Parallel), (false, FilterRouting::Parallel)];
+        let mut turn = 0;
+        let played = render_changing(&params, SR, 1_009, &chord([45]), &[], 16 * 1_009, |_| {
+            let (on, routing) = turns[turn % turns.len()];
+            params.filt2_on.set_value(on);
+            params.filt2_routing.set_value(routing);
+            turn += 1;
+        });
+        assert!(peak(&played.out) > 0.9 * FULL_SOURCE, "peak {}", peak(&played.out));
+        let step = max_step(&played.out[0]);
+        assert!(step < click_limit(45), "stepped by {step}, limit {}", click_limit(45));
+    }
+
+    /// Through filter 2 too, with its settings moving and its routing
+    /// changing, the sound does not depend on the block size.
+    #[test]
+    fn filter_2_sounds_the_same_at_every_block_size() {
+        let notes = [NoteEvent::on(0, 1, 45, 1.0), NoteEvent::on(700, 2, 76, 0.8), NoteEvent::off(3_000, 1, 45, 0.0)];
+        for sr in [48_000.0, 192_000.0] {
+            let render_at = |block: usize| {
+                let params = every_source(TableChoice::VowelWalk, 0.6);
+                params.filt1_type.set_value(FilterType::HighPass);
+                params.filt1_cutoff.set_value(300.0);
+                params.filt2_on.set_value(true);
+                params.filt2_cutoff.set_value(1_500.0);
+                params.filt2_resonance.set_value(0.6);
+                params.filt2_drive.set_value(0.3);
+                params.amp_attack.set_value(0.02);
+                params.amp_sustain.set_value(0.7);
+                // Changed at the same samples whatever the block size.
+                render_changing(&params, sr, block, &notes, &[], 8_192, |at| {
+                    if at == 4_096 {
+                        params.filt2_cutoff.set_value(600.0);
+                        params.filt2_resonance.set_value(0.1);
+                        params.filt2_routing.set_value(FilterRouting::Parallel);
+                    }
+                })
+            };
+            let first = render_at(1);
+            assert_finite(&first.out, &format!("sr={sr}"));
+            for block in [64, 512, 4_096] {
+                let other = render_at(block);
+                assert!(first.out == other.out, "sr={sr}: block {block} sounds different from block 1");
+                assert!(first.ends == other.ends, "sr={sr}: block {block} ends notes differently");
+            }
+        }
+    }
+
     /// Sixteen identical full-velocity notes of one source line up peak on
     /// peak: that source's whole share of full scale (bar rounding), and no
     /// more. Every source at once is tested above.
@@ -4026,8 +4367,8 @@ mod tests {
 
     /// Neither `process` (starting, stealing, releasing and choking notes,
     /// CLAP and MIDI, more than the pool holds, while every parameter changes,
-    /// the filter's type, both slots' modes, both warp modes and both unison
-    /// counts among them,
+    /// the filter's type, filter 2's on and routing, both slots' modes, both
+    /// warp modes and both unison counts among them,
     /// and taking in newly loaded samples) nor `reset` allocates. The event
     /// lists have room reserved, as AURA's CLAP wrapper does.
     #[test]
@@ -4077,6 +4418,11 @@ mod tests {
             // Poly, Mono and Legato in turn, each changed into with notes
             // held.
             params.voice_mode.set_index(u32::from(i) % 3);
+            // Filter 2 off, in series and in parallel in turn, each changed
+            // into with notes held.
+            params.filt2_on.set_value(i % 3 != 0);
+            params.filt2_routing.set_index(u32::from(i / 3) % 2);
+            params.filt2_cutoff.set_value(if i % 2 == 0 { 12_000.0 } else { 200.0 });
             // One slot granular in each block, the other a wavetable, and the
             // grains' settings from one end of their ranges to the other.
             params.gran_a_mode.set_index(u32::from(i) % 2);
@@ -4110,6 +4456,8 @@ mod tests {
                 &params.osc_b_level,
                 &params.filt1_resonance,
                 &params.filt1_drive,
+                &params.filt2_resonance,
+                &params.filt2_drive,
                 &params.sub_level,
                 &params.noise_level,
                 &params.amp_attack,
@@ -4255,6 +4603,22 @@ mod tests {
         report_cpu("16 voices of every source through filter 1", percent, &CPU_BUDGET);
     }
 
+    /// The same with filter 2 on, in series after filter 1, with resonance
+    /// and drive: timed against the wavetable budget, [`CPU_BUDGET`].
+    #[test]
+    fn sixteen_voices_through_both_filters_fit_the_cpu_budget() {
+        let params = every_source(TableChoice::VowelWalk, 0.5);
+        params.filt1_cutoff.set_value(2_000.0);
+        params.filt1_resonance.set_value(0.5);
+        params.filt1_drive.set_value(0.5);
+        params.filt2_on.set_value(true);
+        params.filt2_cutoff.set_value(1_500.0);
+        params.filt2_resonance.set_value(0.5);
+        params.filt2_drive.set_value(0.5);
+        let percent = cpu_percent(&params, 0);
+        report_cpu("16 voices of every source through filter 1 and filter 2 in series", percent, &CPU_BUDGET);
+    }
+
     /// The same with both oscillators warped, Osc A by FM from Osc B and Osc
     /// B by Sync, each between whole-number ratios, so each reads two table
     /// levels and FM reads Osc B's wave as well: the dearest warps, timed
@@ -4369,6 +4733,29 @@ mod tests {
         let percent = cpu_percent(&params, 0);
         report_cpu(
             "16 voices of every source through filter 1, both oscillators at 8 unison copies",
+            percent,
+            &UNISON_CPU_BUDGET,
+        );
+    }
+
+    /// The same with filter 2 on as well, in series after filter 1, with
+    /// resonance and drive, on each side: timed against the unison budget,
+    /// [`UNISON_CPU_BUDGET`].
+    #[test]
+    fn sixteen_voices_in_unison_through_both_filters_fit_the_cpu_budget() {
+        let params = every_source(TableChoice::VowelWalk, 0.5);
+        params.filt1_cutoff.set_value(2_000.0);
+        params.filt1_resonance.set_value(0.5);
+        params.filt1_drive.set_value(0.5);
+        params.filt2_on.set_value(true);
+        params.filt2_cutoff.set_value(1_500.0);
+        params.filt2_resonance.set_value(0.5);
+        params.filt2_drive.set_value(0.5);
+        params.osc_a_unison.set_value(8);
+        params.osc_b_unison.set_value(8);
+        let percent = cpu_percent(&params, 0);
+        report_cpu(
+            "16 voices of every source through filter 1 and filter 2 in series, both oscillators at 8 unison copies",
             percent,
             &UNISON_CPU_BUDGET,
         );

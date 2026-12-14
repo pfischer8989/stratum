@@ -4,9 +4,9 @@
 //! by its key (`preset-load`).
 //!
 //! Every preset leaves both oscillators' warps off (`src/warp.rs`), plays
-//! one unison copy of each and plays in Poly (`src/synth.rs`): they all
-//! predate the warps, the unison and the voice modes, and sound as they did
-//! before them.
+//! one unison copy of each, plays in Poly (`src/synth.rs`) and leaves filter 2
+//! off, at its defaults (`src/filter.rs`): they all predate the warps, the
+//! unison, the voice modes and filter 2, and sound as they did before them.
 //!
 //! The first ten play both oscillator slots as wavetables. The five after
 //! them, also a starter set for Paul to replace, show off the hybrid: one
@@ -28,7 +28,7 @@ use std::sync::LazyLock;
 use aura::prelude::*;
 
 use crate::factory_tables::TableChoice;
-use crate::filter::FilterType;
+use crate::filter::{FilterRouting, FilterType};
 use crate::granular::Window;
 use crate::synth::{GrainSource, OscMode, VoiceMode};
 use crate::warp::WarpMode;
@@ -51,6 +51,11 @@ const FILT1_CUTOFF: u32 = 300;
 const FILT1_RESONANCE: u32 = 310;
 const FILT1_DRIVE: u32 = 320;
 const FILT1_TYPE: u32 = 330;
+const FILT2_CUTOFF: u32 = 340;
+const FILT2_RESONANCE: u32 = 350;
+const FILT2_DRIVE: u32 = 360;
+const FILT2_ROUTING: u32 = 370;
+const FILT2_ON: u32 = 380;
 const SUB_LEVEL: u32 = 400;
 const NOISE_LEVEL: u32 = 410;
 const ENV1_ATTACK: u32 = 500;
@@ -134,6 +139,16 @@ const fn response(kind: FilterType) -> f64 {
     kind as u8 as f64
 }
 
+/// Filter 2's routing as the plain value its parameter takes: its index.
+const fn routing(kind: FilterRouting) -> f64 {
+    kind as u8 as f64
+}
+
+/// Filter 2 on or off as the plain value its parameter takes.
+const fn enabled(on: bool) -> f64 {
+    if on { 1.0 } else { 0.0 }
+}
+
 /// An oscillator slot's mode as the plain value its parameter takes: its
 /// index.
 const fn mode(kind: OscMode) -> f64 {
@@ -195,6 +210,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.15),
             (FILT1_DRIVE, 0.15),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 1.0),
             (NOISE_LEVEL, 0.0),
             (ENV1_ATTACK, 0.003),
@@ -225,6 +245,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.2),
             (FILT1_DRIVE, 0.0),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.3),
             (NOISE_LEVEL, 0.03),
             (ENV1_ATTACK, 0.9),
@@ -255,6 +280,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.3),
             (FILT1_DRIVE, 0.1),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.25),
             (NOISE_LEVEL, 0.0),
             (ENV1_ATTACK, 0.02),
@@ -285,6 +315,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.0),
             (FILT1_DRIVE, 0.0),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.0),
             (NOISE_LEVEL, 0.0),
             (ENV1_ATTACK, 0.002),
@@ -315,6 +350,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.4),
             (FILT1_DRIVE, 0.1),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.3),
             (NOISE_LEVEL, 0.0),
             (ENV1_ATTACK, 0.001),
@@ -345,6 +385,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.25),
             (FILT1_DRIVE, 0.3),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.4),
             (NOISE_LEVEL, 0.0),
             (ENV1_ATTACK, 0.004),
@@ -375,6 +420,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.0),
             (FILT1_DRIVE, 0.0),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.0),
             (NOISE_LEVEL, 0.0),
             (ENV1_ATTACK, 0.001),
@@ -405,6 +455,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.1),
             (FILT1_DRIVE, 0.0),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.0),
             (NOISE_LEVEL, 0.04),
             (ENV1_ATTACK, 1.0),
@@ -435,6 +490,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.45),
             (FILT1_DRIVE, 0.45),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.8),
             (NOISE_LEVEL, 0.0),
             (ENV1_ATTACK, 0.002),
@@ -465,6 +525,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.1),
             (FILT1_DRIVE, 0.0),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.0),
             (NOISE_LEVEL, 0.12),
             (ENV1_ATTACK, 0.07),
@@ -500,6 +565,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.1),
             (FILT1_DRIVE, 0.0),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.0),
             (NOISE_LEVEL, 0.0),
             (ENV1_ATTACK, 0.4),
@@ -555,6 +625,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.15),
             (FILT1_DRIVE, 0.0),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.15),
             (NOISE_LEVEL, 0.02),
             (ENV1_ATTACK, 0.7),
@@ -611,6 +686,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.0),
             (FILT1_DRIVE, 0.0),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.0),
             (NOISE_LEVEL, 0.0),
             (ENV1_ATTACK, 0.002),
@@ -668,6 +748,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.3),
             (FILT1_DRIVE, 0.15),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.0),
             (NOISE_LEVEL, 0.02),
             (ENV1_ATTACK, 0.9),
@@ -723,6 +808,11 @@ pub static PATCHES: [Patch; 15] = [
             (FILT1_RESONANCE, 0.35),
             (FILT1_DRIVE, 0.4),
             (FILT1_TYPE, response(FilterType::LowPass)),
+            (FILT2_CUTOFF, 20_000.0),
+            (FILT2_RESONANCE, 0.0),
+            (FILT2_DRIVE, 0.0),
+            (FILT2_ROUTING, routing(FilterRouting::Series)),
+            (FILT2_ON, enabled(false)),
             (SUB_LEVEL, 0.8),
             (NOISE_LEVEL, 0.0),
             (ENV1_ATTACK, 0.003),
@@ -865,6 +955,8 @@ mod tests {
                         | OSC_B_UNISON
                         | VOICE_MODE
                         | FILT1_TYPE
+                        | FILT2_ROUTING
+                        | FILT2_ON
                         | GRAN_A_MODE
                         | GRAN_B_MODE
                         | GRAN_A_SOURCE
@@ -911,6 +1003,9 @@ mod tests {
         assert_eq!(shown("round-sub-bass", OSC_A_WARP_MODE), "Off");
         assert_eq!(shown("drifting-comb-texture", OSC_B_WARP_MODE), "Off");
         assert_eq!(shown("round-sub-bass", VOICE_MODE), "Poly");
+        assert_eq!(shown("round-sub-bass", FILT2_ROUTING), "Series");
+        assert_eq!(routing(FilterRouting::Parallel), 1.0);
+        assert_eq!((enabled(false), enabled(true)), (0.0, 1.0));
         assert_eq!(warp(WarpMode::Quantize), 5.0);
         assert_eq!(voice_mode(VoiceMode::Legato), 2.0);
         assert_eq!(table(TableChoice::NoiseToTone), 15.0);
@@ -956,6 +1051,19 @@ mod tests {
         for patch in &PATCHES {
             assert_eq!(value(patch, VOICE_MODE), voice_mode(VoiceMode::Poly), "{}", patch.key);
             assert_eq!(Some(value(patch, VOICE_MODE)), fresh.get_plain(VOICE_MODE), "{}", patch.key);
+        }
+    }
+
+    /// Every preset leaves filter 2 off, with every setting at its default,
+    /// so each sounds as it did before there was a filter 2.
+    #[test]
+    fn every_preset_leaves_filter_2_off() {
+        let fresh = StratumParams::default();
+        for patch in &PATCHES {
+            for id in [FILT2_CUTOFF, FILT2_RESONANCE, FILT2_DRIVE, FILT2_ROUTING, FILT2_ON] {
+                assert_eq!(Some(value(patch, id)), fresh.get_plain(id), "{}: param {id}", patch.key);
+            }
+            assert_eq!(value(patch, FILT2_ON), enabled(false), "{}", patch.key);
         }
     }
 
