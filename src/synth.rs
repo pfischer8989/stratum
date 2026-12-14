@@ -281,14 +281,18 @@ impl Places<'_> {
         wave
     }
 
-    /// What [`Self::read`] gives, to within float rounding, worked out the
-    /// cheaper way: see [`Oscillator::read_placed_fast`]. For unison copies.
-    fn read_fast(&self, osc: &Oscillator) -> f32 {
-        let mut wave = osc.read_placed_fast(&self.playing);
+    /// What [`Self::read`] gives for each of the first `reading` of `oscs`,
+    /// to within float rounding, and 0 for the rest, all worked out together
+    /// the cheaper way: see [`Oscillator::read_copies`]. For unison copies.
+    fn read_copies(&self, oscs: &[Oscillator; MAX_UNISON], reading: usize) -> [f32; MAX_UNISON] {
+        let mut waves = Oscillator::read_copies(&self.playing, oscs, reading);
         if let Some(leaving) = &self.leaving {
-            wave += (osc.read_placed_fast(leaving) - wave) * self.leaving_share;
+            let leaving = Oscillator::read_copies(leaving, oscs, reading);
+            for (wave, leaving) in waves.iter_mut().zip(leaving) {
+                *wave += (leaving - *wave) * self.leaving_share;
+            }
         }
-        wave
+        waves
     }
 
     /// `osc`'s wave now as `warp` reads it, with `modulator` for FM: see
@@ -579,9 +583,9 @@ fn slot_wave(
 /// One oscillator slot's wave now, on the left and on the right, as
 /// [`slot_wave`] gives it, with its wavetable oscillator playing in `unison`:
 /// each copy in `oscs` warped as `warp` warps the one oscillator, and panned
-/// by its gains. With the warp off, each copy reads its table the cheaper
-/// way, [`Places::read_fast`]. For FM, `other(k)` is the plain wave copy `k`
-/// reads: see [`Synth::tick`]. The grain cloud plays once, in the middle, as
+/// by its gains. With the warp off, the copies read their table together,
+/// the cheaper way, [`Places::read_copies`]. For FM, `other(k)` is the plain
+/// wave copy `k` reads: see [`Synth::tick`]. The grain cloud plays once, in the middle, as
 /// it does with one copy.
 #[allow(clippy::too_many_arguments)]
 fn wide_slot_wave(
@@ -599,15 +603,15 @@ fn wide_slot_wave(
     let mut wave = [0.0, 0.0];
     if granular < 1.0 {
         let (mut left, mut right) = (0.0, 0.0);
-        let copies = oscs.iter().zip(unison.gains).take(unison.reading);
         if warp.is_off() {
-            for (osc, [to_left, to_right]) in copies {
-                let copy_wave = places.read_fast(osc);
+            let waves = places.read_copies(oscs, unison.reading);
+            for (copy_wave, [to_left, to_right]) in waves.into_iter().zip(unison.gains).take(unison.reading) {
                 left += copy_wave * to_left;
                 right += copy_wave * to_right;
             }
         } else {
             let fm = warp.is_fm();
+            let copies = oscs.iter().zip(unison.gains).take(unison.reading);
             for (copy, (osc, [to_left, to_right])) in copies.enumerate() {
                 let modulator = if fm { other(copy) } else { 0.0 };
                 let copy_wave = warp.read(osc, places, modulator);
@@ -757,10 +761,13 @@ impl Tone {
             self.skew_share = (self.skew_share - shape.steal_fade).max(0.0);
         }
         self.last = last;
-        for osc in &mut self.osc_a[..shape.reading[0]] {
+        // Copy 0 always runs; the rest only while their slot is in unison.
+        self.osc_a[0].advance();
+        self.osc_b[0].advance();
+        for osc in &mut self.osc_a[1..shape.reading[0]] {
             osc.advance();
         }
-        for osc in &mut self.osc_b[..shape.reading[1]] {
+        for osc in &mut self.osc_b[1..shape.reading[1]] {
             osc.advance();
         }
         self.sub.advance();

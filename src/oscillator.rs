@@ -74,37 +74,61 @@ impl Oscillator {
         Self::read_level(place, self.phase, self.level)
     }
 
-    /// What [`Self::read_placed`] gives, to within float rounding, worked out
-    /// the cheaper way [`Self::read_cycles`] works it out, for unison copies,
-    /// which read their place many times a sample: in 32-bit whole numbers,
-    /// multiplying by a third and a sixth rather than dividing by 3 and 6.
+    /// What [`Self::read_placed`] gives for each of the first `reading` of
+    /// `oscs`, to within float rounding, and 0 for the rest: for a slot's
+    /// unison copies, which all read the same place every sample. It works
+    /// out less: a level's samples are found once for the copies that share
+    /// it, it converts in 32-bit whole numbers and multiplies by a third and
+    /// a sixth rather than dividing by 3 and 6, as [`Self::read_cycles`]
+    /// does, and it does the arithmetic for all the copies side by side,
+    /// after gathering their samples, so the compiler can do several at once.
     #[inline]
     #[must_use]
-    pub fn read_placed_fast(&self, place: &Place<'_>) -> f32 {
+    pub fn read_copies<const N: usize>(place: &Place<'_>, oscs: &[Self; N], reading: usize) -> [f32; N] {
         const THIRD: f32 = 1.0 / 3.0;
         const SIXTH: f32 = 1.0 / 6.0;
-        let from = level_of(place.from, self.level);
-        // The same length as `from`, as in `read_level`.
-        let to = &level_of(place.to, self.level)[..from.len()];
-        let (len, morph) = (from.len(), place.morph);
-        let x = self.phase * len as u32 as f32;
-        // `as` turns anything below 0, and NaN, into 0.
-        let i = x as u32;
-        let t = x - i as f32;
-        let i = i as usize;
-        // Adding `wrap` steps back one sample.
-        let wrap = len - 1;
-        let sample = |offset| {
-            let i = (i + offset) & wrap;
-            from[i] + (to[i] - from[i]) * morph
-        };
-        // The cubic curve through the two samples on either side, as in
-        // `read_level`; halving by multiplying is exact.
-        let (a, b, c, d) = (sample(wrap), sample(0), sample(1), sample(2));
-        let c1 = c - a * THIRD - b * 0.5 - d * SIXTH;
-        let c2 = (a + c) * 0.5 - b;
-        let c3 = (d - a) * SIXTH + (b - c) * 0.5;
-        ((c3 * t + c2) * t + c1) * t + b
+        // Each copy's four samples around where it is in the cycle, the one
+        // before to the second after, in each frame, and how far it is from
+        // the first of them to the next.
+        let mut froms = [[0.0_f32; N]; 4];
+        let mut tos = [[0.0_f32; N]; 4];
+        let mut ts = [0.0_f32; N];
+        let mut level = usize::MAX;
+        let (mut from, mut to): (&[f32], &[f32]) = (&[], &[]);
+        for (k, osc) in oscs[..reading.min(N)].iter().enumerate() {
+            if osc.level != level {
+                level = osc.level;
+                from = level_of(place.from, level);
+                // The same length as `from`, as in `read_level`.
+                to = &level_of(place.to, level)[..from.len()];
+            }
+            let len = from.len();
+            let x = osc.phase * len as u32 as f32;
+            // `as` turns anything below 0, and NaN, into 0.
+            let i = x as u32;
+            ts[k] = x - i as f32;
+            let i = i as usize;
+            // Adding `wrap` steps back one sample.
+            let wrap = len - 1;
+            for (row, offset) in [wrap, 0, 1, 2].into_iter().enumerate() {
+                let at = (i + offset) & wrap;
+                froms[row][k] = from[at];
+                tos[row][k] = to[at];
+            }
+        }
+        let morph = place.morph;
+        let mut out = [0.0_f32; N];
+        for (k, wave) in out.iter_mut().enumerate() {
+            let sample = |row: usize| froms[row][k] + (tos[row][k] - froms[row][k]) * morph;
+            // The cubic curve through the two samples on either side, as in
+            // `read_level`; halving by multiplying is exact.
+            let (a, b, c, d, t) = (sample(0), sample(1), sample(2), sample(3), ts[k]);
+            let c1 = c - a * THIRD - b * 0.5 - d * SIXTH;
+            let c2 = (a + c) * 0.5 - b;
+            let c3 = (d - a) * SIXTH + (b - c) * 0.5;
+            *wave = ((c3 * t + c2) * t + c1) * t + b;
+        }
+        out
     }
 
     /// Where a `position` from 0 to 1 is in `table`, as [`Self::read`] reads
@@ -417,28 +441,44 @@ mod tests {
         assert_eq!(levels.len(), LEVELS, "not every level was read");
     }
 
-    /// The cheaper read for unison copies gives what the plain read does, to
-    /// within float rounding: at every level, between frames, and all
-    /// through the cycle.
+    /// The cheaper read for unison copies gives each copy read what the plain
+    /// read does, to within float rounding, and exactly 0 for the copies not
+    /// read: at every level, with copies on the same level and on others in
+    /// any order, between frames, and all through the cycle.
     #[test]
     fn the_cheaper_read_matches_the_plain_read() {
         let table = three_frames();
+        let mut levels = std::collections::BTreeSet::new();
         for octave in -1..12 {
-            let mut osc = Oscillator::new(8.0 * 2f32.powi(octave) / 48_000.0).at_phase(0.371);
+            // Copies near the note, an octave up, near it again and an
+            // octave down: some on the same level, some not, in no order.
+            let hz = 8.0 * 2f32.powi(octave);
+            let ratios = [1.0, 1.01, 0.99, 2.0, 1.0, 1.02, 0.5, 1.003];
+            let mut oscs: [Oscillator; 8] =
+                std::array::from_fn(|k| Oscillator::new(hz * ratios[k] / 48_000.0).at_phase(0.371 + 0.1 * k as f32));
+            levels.extend(oscs.iter().map(|osc| osc.level));
             for position in [0.0, 0.3, 0.75, 1.0] {
                 let place = Oscillator::place_in(&table, position);
-                for _ in 0..3_000 {
-                    let (want, got) = (osc.read_placed(&place), osc.read_placed_fast(&place));
-                    assert!(
-                        (got - want).abs() <= 1e-6,
-                        "level {}, position {position}, phase {}: {got}, not {want}",
-                        osc.level,
-                        osc.phase
-                    );
-                    osc.advance();
+                for n in 0..3_000 {
+                    let reading = [8, 5, 1, 0][n % 4];
+                    let got = Oscillator::read_copies(&place, &oscs, reading);
+                    for (k, osc) in oscs.iter().enumerate() {
+                        let (want, within) = if k < reading { (osc.read_placed(&place), 1e-6) } else { (0.0, 0.0) };
+                        assert!(
+                            (got[k] - want).abs() <= within,
+                            "copy {k} of {reading}, level {}, position {position}, phase {}: {}, not {want}",
+                            osc.level,
+                            osc.phase,
+                            got[k]
+                        );
+                    }
+                    for osc in &mut oscs {
+                        osc.advance();
+                    }
                 }
             }
         }
+        assert_eq!(levels.len(), LEVELS, "not every level was read");
     }
 
     /// The same as taking off the whole part with `floor`, to the bit, from
