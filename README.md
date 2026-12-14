@@ -150,6 +150,28 @@ did. Turning it on or off, or to the other routing, under a held note
 crossfades over 20 ms. In unison it filters each side. The faceplate's
 FILTER 2 controls are not wired yet: hosts can automate it.
 
+The modulation sources (`src/modulation.rs`) run in every voice, but nothing
+routes them yet, so they change no sound: the mod matrix comes later. ENV 1 is
+the amp envelope. ENV 2 and ENV 3 are envelopes of their own in each note,
+shaped as ENV 1 is, set by Env 2 Attack, Decay, Sustain and Release (IDs 540,
+550, 560 and 570, text keys `env2.attack` and so on) and Env 3's (580 to
+610, `env3.*`), with the same ranges and defaults as the amp envelope's; ENV
+1 alone decides when a voice ends. LFO 1, 2 and 3 are shared by every voice
+and run freely from the start, at a Rate from 0.01 to 50 Hz (default 1 Hz;
+not synced to the host's tempo), with a Depth from 0 to 1 (default 1), a
+Phase from 0 to 360 degrees (default 0) and a fixed Shape: Sine, Triangle,
+Saw Up, Saw Down, Square or Sample and Hold (default Sine). LFO 1's are IDs
+620 to 623 (`lfo1.rate`, `lfo1.depth`, `lfo1.phase`, `lfo1.shape`), LFO 2's
+630 to 633 and LFO 3's 640 to 643. Each note also has a Random value from -1
+to 1, drawn when its envelope starts, its Velocity from 0 to 1 and its Key,
+0 at middle C and 1/60 for each semitone either way, within -1 and 1. The
+mod wheel (MIDI CC 1) and aftertouch (MIDI channel pressure) are shared, from
+0 to 1, and glide to each new value within 10 ms; Reset All Controllers (CC
+121) sets both to 0. Macro 1 to 4 (IDs 700 to 703, `macro1.value` to
+`macro4.value`) run from 0 to 1, default 0. Every factory preset leaves them
+all at their defaults. The faceplate's ENV, LFO and MACROS controls are not
+wired yet: hosts can automate the parameters.
+
 CI also times 16 voices playing every source through the filter in a release
 build at 48 kHz, once with both slots as wavetables, once with both warped
 (Osc A by FM, Osc B by Sync, against the wavetable budget), once through

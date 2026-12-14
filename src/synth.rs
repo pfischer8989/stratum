@@ -50,6 +50,7 @@ use crate::filter::{
 };
 use crate::grain_view::{GrainPicture, GrainView};
 use crate::granular::{Feed, GrainCloud, GrainSettings, Source};
+use crate::modulation::{self, ModSettings, NoteSources, Shared, SOURCES};
 use crate::oscillator::{Oscillator, Place};
 use crate::sample::{Sample, SampleBank, SLOTS};
 use crate::spectral::{self, Cycles, Recipe, Resynth};
@@ -172,12 +173,14 @@ pub struct Sources {
 }
 
 /// How every voice's mix is shaped: by filter 1 and filter 2, then the amp
-/// envelope.
+/// envelope; and what the modulation sources (`crate::modulation`) are set
+/// to, which shape nothing yet.
 #[derive(Clone, Copy)]
 pub struct Shaping {
     pub filter: FilterSettings,
     pub filter_2: Filter2Settings,
     pub envelope: Adsr,
+    pub modulation: ModSettings,
 }
 
 impl Sources {
@@ -781,6 +784,9 @@ struct Shape {
     /// Filter 2, unless it is out of the signal path.
     routing: Option<Routing>,
     envelope: Adsr,
+    /// What the modulation sources are set to: ENV 2's and ENV 3's
+    /// settings, for each voice's.
+    modulation: ModSettings,
     sample_rate: f32,
     /// How fast what a stolen voice was playing fades: its step per sample.
     steal_fade: f32,
@@ -814,6 +820,9 @@ struct Tone {
     envelope: Envelope,
     /// The note's velocity, which the envelope is scaled by.
     velocity: f32,
+    /// The note's own modulation sources: ENV 2, ENV 3, its random value,
+    /// velocity and key. They change nothing in its sound yet.
+    sources: NoteSources,
     /// The last sample it made, on the left and on the right.
     last: [f32; 2],
     /// What is left of the note this one cut off, so a stolen or retriggered
@@ -829,10 +838,11 @@ struct Tone {
 }
 
 impl Tone {
-    /// Starts a note, each slot's unison copies tuned by its `ratios`.
-    fn start(&mut self, hz: f32, velocity: f32, sample_rate: f32, ratios: [&[f32; MAX_UNISON]; SLOTS]) {
+    /// Starts a note at MIDI key `key`, each slot's unison copies tuned by
+    /// its `ratios`, with `random` as its Random modulation source.
+    fn start(&mut self, key: u8, velocity: f32, random: f32, sample_rate: f32, ratios: [&[f32; MAX_UNISON]; SLOTS]) {
         let residual = if self.is_silent() { [0.0; 2] } else { self.last };
-        let step = hz / sample_rate;
+        let step = midi_note_to_freq(key) / sample_rate;
         let (mut cloud_a, mut cloud_b) = (self.cloud_a, self.cloud_b);
         cloud_a.start(step);
         cloud_b.start(step);
@@ -849,6 +859,7 @@ impl Tone {
             noise: self.noise,
             envelope: Envelope::started(),
             velocity,
+            sources: NoteSources::started(key, velocity, random),
             last: residual,
             residual,
             residual_share: if residual == [0.0; 2] { 0.0 } else { 1.0 },
@@ -866,14 +877,16 @@ impl Tone {
         }
     }
 
-    /// Carries the note on at `hz`, as legato does: the envelope, the filter
-    /// and each oscillator's place in its cycle run on, so nothing starts
-    /// again and nothing jumps; only the pitch changes, at once. Each slot's
-    /// unison copies keep their tuning by `ratios`. Grains sounding play out
-    /// at their own pitch, and new ones start at the new one.
-    fn repitch(&mut self, hz: f32, sample_rate: f32, ratios: [&[f32; MAX_UNISON]; SLOTS]) {
-        let step = hz / sample_rate;
+    /// Carries the note on at MIDI key `key`, as legato does: the envelopes,
+    /// the filter and each oscillator's place in its cycle run on, so nothing
+    /// starts again and nothing jumps; only the pitch, and the Key
+    /// modulation source, change, at once. Each slot's unison copies keep
+    /// their tuning by `ratios`. Grains sounding play out at their own pitch,
+    /// and new ones start at the new one.
+    fn repitch(&mut self, key: u8, sample_rate: f32, ratios: [&[f32; MAX_UNISON]; SLOTS]) {
+        let step = midi_note_to_freq(key) / sample_rate;
         self.step = step;
+        self.sources.repitch(key);
         for (oscs, ratios) in [&mut self.osc_a, &mut self.osc_b].into_iter().zip(ratios) {
             for (osc, ratio) in oscs.iter_mut().zip(ratios) {
                 *osc = osc.retuned(step * ratio);
@@ -896,6 +909,7 @@ impl Tone {
 
     fn release(&mut self) {
         self.envelope.release();
+        self.sources.release();
     }
 
     fn is_silent(&self) -> bool {
@@ -916,6 +930,7 @@ impl Tone {
         let right =
             if stereo { filtered(&mut self.filter_right, &mut self.ladder_right, input[1], shape) } else { left };
         let level = self.envelope.next(&shape.envelope, shape.sample_rate) * self.velocity;
+        self.sources.advance(&shape.modulation, shape.sample_rate);
         // The residual fades at least as fast as the envelope rises, so the
         // two together never pass the larger of them.
         let share = self.residual_share;
@@ -1014,6 +1029,12 @@ pub struct Synth {
     /// fades. Its tone moves with the note, so the voice table's ends stay
     /// with each note. `None` before the first note, or after Poly.
     mono: Option<usize>,
+    /// The modulation sources every voice shares: the LFOs, the mod wheel,
+    /// aftertouch and the macros. They change nothing in the sound yet.
+    shared: Shared,
+    /// Draws each note's Random modulation source: the same every time
+    /// from a reset, and apart from every voice's noise.
+    random: Noise,
 }
 
 /// Sets every voice's Spectral clocks, for each slot, spread evenly across a
@@ -1083,6 +1104,8 @@ impl Synth {
             release,
             voice_mode: VoiceMode::Poly,
             mono: None,
+            shared: Shared::default(),
+            random: Noise::seeded(MAX_VOICES),
         }
     }
 
@@ -1131,6 +1154,8 @@ impl Synth {
         spread_clocks(&mut self.cycles, sample_rate);
         self.reading = [false; SLOTS];
         self.mono = None;
+        self.shared.restart();
+        self.random = Noise::seeded(MAX_VOICES);
         self.table.mark_all_silent(0);
         // A reset kills the voices for the host too: it needs no NOTE_END.
         self.event.clear();
@@ -1213,7 +1238,8 @@ impl Synth {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let key = voice.key.clamp(0, 127) as u8;
                 let ratios = [&self.unison[0].ratios, &self.unison[1].ratios];
-                tone.start(midi_note_to_freq(key), voice.velocity, self.sample_rate, ratios);
+                let random = self.random.sample();
+                tone.start(key, voice.velocity, random, self.sample_rate, ratios);
                 // A new note makes its Spectral cycles afresh.
                 self.cycles[i].iter_mut().for_each(Cycles::forget);
                 self.starts += 1;
@@ -1228,6 +1254,23 @@ impl Synth {
         // Flushed per event: the table's own queue has room for one end per
         // voice, and would allocate past that.
         self.table.flush_ends(ends);
+    }
+
+    /// Takes in a MIDI controller for the modulation sources: the mod wheel,
+    /// aftertouch or Reset All Controllers. Anything else is left alone.
+    pub fn control(&mut self, msg: &MidiMessage) {
+        self.shared.control(msg);
+    }
+
+    /// Every modulation source's value in voice `voice` now, in
+    /// [`modulation::Source::ALL`]'s order, or `None` if the voice is
+    /// silent. The sound reads none of them yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub fn source_values(&self, voice: usize) -> Option<[f32; SOURCES]> {
+        let tone = self.tones.get(voice).filter(|tone| !tone.is_silent())?;
+        let env_1 = tone.envelope.level();
+        Some(modulation::Source::ALL.map(|source| source.value(env_1, &tone.sources, &self.shared)))
     }
 
     /// Plays notes as `mode` says from now on. From Poly into Mono or
@@ -1263,7 +1306,7 @@ impl Synth {
         if let Some(n) = newest {
             let voice = voices[n];
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let hz = midi_note_to_freq(voice.key.clamp(0, 127) as u8);
+            let key = voice.key.clamp(0, 127) as u8;
             let ratios = [&self.unison[0].ratios, &self.unison[1].ratios];
             match sounding {
                 // The note sounding plays on.
@@ -1274,16 +1317,18 @@ impl Synth {
                     self.tones.swap(s, n);
                     self.cycles.swap(s, n);
                     if self.voice_mode == VoiceMode::Legato && held {
-                        self.tones[n].repitch(hz, self.sample_rate, ratios);
+                        self.tones[n].repitch(key, self.sample_rate, ratios);
                     } else {
-                        self.tones[n].start(hz, voice.velocity, self.sample_rate, ratios);
+                        let random = self.random.sample();
+                        self.tones[n].start(key, voice.velocity, random, self.sample_rate, ratios);
                         self.cycles[n].iter_mut().for_each(Cycles::forget);
                     }
                 }
                 // Just in from Poly: the newest note's own tone plays on.
                 None if played != Some(n) && !self.tones[n].is_silent() => {}
                 None => {
-                    self.tones[n].start(hz, voice.velocity, self.sample_rate, ratios);
+                    let random = self.random.sample();
+                    self.tones[n].start(key, voice.velocity, random, self.sample_rate, ratios);
                     self.cycles[n].iter_mut().for_each(Cycles::forget);
                 }
             }
@@ -1318,6 +1363,7 @@ impl Synth {
     ) -> [f32; 2] {
         self.attack = shaping.envelope.attack;
         self.release = shaping.envelope.release;
+        self.shared.next(&shaping.modulation, self.sample_rate);
         let fade = 1.0 / (TABLE_FADE_SECONDS * self.sample_rate);
         let heard = self.tones.iter().any(|tone| tone.level() != 0.0);
         self.table_a.follow(sources.osc_a.table, heard, fade);
@@ -1394,6 +1440,7 @@ impl Synth {
             response: self.response,
             routing,
             envelope: shaping.envelope,
+            modulation: shaping.modulation,
             sample_rate: self.sample_rate,
             steal_fade: self.steal_fade(),
             reading: [unison_a.reading, unison_b.reading],

@@ -4,9 +4,11 @@
 //! by its key (`preset-load`).
 //!
 //! Every preset leaves both oscillators' warps off (`src/warp.rs`), plays
-//! one unison copy of each, plays in Poly (`src/synth.rs`) and leaves filter 2
-//! off, at its defaults (`src/filter.rs`): they all predate the warps, the
-//! unison, the voice modes and filter 2, and sound as they did before them.
+//! one unison copy of each, plays in Poly (`src/synth.rs`), leaves filter 2
+//! off, at its defaults (`src/filter.rs`), and leaves every modulation
+//! source's settings at their defaults (`src/modulation.rs`): they all
+//! predate the warps, the unison, the voice modes, filter 2 and the
+//! modulation sources, and sound as they did before them.
 //!
 //! The first ten play both oscillator slots as wavetables. The five after
 //! them, also a starter set for Paul to replace, show off the hybrid: one
@@ -30,6 +32,7 @@ use aura::prelude::*;
 use crate::factory_tables::TableChoice;
 use crate::filter::{FilterRouting, FilterType};
 use crate::granular::Window;
+use crate::modulation::LfoShape;
 use crate::synth::{GrainSource, OscMode, VoiceMode};
 use crate::warp::WarpMode;
 
@@ -62,6 +65,30 @@ const ENV1_ATTACK: u32 = 500;
 const ENV1_DECAY: u32 = 510;
 const ENV1_SUSTAIN: u32 = 520;
 const ENV1_RELEASE: u32 = 530;
+const ENV2_ATTACK: u32 = 540;
+const ENV2_DECAY: u32 = 550;
+const ENV2_SUSTAIN: u32 = 560;
+const ENV2_RELEASE: u32 = 570;
+const ENV3_ATTACK: u32 = 580;
+const ENV3_DECAY: u32 = 590;
+const ENV3_SUSTAIN: u32 = 600;
+const ENV3_RELEASE: u32 = 610;
+const LFO1_RATE: u32 = 620;
+const LFO1_DEPTH: u32 = 621;
+const LFO1_PHASE: u32 = 622;
+const LFO1_SHAPE: u32 = 623;
+const LFO2_RATE: u32 = 630;
+const LFO2_DEPTH: u32 = 631;
+const LFO2_PHASE: u32 = 632;
+const LFO2_SHAPE: u32 = 633;
+const LFO3_RATE: u32 = 640;
+const LFO3_DEPTH: u32 = 641;
+const LFO3_PHASE: u32 = 642;
+const LFO3_SHAPE: u32 = 643;
+const MACRO1_VALUE: u32 = 700;
+const MACRO2_VALUE: u32 = 701;
+const MACRO3_VALUE: u32 = 702;
+const MACRO4_VALUE: u32 = 703;
 const GRAN_A_MODE: u32 = 200;
 const GRAN_A_SOURCE: u32 = 201;
 const GRAN_A_SIZE_MS: u32 = 210;
@@ -85,13 +112,50 @@ const GRAN_B_SCATTER: u32 = 275;
 const GRAN_B_WINDOW: u32 = 285;
 const GRAN_B_FREEZE: u32 = 295;
 
+/// A patch's values, then every modulation source's settings at their
+/// defaults: every preset predates the modulation sources, and loading one
+/// must not leave an envelope, an LFO or a macro where the sound before set
+/// it.
+macro_rules! with_modulation_at_defaults {
+    ($($value:expr),* $(,)?) => {
+        &[
+            $($value,)*
+            (ENV2_ATTACK, 0.005),
+            (ENV2_DECAY, 0.2),
+            (ENV2_SUSTAIN, 1.0),
+            (ENV2_RELEASE, 0.02),
+            (ENV3_ATTACK, 0.005),
+            (ENV3_DECAY, 0.2),
+            (ENV3_SUSTAIN, 1.0),
+            (ENV3_RELEASE, 0.02),
+            (LFO1_RATE, 1.0),
+            (LFO1_DEPTH, 1.0),
+            (LFO1_PHASE, 0.0),
+            (LFO1_SHAPE, lfo_shape(LfoShape::Sine)),
+            (LFO2_RATE, 1.0),
+            (LFO2_DEPTH, 1.0),
+            (LFO2_PHASE, 0.0),
+            (LFO2_SHAPE, lfo_shape(LfoShape::Sine)),
+            (LFO3_RATE, 1.0),
+            (LFO3_DEPTH, 1.0),
+            (LFO3_PHASE, 0.0),
+            (LFO3_SHAPE, lfo_shape(LfoShape::Sine)),
+            (MACRO1_VALUE, 0.0),
+            (MACRO2_VALUE, 0.0),
+            (MACRO3_VALUE, 0.0),
+            (MACRO4_VALUE, 0.0),
+        ]
+    };
+}
+
 /// A patch's values, then both oscillator slots in wavetable mode with every
 /// granular setting at its default: the first ten presets predate the
 /// granular mode, and loading one must not leave a slot granular, or reading a
-/// sample.
+/// sample. Then, as for every preset, the modulation sources at their
+/// defaults.
 macro_rules! with_wavetable_slots {
     ($($value:expr),* $(,)?) => {
-        &[
+        with_modulation_at_defaults![
             $($value,)*
             (GRAN_A_MODE, 0.0),
             (GRAN_A_SOURCE, 0.0),
@@ -163,6 +227,11 @@ const fn source(kind: GrainSource) -> f64 {
 
 /// A grain window as the plain value its parameter takes: its index.
 const fn window(kind: Window) -> f64 {
+    kind as u8 as f64
+}
+
+/// An LFO shape as the plain value its parameter takes: its index.
+const fn lfo_shape(kind: LfoShape) -> f64 {
     kind as u8 as f64
 }
 
@@ -547,7 +616,7 @@ pub static PATCHES: [Patch; 15] = [
         key: "frame-spray-shimmer",
         name: "Frame Spray Shimmer",
         tags: &["pad", "shimmer", "glassy", "granular", "frame-spray"],
-        values: &[
+        values: with_modulation_at_defaults![
             (OSC_A_WAVETABLE, table(TableChoice::GlassHarmonics)),
             (OSC_A_WT_POS, 0.4),
             (OSC_A_LEVEL, 0.8),
@@ -607,7 +676,7 @@ pub static PATCHES: [Patch; 15] = [
         key: "frozen-vowel-cloud",
         name: "Frozen Vowel Cloud",
         tags: &["pad", "vocal", "frozen", "airy", "granular"],
-        values: &[
+        values: with_modulation_at_defaults![
             (OSC_A_WAVETABLE, table(TableChoice::VowelWalk)),
             (OSC_A_WT_POS, 0.55),
             (OSC_A_LEVEL, 0.85),
@@ -668,7 +737,7 @@ pub static PATCHES: [Patch; 15] = [
         key: "scattered-bell-grains",
         name: "Scattered Bell Grains",
         tags: &["keys", "bell", "sparkle", "granular", "frame-spray"],
-        values: &[
+        values: with_modulation_at_defaults![
             (OSC_A_WAVETABLE, table(TableChoice::StruckBell)),
             (OSC_A_WT_POS, 0.1),
             (OSC_A_LEVEL, 0.8),
@@ -730,7 +799,7 @@ pub static PATCHES: [Patch; 15] = [
         key: "drifting-comb-texture",
         name: "Drifting Comb Texture",
         tags: &["texture", "evolving", "dense", "dark", "granular", "frame-spray"],
-        values: &[
+        values: with_modulation_at_defaults![
             (OSC_A_WAVETABLE, table(TableChoice::CombSaw)),
             (OSC_A_WT_POS, 0.2),
             (OSC_A_LEVEL, 0.75),
@@ -790,7 +859,7 @@ pub static PATCHES: [Patch; 15] = [
         key: "grain-grit-bass",
         name: "Grain Grit Bass",
         tags: &["bass", "gritty", "hybrid", "granular", "frame-spray"],
-        values: &[
+        values: with_modulation_at_defaults![
             (OSC_A_WAVETABLE, table(TableChoice::FoldingSine)),
             (OSC_A_WT_POS, 0.3),
             (OSC_A_LEVEL, 0.7),
@@ -965,6 +1034,9 @@ mod tests {
                         | GRAN_B_WINDOW
                         | GRAN_A_FREEZE
                         | GRAN_B_FREEZE
+                        | LFO1_SHAPE
+                        | LFO2_SHAPE
+                        | LFO3_SHAPE
                 ) {
                     assert_eq!(value.fract(), 0.0, "{}: param {id} is {value}, not a choice", patch.key);
                 }
@@ -1052,6 +1124,26 @@ mod tests {
             assert_eq!(value(patch, VOICE_MODE), voice_mode(VoiceMode::Poly), "{}", patch.key);
             assert_eq!(Some(value(patch, VOICE_MODE)), fresh.get_plain(VOICE_MODE), "{}", patch.key);
         }
+    }
+
+    /// Every preset leaves every modulation source's settings at their
+    /// defaults, so each sounds as it did before there were modulation
+    /// sources, and a preset loaded after a sound that used them sets them
+    /// back.
+    #[test]
+    fn every_preset_leaves_the_modulation_sources_at_their_defaults() {
+        let fresh = StratumParams::default();
+        let ids = [ENV2_ATTACK, ENV2_DECAY, ENV2_SUSTAIN, ENV2_RELEASE, ENV3_ATTACK, ENV3_DECAY, ENV3_SUSTAIN]
+            .into_iter()
+            .chain([ENV3_RELEASE, LFO1_RATE, LFO1_DEPTH, LFO1_PHASE, LFO1_SHAPE, LFO2_RATE, LFO2_DEPTH])
+            .chain([LFO2_PHASE, LFO2_SHAPE, LFO3_RATE, LFO3_DEPTH, LFO3_PHASE, LFO3_SHAPE])
+            .chain([MACRO1_VALUE, MACRO2_VALUE, MACRO3_VALUE, MACRO4_VALUE]);
+        for patch in &PATCHES {
+            for id in ids.clone() {
+                assert_eq!(Some(value(patch, id)), fresh.get_plain(id), "{}: param {id}", patch.key);
+            }
+        }
+        assert_eq!(lfo_shape(LfoShape::SampleAndHold), 5.0);
     }
 
     /// Every preset leaves filter 2 off, with every setting at its default,

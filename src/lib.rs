@@ -6,7 +6,8 @@
 //! to 8 copies or not, or as a cloud of grains read from the table or from a
 //! sample loaded into the slot, a sub oscillator and noise out, mixed in each
 //! of 16 voices (or one, in Mono and Legato) and shaped by filter 1, filter 2
-//! (off to begin with) and the amp envelope. Fifteen factory presets
+//! (off to begin with) and the amp envelope. The modulation sources
+//! (`src/modulation.rs`) run, routed nowhere yet. Fifteen factory presets
 //! (`src/presets.rs`) set them up. The plugin state keeps any loaded sample
 //! (`src/saved_sample.rs`). `vision.md` says what is built so far.
 //!
@@ -37,6 +38,9 @@ mod grain_view;
 #[cfg_attr(not(test), allow(dead_code))]
 mod granular;
 mod meter;
+// Until the mod matrix routes them, the sources are read only by the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+mod modulation;
 mod oscillator;
 mod presets;
 // The faceplate's LOAD key loads a sample through
@@ -60,6 +64,7 @@ use crate::filter::{Filter2Settings, FilterRouting, FilterSettings, FilterType};
 use crate::grain_view::GrainView;
 use crate::granular::{GrainSettings, Window};
 use crate::meter::OutputMeter;
+use crate::modulation::{LfoSettings, LfoShape, ModSettings};
 use crate::sample::{LoadError, Loaded, SampleBank};
 use crate::synth::{GrainSource, Osc, OscMode, Shaping, Sources, Synth, VoiceMode, MAX_VOICES};
 use crate::warp::WarpMode;
@@ -480,6 +485,262 @@ pub struct StratumParams {
     )]
     pub amp_release: FloatParam,
 
+    /// Envelope 2's time from silence to full level: a modulation source
+    /// (`src/modulation.rs`), shaped as the amp envelope is. Routed nowhere
+    /// yet, so it changes no sound.
+    #[param(
+        id = 540,
+        name = "Env 2 Attack",
+        group = "Envelope 2",
+        range = "log(0.001, 10)",
+        default = 0.005,
+        unit = "s"
+    )]
+    pub env2_attack: FloatParam,
+
+    /// Its time from full level down to the sustain level.
+    #[param(
+        id = 550,
+        name = "Env 2 Decay",
+        group = "Envelope 2",
+        range = "log(0.001, 10)",
+        default = 0.2,
+        unit = "s"
+    )]
+    pub env2_decay: FloatParam,
+
+    /// The level it holds while the note is held.
+    #[param(
+        id = 560,
+        name = "Env 2 Sustain",
+        group = "Envelope 2",
+        range = "linear(0, 1)",
+        default = 1.0,
+        smooth = "linear(10)"
+    )]
+    pub env2_sustain: FloatParam,
+
+    /// Its time from the level at the note-off down to silence.
+    #[param(
+        id = 570,
+        name = "Env 2 Release",
+        group = "Envelope 2",
+        range = "log(0.001, 10)",
+        default = 0.02,
+        unit = "s"
+    )]
+    pub env2_release: FloatParam,
+
+    /// Envelope 3's time from silence to full level: a modulation source, as
+    /// Envelope 2 is.
+    #[param(
+        id = 580,
+        name = "Env 3 Attack",
+        group = "Envelope 3",
+        range = "log(0.001, 10)",
+        default = 0.005,
+        unit = "s"
+    )]
+    pub env3_attack: FloatParam,
+
+    /// Its time from full level down to the sustain level.
+    #[param(
+        id = 590,
+        name = "Env 3 Decay",
+        group = "Envelope 3",
+        range = "log(0.001, 10)",
+        default = 0.2,
+        unit = "s"
+    )]
+    pub env3_decay: FloatParam,
+
+    /// The level it holds while the note is held.
+    #[param(
+        id = 600,
+        name = "Env 3 Sustain",
+        group = "Envelope 3",
+        range = "linear(0, 1)",
+        default = 1.0,
+        smooth = "linear(10)"
+    )]
+    pub env3_sustain: FloatParam,
+
+    /// Its time from the level at the note-off down to silence.
+    #[param(
+        id = 610,
+        name = "Env 3 Release",
+        group = "Envelope 3",
+        range = "log(0.001, 10)",
+        default = 0.02,
+        unit = "s"
+    )]
+    pub env3_release: FloatParam,
+
+    /// LFO 1's rate: a modulation source (`src/modulation.rs`) shared by
+    /// every voice, running freely from the start. It does not follow the
+    /// host's tempo. Routed nowhere yet, so it changes no sound.
+    #[param(
+        id = 620,
+        name = "LFO 1 Rate",
+        group = "LFO 1",
+        range = "log(0.01, 50)",
+        default = 1.0,
+        unit = "Hz"
+    )]
+    pub lfo1_rate: FloatParam,
+
+    /// How much of its shape it gives, from none to all of it.
+    #[param(
+        id = 621,
+        name = "LFO 1 Depth",
+        group = "LFO 1",
+        range = "linear(0, 1)",
+        default = 1.0,
+        smooth = "linear(10)"
+    )]
+    pub lfo1_depth: FloatParam,
+
+    /// How far along its cycle its shape is moved.
+    #[param(
+        id = 622,
+        name = "LFO 1 Phase",
+        group = "LFO 1",
+        range = "linear(0, 360)",
+        default = 0.0,
+        unit = "deg",
+        smooth = "linear(10)"
+    )]
+    pub lfo1_phase: FloatParam,
+
+    /// Its shape: Sine, Triangle, Saw Up, Saw Down, Square or Sample and
+    /// Hold.
+    #[param(id = 623, name = "LFO 1 Shape", group = "LFO 1", default = 0)]
+    pub lfo1_shape: EnumParam<LfoShape>,
+
+    /// LFO 2's rate: a modulation source, as LFO 1 is.
+    #[param(
+        id = 630,
+        name = "LFO 2 Rate",
+        group = "LFO 2",
+        range = "log(0.01, 50)",
+        default = 1.0,
+        unit = "Hz"
+    )]
+    pub lfo2_rate: FloatParam,
+
+    /// How much of its shape it gives, from none to all of it.
+    #[param(
+        id = 631,
+        name = "LFO 2 Depth",
+        group = "LFO 2",
+        range = "linear(0, 1)",
+        default = 1.0,
+        smooth = "linear(10)"
+    )]
+    pub lfo2_depth: FloatParam,
+
+    /// How far along its cycle its shape is moved.
+    #[param(
+        id = 632,
+        name = "LFO 2 Phase",
+        group = "LFO 2",
+        range = "linear(0, 360)",
+        default = 0.0,
+        unit = "deg",
+        smooth = "linear(10)"
+    )]
+    pub lfo2_phase: FloatParam,
+
+    /// Its shape: Sine, Triangle, Saw Up, Saw Down, Square or Sample and
+    /// Hold.
+    #[param(id = 633, name = "LFO 2 Shape", group = "LFO 2", default = 0)]
+    pub lfo2_shape: EnumParam<LfoShape>,
+
+    /// LFO 3's rate: a modulation source, as LFO 1 is.
+    #[param(
+        id = 640,
+        name = "LFO 3 Rate",
+        group = "LFO 3",
+        range = "log(0.01, 50)",
+        default = 1.0,
+        unit = "Hz"
+    )]
+    pub lfo3_rate: FloatParam,
+
+    /// How much of its shape it gives, from none to all of it.
+    #[param(
+        id = 641,
+        name = "LFO 3 Depth",
+        group = "LFO 3",
+        range = "linear(0, 1)",
+        default = 1.0,
+        smooth = "linear(10)"
+    )]
+    pub lfo3_depth: FloatParam,
+
+    /// How far along its cycle its shape is moved.
+    #[param(
+        id = 642,
+        name = "LFO 3 Phase",
+        group = "LFO 3",
+        range = "linear(0, 360)",
+        default = 0.0,
+        unit = "deg",
+        smooth = "linear(10)"
+    )]
+    pub lfo3_phase: FloatParam,
+
+    /// Its shape: Sine, Triangle, Saw Up, Saw Down, Square or Sample and
+    /// Hold.
+    #[param(id = 643, name = "LFO 3 Shape", group = "LFO 3", default = 0)]
+    pub lfo3_shape: EnumParam<LfoShape>,
+
+    /// Macro 1: a modulation source (`src/modulation.rs`) shared by every
+    /// voice, for the mod matrix to route. Routed nowhere yet, so it changes
+    /// no sound.
+    #[param(
+        id = 700,
+        name = "Macro 1",
+        group = "Macros",
+        range = "linear(0, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub macro_1: FloatParam,
+
+    /// Macro 2, as Macro 1.
+    #[param(
+        id = 701,
+        name = "Macro 2",
+        group = "Macros",
+        range = "linear(0, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub macro_2: FloatParam,
+
+    /// Macro 3, as Macro 1.
+    #[param(
+        id = 702,
+        name = "Macro 3",
+        group = "Macros",
+        range = "linear(0, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub macro_3: FloatParam,
+
+    /// Macro 4, as Macro 1.
+    #[param(
+        id = 703,
+        name = "Macro 4",
+        group = "Macros",
+        range = "linear(0, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub macro_4: FloatParam,
+
     /// How notes share the 16 voices (`src/synth.rs`): Poly, each note in a
     /// voice of its own; Mono, one note at a time, the newest held, each
     /// note starting the envelope again; or Legato, one note at a time,
@@ -668,7 +929,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The parameters' stable text keys, by ID, for presets and the AI schema.
 /// AURA has no place for them. Level has none yet.
-pub const PARAM_KEYS: [(u32, &str); 50] = [
+pub const PARAM_KEYS: [(u32, &str); 74] = [
     (100, "osc_a.wavetable"),
     (110, "osc_a.wt_pos"),
     (112, "osc_a.warp_mode"),
@@ -718,6 +979,30 @@ pub const PARAM_KEYS: [(u32, &str); 50] = [
     (510, "env1.decay"),
     (520, "env1.sustain"),
     (530, "env1.release"),
+    (540, "env2.attack"),
+    (550, "env2.decay"),
+    (560, "env2.sustain"),
+    (570, "env2.release"),
+    (580, "env3.attack"),
+    (590, "env3.decay"),
+    (600, "env3.sustain"),
+    (610, "env3.release"),
+    (620, "lfo1.rate"),
+    (621, "lfo1.depth"),
+    (622, "lfo1.phase"),
+    (623, "lfo1.shape"),
+    (630, "lfo2.rate"),
+    (631, "lfo2.depth"),
+    (632, "lfo2.phase"),
+    (633, "lfo2.shape"),
+    (640, "lfo3.rate"),
+    (641, "lfo3.depth"),
+    (642, "lfo3.phase"),
+    (643, "lfo3.shape"),
+    (700, "macro1.value"),
+    (701, "macro2.value"),
+    (702, "macro3.value"),
+    (703, "macro4.value"),
     (1010, "voice.mode"),
 ];
 
@@ -795,6 +1080,12 @@ impl PluginLogic for Stratum {
         let filter_type = params.filt1_type.value().to_index();
         let filter_2_on = params.filt2_on.value();
         let filter_2_routing = params.filt2_routing.value().to_index();
+        let lfos = [
+            (&params.lfo1_rate, &params.lfo1_depth, &params.lfo1_phase, &params.lfo1_shape),
+            (&params.lfo2_rate, &params.lfo2_depth, &params.lfo2_phase, &params.lfo2_shape),
+            (&params.lfo3_rate, &params.lfo3_depth, &params.lfo3_phase, &params.lfo3_shape),
+        ]
+        .map(|(rate, depth, phase, shape)| (rate.value(), depth, phase, shape.value().to_index()));
         // The block's peak, for the MASTER meter. Read from what is output, so
         // the meter never changes the sound.
         let mut peak = 0.0f32;
@@ -806,8 +1097,12 @@ impl PluginLogic for Stratum {
                 state.handle(event, ends);
             }
             while let Some(event) = midi.next_if(|event| event.sample_offset <= at) {
-                if let Some(event) = midi_to_note(event) {
-                    state.handle(event, ends);
+                if let Some(note) = midi_to_note(event) {
+                    state.handle(note, ends);
+                } else if let Some(msg) = event.packet.to_midi1() {
+                    // The mod wheel and aftertouch, for the modulation
+                    // sources.
+                    state.control(&msg);
                 }
             }
             let sources = Sources {
@@ -855,6 +1150,28 @@ impl PluginLogic for Stratum {
                     decay: params.amp_decay.value(),
                     sustain: params.amp_sustain.read(),
                     release: params.amp_release.value(),
+                },
+                modulation: ModSettings {
+                    envelope_2: Adsr {
+                        attack: params.env2_attack.value(),
+                        decay: params.env2_decay.value(),
+                        sustain: params.env2_sustain.read(),
+                        release: params.env2_release.value(),
+                    },
+                    envelope_3: Adsr {
+                        attack: params.env3_attack.value(),
+                        decay: params.env3_decay.value(),
+                        sustain: params.env3_sustain.read(),
+                        release: params.env3_release.value(),
+                    },
+                    lfos: lfos.map(|(rate, depth, phase, shape)| LfoSettings {
+                        rate,
+                        depth: depth.read(),
+                        // The parameter is in degrees, the LFO in cycles.
+                        phase: phase.read() / 360.0,
+                        shape,
+                    }),
+                    macros: [&params.macro_1, &params.macro_2, &params.macro_3, &params.macro_4].map(|m| m.read()),
                 },
             };
             let [left, right] = state.tick(at, &sources, &shaping, ends);
@@ -986,6 +1303,7 @@ mod tests {
 
     use super::*;
     use crate::factory_tables::factory_tables;
+    use crate::modulation::{Source, SOURCES};
     use crate::synth::{Noise, SOURCE_GAIN, VOICE_GAIN};
     use crate::wav::make::{mono, wav, Store};
     use crate::test_support::{
@@ -1267,6 +1585,30 @@ mod tests {
             (510, "Amp Decay", 0.001, 10.0, 0.2, ParamUnit::Seconds),
             (520, "Amp Sustain", 0.0, 1.0, 1.0, ParamUnit::None),
             (530, "Amp Release", 0.001, 10.0, 0.02, ParamUnit::Seconds),
+            (540, "Env 2 Attack", 0.001, 10.0, 0.005, ParamUnit::Seconds),
+            (550, "Env 2 Decay", 0.001, 10.0, 0.2, ParamUnit::Seconds),
+            (560, "Env 2 Sustain", 0.0, 1.0, 1.0, ParamUnit::None),
+            (570, "Env 2 Release", 0.001, 10.0, 0.02, ParamUnit::Seconds),
+            (580, "Env 3 Attack", 0.001, 10.0, 0.005, ParamUnit::Seconds),
+            (590, "Env 3 Decay", 0.001, 10.0, 0.2, ParamUnit::Seconds),
+            (600, "Env 3 Sustain", 0.0, 1.0, 1.0, ParamUnit::None),
+            (610, "Env 3 Release", 0.001, 10.0, 0.02, ParamUnit::Seconds),
+            (620, "LFO 1 Rate", 0.01, 50.0, 1.0, ParamUnit::Hz),
+            (621, "LFO 1 Depth", 0.0, 1.0, 1.0, ParamUnit::None),
+            (622, "LFO 1 Phase", 0.0, 360.0, 0.0, ParamUnit::Degrees),
+            (623, "LFO 1 Shape", 0.0, 5.0, 0.0, ParamUnit::None),
+            (630, "LFO 2 Rate", 0.01, 50.0, 1.0, ParamUnit::Hz),
+            (631, "LFO 2 Depth", 0.0, 1.0, 1.0, ParamUnit::None),
+            (632, "LFO 2 Phase", 0.0, 360.0, 0.0, ParamUnit::Degrees),
+            (633, "LFO 2 Shape", 0.0, 5.0, 0.0, ParamUnit::None),
+            (640, "LFO 3 Rate", 0.01, 50.0, 1.0, ParamUnit::Hz),
+            (641, "LFO 3 Depth", 0.0, 1.0, 1.0, ParamUnit::None),
+            (642, "LFO 3 Phase", 0.0, 360.0, 0.0, ParamUnit::Degrees),
+            (643, "LFO 3 Shape", 0.0, 5.0, 0.0, ParamUnit::None),
+            (700, "Macro 1", 0.0, 1.0, 0.0, ParamUnit::None),
+            (701, "Macro 2", 0.0, 1.0, 0.0, ParamUnit::None),
+            (702, "Macro 3", 0.0, 1.0, 0.0, ParamUnit::None),
+            (703, "Macro 4", 0.0, 1.0, 0.0, ParamUnit::None),
             (1010, "Voice Mode", 0.0, 2.0, 0.0, ParamUnit::None),
             (1000, "Level", 0.0, 1.0, 0.8, ParamUnit::None),
         ];
@@ -1372,6 +1714,20 @@ mod tests {
         }
     }
 
+    /// A later shape goes at the end, so every saved choice keeps its
+    /// meaning.
+    #[test]
+    fn the_lfo_shapes_keep_their_names_and_order() {
+        let params = StratumParams::default();
+        let names = ["Sine", "Triangle", "Saw Up", "Saw Down", "Square", "Sample and Hold"];
+        for id in [623, 633, 643] {
+            for (value, name) in (0..6u8).map(f64::from).zip(names) {
+                assert_eq!(params.format_value(id, value).as_deref(), Some(name), "param {id}");
+                assert_eq!(params.parse_value(id, name), Some(value), "param {id}");
+            }
+        }
+    }
+
     /// A later mode goes at the end, so every saved choice keeps its
     /// meaning.
     #[test]
@@ -1437,6 +1793,30 @@ mod tests {
                 (510, "env1.decay"),
                 (520, "env1.sustain"),
                 (530, "env1.release"),
+            (540, "env2.attack"),
+            (550, "env2.decay"),
+            (560, "env2.sustain"),
+            (570, "env2.release"),
+            (580, "env3.attack"),
+            (590, "env3.decay"),
+            (600, "env3.sustain"),
+            (610, "env3.release"),
+            (620, "lfo1.rate"),
+            (621, "lfo1.depth"),
+            (622, "lfo1.phase"),
+            (623, "lfo1.shape"),
+            (630, "lfo2.rate"),
+            (631, "lfo2.depth"),
+            (632, "lfo2.phase"),
+            (633, "lfo2.shape"),
+            (640, "lfo3.rate"),
+            (641, "lfo3.depth"),
+            (642, "lfo3.phase"),
+            (643, "lfo3.shape"),
+            (700, "macro1.value"),
+            (701, "macro2.value"),
+            (702, "macro3.value"),
+            (703, "macro4.value"),
                 (1010, "voice.mode"),
             ]
         );
@@ -1507,6 +1887,30 @@ mod tests {
             (510, 0.5),
             (520, 0.6),
             (530, 1.5),
+            (540, 0.03),
+            (550, 0.8),
+            (560, 0.4),
+            (570, 2.5),
+            (580, 1.2),
+            (590, 0.01),
+            (600, 0.9),
+            (610, 0.004),
+            (620, 0.25),
+            (621, 0.6),
+            (622, 90.0),
+            (623, 2.0),
+            (630, 6.5),
+            (631, 0.1),
+            (632, 270.0),
+            (633, 5.0),
+            (640, 33.0),
+            (641, 0.0),
+            (642, 45.0),
+            (643, 4.0),
+            (700, 0.2),
+            (701, 0.4),
+            (702, 0.6),
+            (703, 1.0),
             (1010, 2.0),
             (1000, 0.3),
         ];
@@ -4363,6 +4767,255 @@ mod tests {
         assert_eq!(played.ends.len(), 5);
     }
 
+    // ── Modulation sources ─────────────────────────────────────────
+
+    /// Every modulation parameter away from its default.
+    fn modulation_moved(params: &StratumParams) {
+        for (attack, decay, sustain, release) in [
+            (&params.env2_attack, &params.env2_decay, &params.env2_sustain, &params.env2_release),
+            (&params.env3_attack, &params.env3_decay, &params.env3_sustain, &params.env3_release),
+        ] {
+            attack.set_value(0.3);
+            decay.set_value(0.05);
+            sustain.set_value(0.4);
+            release.set_value(2.0);
+        }
+        for (rate, depth, phase, shape, which) in [
+            (&params.lfo1_rate, &params.lfo1_depth, &params.lfo1_phase, &params.lfo1_shape, LfoShape::Square),
+            (&params.lfo2_rate, &params.lfo2_depth, &params.lfo2_phase, &params.lfo2_shape, LfoShape::SampleAndHold),
+            (&params.lfo3_rate, &params.lfo3_depth, &params.lfo3_phase, &params.lfo3_shape, LfoShape::Triangle),
+        ] {
+            rate.set_value(17.0);
+            depth.set_value(0.5);
+            phase.set_value(200.0);
+            shape.set_value(which);
+        }
+        let macros = [&params.macro_1, &params.macro_2, &params.macro_3, &params.macro_4];
+        for (macro_, value) in macros.into_iter().zip([0.2, 0.4, 0.6, 0.8]) {
+            macro_.set_value(value);
+        }
+    }
+
+    /// The modulation sources are routed nowhere yet. Whatever they are set
+    /// to and wherever the mod wheel and aftertouch are, every source, in
+    /// unison, through both filters, in Poly and in Legato, plays to the bit
+    /// as with every modulation parameter at its default. With the tests
+    /// above, which pin the sound, every earlier sound, and every preset's,
+    /// stays as it was.
+    #[test]
+    fn the_modulation_sources_change_nothing_yet() {
+        let notes = [
+            NoteEvent::on(100, 1, 45, 1.0),
+            NoteEvent::on(3_000, 2, 76, 0.6),
+            NoteEvent::off(7_000, 1, 45, 0.0),
+            NoteEvent::off(9_000, 2, 76, 0.0),
+        ];
+        let controls = [
+            (0, MidiMessage::control_change(0, 1, 90)),
+            (2_000, MidiMessage::channel_pressure(0, 127)),
+            (5_000, MidiMessage::control_change(0, 1, 3)),
+            (8_000, MidiMessage::control_change(0, 121, 0)),
+        ];
+        for mode in [VoiceMode::Poly, VoiceMode::Legato] {
+            for block in [64, 512] {
+                let patch = || {
+                    let params = every_source(TableChoice::VowelWalk, 0.6);
+                    params.osc_a_unison.set_value(3);
+                    params.osc_b_warp_mode.set_value(WarpMode::Fm);
+                    params.osc_b_warp_amount.set_value(0.4);
+                    params.filt2_on.set_value(true);
+                    params.filt2_cutoff.set_value(3_000.0);
+                    params.voice_mode.set_value(mode);
+                    params
+                };
+                let plain = render(&patch(), SR, block, &notes, &[], 16_000);
+                assert!(peak(&plain.out) > 0.0);
+                let moved = patch();
+                modulation_moved(&moved);
+                let played = render_changing(&moved, SR, block, &notes, &controls, 16_000, |at| {
+                    // A macro and an LFO moved as it plays.
+                    moved.macro_1.set_value(if at % 1_024 == 0 { 1.0 } else { 0.0 });
+                    moved.lfo1_shape.set_index(u32::try_from(at / block % 6).expect("a shape"));
+                });
+                assert!(played.out == plain.out, "{mode:?}, blocks of {block}: the sound changed");
+                assert!(played.ends == plain.ends, "{mode:?}, blocks of {block}: the ends moved");
+            }
+        }
+    }
+
+    /// A project saved before the modulation sources holds none of their
+    /// parameters. It loads with them all at their defaults.
+    #[test]
+    fn a_project_saved_before_the_modulation_sources_loads_them_at_their_defaults() {
+        let saved: [(u32, f64); 4] = [(100, 9.0), (500, 0.05), (530, 1.5), (1000, 0.3)];
+        // AURA's oldest state format: how many, then each ID and value.
+        let mut state = 4u32.to_le_bytes().to_vec();
+        for (id, value) in saved {
+            state.extend(id.to_le_bytes());
+            state.extend(value.to_le_bytes());
+        }
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &state));
+        let fresh = StratumParams::default();
+        let ids = (540..=610).step_by(10).chain(620..=623).chain(630..=633).chain(640..=643).chain(700..=703);
+        for id in ids {
+            assert!(fresh.get_plain(id).is_some(), "param {id}");
+            assert_eq!(loaded.get_plain(id), fresh.get_plain(id), "param {id}");
+        }
+        for (id, value) in saved {
+            assert_eq!(loaded.get_plain(id), Some(value), "param {id}");
+        }
+    }
+
+    /// The synth after `params` plays `notes` and `midi` for `frames`
+    /// samples at [`SR`], in blocks of 64, the way a host would.
+    #[allow(clippy::cast_possible_truncation)]
+    fn played_for(params: &StratumParams, notes: &[NoteEvent], midi: &[(u32, MidiMessage)], frames: usize) -> Synth {
+        const BLOCK: usize = 64;
+        params.set_sample_rate(SR);
+        params.snap_smoothers();
+        let mut state = Stratum::init(params, SR);
+        Stratum::reset(&mut state, params, &AudioConfig::new(SR, BLOCK).with_channels(0, 2));
+        let mut all_notes = NoteBuffer::new();
+        for &ev in notes {
+            all_notes.push(ev);
+        }
+        let mut all_midi = UmpBuffer::new();
+        for &(at, msg) in midi {
+            all_midi.push(at, Ump::from_midi1(msg));
+        }
+        for start in (0..frames).step_by(BLOCK) {
+            let len = BLOCK.min(frames - start);
+            let (from, to) = (start as u32, (start + len) as u32);
+            let (notes, midi) = (all_notes.slice_rebased(from, to), all_midi.slice_rebased(from, to));
+            process_block(&mut state, params, SR, &notes, &midi, len);
+        }
+        state
+    }
+
+    /// Every sounding voice's modulation sources, by voice.
+    fn sources_sounding(state: &Synth) -> Vec<[f32; SOURCES]> {
+        (0..MAX_VOICES).filter_map(|voice| state.source_values(voice)).collect()
+    }
+
+    /// Each note has its own velocity, key and random value; the envelopes
+    /// follow their settings; the macros are where they are set.
+    #[test]
+    fn each_note_has_its_own_sources() {
+        let params = full_level();
+        params.env2_attack.set_value(0.01);
+        params.env2_decay.set_value(0.01);
+        params.env2_sustain.set_value(0.5);
+        params.macro_2.set_value(0.25);
+        let notes = [NoteEvent::on(0, 1, 72, 0.5), NoteEvent::on(0, 2, 48, 1.0)];
+        let state = played_for(&params, &notes, &[], 4_800);
+        let mut voices = sources_sounding(&state);
+        assert_eq!(voices.len(), 2);
+        voices.sort_by(|a, b| a[Source::Velocity as usize].total_cmp(&b[Source::Velocity as usize]));
+        let [high, low] = [voices[0], voices[1]];
+        assert_eq!((high[Source::Velocity as usize], high[Source::Key as usize]), (0.5, 0.2));
+        assert_eq!((low[Source::Velocity as usize], low[Source::Key as usize]), (1.0, -0.2));
+        for voice in [high, low] {
+            assert_eq!(voice[Source::Env1 as usize], 1.0, "the amp envelope holds its sustain");
+            assert!((voice[Source::Env2 as usize] - 0.5).abs() < 1e-6, "ENV 2 holds its sustain");
+            assert_eq!(voice[Source::Env3 as usize], 1.0, "ENV 3 holds its sustain");
+            assert_eq!(voice[Source::Macro2 as usize], 0.25);
+            assert_eq!(voice[Source::Macro1 as usize], 0.0);
+            assert!((-1.0..1.0).contains(&voice[Source::Random as usize]));
+        }
+        assert_ne!(high[Source::Random as usize], low[Source::Random as usize], "two notes drew one random value");
+
+        // The same notes draw the same random values every time.
+        let again = played_for(&params, &notes, &[], 4_800);
+        let mut randoms: Vec<f32> = sources_sounding(&again).iter().map(|v| v[Source::Random as usize]).collect();
+        let mut before: Vec<f32> = voices.iter().map(|v| v[Source::Random as usize]).collect();
+        randoms.sort_by(f32::total_cmp);
+        before.sort_by(f32::total_cmp);
+        assert_eq!(randoms, before);
+    }
+
+    /// Let go, ENV 2 and ENV 3 each take their own release.
+    #[test]
+    fn env_2_and_env_3_release_on_their_own() {
+        let params = full_level();
+        params.amp_release.set_value(1.0);
+        params.env2_sustain.set_value(0.5);
+        params.env2_release.set_value(1.0);
+        let notes = [NoteEvent::on(0, 1, 60, 1.0), NoteEvent::off(24_000, 1, 60, 0.0)];
+        let state = played_for(&params, &notes, &[], 26_400);
+        let voices = sources_sounding(&state);
+        assert_eq!(voices.len(), 1, "the amp envelope's release goes on");
+        // 2,400 samples into a 1 s release from 0.5.
+        let env_2 = voices[0][Source::Env2 as usize];
+        assert!((env_2 - 0.475).abs() < 1e-3, "ENV 2: {env_2}");
+        assert_eq!(voices[0][Source::Env3 as usize], 0.0, "ENV 3's 20 ms release is over");
+    }
+
+    /// The LFOs run at their rates, with their shapes, depths and phases,
+    /// the same in every voice.
+    #[test]
+    fn the_lfos_run_in_every_voice() {
+        let params = full_level();
+        params.lfo1_rate.set_value(40.0);
+        params.lfo1_shape.set_value(LfoShape::SawUp);
+        params.lfo3_shape.set_value(LfoShape::Square);
+        params.lfo3_depth.set_value(0.5);
+        params.lfo3_phase.set_value(180.0);
+        let state = played_for(&params, &chord([50, 62]), &[], 1_000);
+        let voices = sources_sounding(&state);
+        assert_eq!(voices.len(), 2);
+        // The values at the last sample played, the 1,000th: 999/1,200 of a
+        // cycle into LFO 1's 40 Hz, and 999/48,000 into LFO 2's 1 Hz sine.
+        let lfo_2 = (std::f32::consts::TAU * 999.0 / 48_000.0).sin();
+        for voice in &voices {
+            assert!((voice[Source::Lfo1 as usize] - (2.0 * 999.0 / 1_200.0 - 1.0)).abs() < 1e-4);
+            assert!((voice[Source::Lfo2 as usize] - lfo_2).abs() < 1e-4);
+            assert_eq!(voice[Source::Lfo3 as usize], -0.5, "half a cycle on, the square is low");
+        }
+        assert_eq!(voices[0][Source::Lfo1 as usize..=Source::Lfo3 as usize], voices[1][3..6]);
+    }
+
+    /// The mod wheel and aftertouch glide to where the MIDI puts them, in
+    /// every voice, and Reset All Controllers sets them back to 0.
+    #[test]
+    fn the_mod_wheel_and_aftertouch_follow_the_midi() {
+        let params = full_level();
+        let notes = chord([60]);
+        let midi = [(0, MidiMessage::control_change(0, 1, 127)), (100, MidiMessage::channel_pressure(0, 127))];
+        let voices = sources_sounding(&played_for(&params, &notes, &midi, 1_000));
+        assert_eq!((voices[0][Source::Wheel as usize], voices[0][Source::Aftertouch as usize]), (1.0, 1.0));
+        let midi = [midi[0], midi[1], (1_000, MidiMessage::control_change(0, 121, 0))];
+        let voices = sources_sounding(&played_for(&params, &notes, &midi, 2_000));
+        assert_eq!((voices[0][Source::Wheel as usize], voices[0][Source::Aftertouch as usize]), (0.0, 0.0));
+    }
+
+    /// In Legato, a note played while another is held keeps the envelopes
+    /// running and its random value, and takes the new key. In Mono it
+    /// starts the envelopes again and draws a new random value.
+    #[test]
+    fn legato_carries_the_note_sources_on_and_mono_starts_them_again() {
+        let notes = [NoteEvent::on(0, 1, 60, 1.0), NoteEvent::on(24_000, 2, 72, 0.5)];
+        let at = |mode: VoiceMode, frames: usize| {
+            let params = in_mode(mode);
+            params.env2_attack.set_value(1.0);
+            let voices = sources_sounding(&played_for(&params, &notes, &[], frames));
+            assert_eq!(voices.len(), 1, "{mode:?}: one voice sounds");
+            voices[0]
+        };
+        for mode in [VoiceMode::Mono, VoiceMode::Legato] {
+            let first = at(mode, 24_000);
+            let second = at(mode, 26_400);
+            let legato = mode == VoiceMode::Legato;
+            assert_eq!(second[Source::Key as usize], 0.2, "{mode:?}: the key follows the note");
+            assert_eq!(second[Source::Random as usize] == first[Source::Random as usize], legato, "{mode:?}");
+            // Half way up ENV 2's 1 s attack at the second note, and 50 ms
+            // further on: 0.55 if it ran on, 0.05 if it started again.
+            let env_2 = second[Source::Env2 as usize];
+            let want = if legato { 0.55 } else { 0.05 };
+            assert!((env_2 - want).abs() < 1e-3, "{mode:?}: ENV 2 at {env_2}, not {want}");
+        }
+    }
+
     // ── Real-time safety ───────────────────────────────────────────
 
     /// Neither `process` (starting, stealing, releasing and choking notes,
@@ -4405,6 +5058,16 @@ mod tests {
                 _ => MidiMessage::note_off(0, 90, 0),
             };
             ctx.ump.push(500, Ump::from_midi1(last));
+            // The mod wheel and aftertouch moving, and now and then reset.
+            ctx.ump.push(100, Ump::from_midi1(MidiMessage::control_change(0, 1, i * 5)));
+            ctx.ump.push(200, Ump::from_midi1(MidiMessage::channel_pressure(0, 127 - i * 5)));
+            if i % 5 == 0 {
+                ctx.ump.push(300, Ump::from_midi1(MidiMessage::control_change(0, 121, 0)));
+            }
+            // Every LFO shape in turn on each LFO.
+            params.lfo1_shape.set_index(u32::from(i) % 6);
+            params.lfo2_shape.set_index(u32::from(i + 2) % 6);
+            params.lfo3_shape.set_index(u32::from(i + 4) % 6);
             params.osc_a_table.set_index(u32::from(i) % 16);
             params.osc_b_table.set_index(u32::from(i + 5) % 16);
             params.filt1_type.set_index(u32::from(i) % 4);
@@ -4464,6 +5127,27 @@ mod tests {
                 &params.amp_decay,
                 &params.amp_sustain,
                 &params.amp_release,
+                &params.env2_attack,
+                &params.env2_decay,
+                &params.env2_sustain,
+                &params.env2_release,
+                &params.env3_attack,
+                &params.env3_decay,
+                &params.env3_sustain,
+                &params.env3_release,
+                &params.lfo1_rate,
+                &params.lfo1_depth,
+                &params.lfo1_phase,
+                &params.lfo2_rate,
+                &params.lfo2_depth,
+                &params.lfo2_phase,
+                &params.lfo3_rate,
+                &params.lfo3_depth,
+                &params.lfo3_phase,
+                &params.macro_1,
+                &params.macro_2,
+                &params.macro_3,
+                &params.macro_4,
                 &params.level,
             ] {
                 param.set_value(if i % 2 == 0 { 0.2 } else { 0.9 });
