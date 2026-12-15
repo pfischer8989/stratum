@@ -1,8 +1,8 @@
 //! The modulation sources: three envelopes, three LFOs, a random value for
 //! each note, the note's velocity and key, the mod wheel, aftertouch and four
-//! macros. For now they are sources only, routed nowhere: they run, and the
-//! tests read them, but nothing in the sound reads them, so every sound is
-//! unchanged to the bit. The mod matrix routes them later.
+//! macros. The mod matrix (`crate::mod_matrix`) routes them; with every
+//! slot empty nothing in the sound reads them, so every sound is unchanged
+//! to the bit.
 //!
 //! Each source gives a value in a fixed range. Unipolar sources run from 0 to
 //! 1: the envelopes, velocity, the mod wheel, aftertouch and the macros.
@@ -334,8 +334,9 @@ impl NoteSources {
     }
 }
 
-/// A modulation source. The mod matrix will list them; until it does, this
-/// order is not saved anywhere and may change.
+/// A modulation source. The mod matrix's Source parameters list them in
+/// this order, after None (`crate::mod_matrix::ModSource`), and saved
+/// projects depend on it: new ones go at the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Env1,
@@ -377,6 +378,13 @@ impl Source {
         Self::Macro3,
         Self::Macro4,
     ];
+
+    /// Whether each note has its own: ENV 1, ENV 2, ENV 3, Random, Velocity
+    /// and Key. The rest every voice shares.
+    #[must_use]
+    pub fn is_per_voice(self) -> bool {
+        matches!(self, Self::Env1 | Self::Env2 | Self::Env3 | Self::Random | Self::Velocity | Self::Key)
+    }
 
     /// Whether it runs from -1 to 1, rather than from 0 to 1.
     #[must_use]

@@ -114,6 +114,14 @@ fn prewarp(cutoff: f32, sample_rate: f32) -> f32 {
     (PI * cutoff / sample_rate).tan()
 }
 
+/// Filter 1's damping, 1 / Q, for a `resonance` from 0 to 1. Out of range is
+/// kept within it, and NaN is none.
+fn damping(resonance: f32) -> f32 {
+    // `max` and `min`, not `clamp`, which would let a NaN through.
+    let resonance = resonance.max(0.0).min(1.0);
+    1.0 / (MIN_Q * (MAX_Q / MIN_Q).powf(resonance))
+}
+
 /// A filter's drive: none, or a soft saturation.
 #[derive(Clone, Copy, Debug)]
 struct Drive {
@@ -157,12 +165,14 @@ impl Coefficients {
     #[must_use]
     pub fn new(settings: &FilterSettings, sample_rate: f32) -> Self {
         let g = prewarp(settings.cutoff, sample_rate);
-        // `max` and `min`, not `clamp`, which would let a NaN through.
-        let resonance = settings.resonance.max(0.0).min(1.0);
-        let k = 1.0 / (MIN_Q * (MAX_Q / MIN_Q).powf(resonance));
+        Self::from_parts(g, damping(settings.resonance), Drive::new(settings.drive))
+    }
+
+    /// From the bent cutoff `g`, the damping `k` and the drive.
+    fn from_parts(g: f32, k: f32, drive: Drive) -> Self {
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
-        Self { k, a1, a2, a3: g * a2, drive: Drive::new(settings.drive) }
+        Self { k, a1, a2, a3: g * a2, drive }
     }
 
     /// `x` after the drive: see [`Drive::saturate`].
@@ -214,10 +224,77 @@ impl LadderCoefficients {
     #[must_use]
     pub fn new(settings: &Filter2Settings, sample_rate: f32) -> Self {
         let g = prewarp(settings.cutoff, sample_rate);
+        Self::from_parts(g, settings.resonance, Drive::new(settings.drive))
+    }
+
+    /// From the bent cutoff `g`, the resonance and the drive.
+    fn from_parts(g: f32, resonance: f32, drive: Drive) -> Self {
         let g = g / (1.0 + g);
         // `max` and `min`, not `clamp`, which would let a NaN through.
-        let k = settings.resonance.max(0.0).min(1.0) * MAX_FEEDBACK;
-        Self { g, k, gain: 1.0 / (1.0 + k * g * g * g * g), drive: Drive::new(settings.drive) }
+        let k = resonance.max(0.0).min(1.0) * MAX_FEEDBACK;
+        Self { g, k, gain: 1.0 / (1.0 + k * g * g * g * g), drive }
+    }
+}
+
+/// One part of a voice's coefficients, last worked out, and the settings
+/// and sample rate it was worked out for, as their bits, so a NaN matches
+/// itself; none before the first.
+#[derive(Clone, Copy, Debug)]
+struct Part<T> {
+    key: Option<[u32; 2]>,
+    value: Option<T>,
+}
+
+impl<T> Default for Part<T> {
+    fn default() -> Self {
+        Self { key: None, value: None }
+    }
+}
+
+impl<T: Copy> Part<T> {
+    /// What `work_out()` gives for `key`.
+    fn get(&mut self, key: [f32; 2], work_out: impl FnOnce() -> T) -> T {
+        let key = key.map(f32::to_bits);
+        match self.value {
+            Some(value) if self.key == Some(key) => value,
+            _ => {
+                let value = work_out();
+                *self = Self { key: Some(key), value: Some(value) };
+                value
+            }
+        }
+    }
+}
+
+/// Both filters' coefficients for one voice whose settings the mod matrix
+/// moves (`crate::mod_matrix`), worked out part by part: the cutoff's
+/// tangent, filter 1's damping and each drive's saturation each again only
+/// when what it comes from changes. A voice whose cutoff alone moves works
+/// out only the tangent each sample. The same as [`Coefficients::new`] and
+/// [`LadderCoefficients::new`] give, to the bit.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VoiceCoefficients {
+    bend: Part<f32>,
+    damping: Part<f32>,
+    drive: Part<Drive>,
+    ladder_bend: Part<f32>,
+    ladder_drive: Part<Drive>,
+}
+
+impl VoiceCoefficients {
+    /// Filter 1's, for `settings` at `sample_rate`.
+    pub fn filter(&mut self, settings: &FilterSettings, sample_rate: f32) -> Coefficients {
+        let g = self.bend.get([settings.cutoff, sample_rate], || prewarp(settings.cutoff, sample_rate));
+        let k = self.damping.get([settings.resonance, 0.0], || damping(settings.resonance));
+        let drive = self.drive.get([settings.drive, 0.0], || Drive::new(settings.drive));
+        Coefficients::from_parts(g, k, drive)
+    }
+
+    /// Filter 2's, for `settings` at `sample_rate`.
+    pub fn ladder(&mut self, settings: &Filter2Settings, sample_rate: f32) -> LadderCoefficients {
+        let g = self.ladder_bend.get([settings.cutoff, sample_rate], || prewarp(settings.cutoff, sample_rate));
+        let drive = self.ladder_drive.get([settings.drive, 0.0], || Drive::new(settings.drive));
+        LadderCoefficients::from_parts(g, settings.resonance, drive)
     }
 }
 
@@ -580,5 +657,24 @@ mod tests {
         let names: Vec<_> = (0..FilterType::variant_count()).map(|i| FilterType::from_index(i).name()).collect();
         assert_eq!(names, ["Low Pass", "High Pass", "Band Pass", "Notch"]);
         assert_eq!(FilterType::Notch.to_index(), 3);
+    }
+
+    /// A voice's coefficients, worked out part by part, are what `new`
+    /// gives, to the bit, as each part changes and holds still.
+    #[test]
+    fn voice_coefficients_are_the_shared_ones() {
+        let mut voice = VoiceCoefficients::default();
+        for sample_rate in SAMPLE_RATES {
+            for (cutoff, resonance, drive) in
+                [(1_000.0, 0.3, 0.0), (1_000.0, 0.3, 0.0), (55.5, 0.3, 0.7), (55.5, 1.0, 0.7), (f32::NAN, -1.0, 2.0)]
+            {
+                let one = FilterSettings { response: 0, cutoff, resonance, drive };
+                let two = Filter2Settings { on: true, routing: 0, cutoff, resonance, drive };
+                let shared = format!("{:?}", Coefficients::new(&one, sample_rate));
+                assert_eq!(format!("{:?}", voice.filter(&one, sample_rate)), shared);
+                let shared = format!("{:?}", LadderCoefficients::new(&two, sample_rate));
+                assert_eq!(format!("{:?}", voice.ladder(&two, sample_rate)), shared);
+            }
+        }
     }
 }

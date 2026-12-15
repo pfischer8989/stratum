@@ -33,6 +33,13 @@
 //! off or to the other routing under a sounding note crossfades, as filter
 //! 1's type does.
 //!
+//! The mod matrix (`crate::mod_matrix`) moves what each voice plays with:
+//! each voice follows its own offsets, and plays with its own copy of the
+//! settings every voice shares, moved by them, with filter coefficients and
+//! warps worked out for it alone. A voice the matrix moves nothing in plays
+//! with the shared settings, exactly as before there was a matrix. The LFOs'
+//! rates and depths are shared, so they are moved once, for every voice.
+//!
 //! AURA's [`NoteVoiceTable`] keeps which note owns which voice and reports
 //! `NOTE_END`; [`Synth`] picks the voice to steal when all are taken; a
 //! [`Tone`] per slot makes the sound. Everything is sized in [`Synth::new`],
@@ -46,10 +53,12 @@ use aura::prelude::*;
 use crate::envelope::{self, Adsr, Envelope};
 use crate::factory_tables::factory_tables;
 use crate::filter::{
-    limit, Coefficients, Filter2Settings, FilterSettings, Ladder, LadderCoefficients, Svf, RESPONSES,
+    limit, Coefficients, Filter2Settings, FilterSettings, Ladder, LadderCoefficients, Svf, VoiceCoefficients,
+    RESPONSES,
 };
 use crate::grain_view::{GrainPicture, GrainView};
 use crate::granular::{Feed, GrainCloud, GrainSettings, Source};
+use crate::mod_matrix::{self, ModDestination, Offsets, Routes, DESTINATIONS, MOD_GLIDE_SECONDS, TARGETS};
 use crate::modulation::{self, ModSettings, NoteSources, Shared, SOURCES};
 use crate::oscillator::{Oscillator, Place};
 use crate::sample::{Sample, SampleBank, SLOTS};
@@ -173,15 +182,134 @@ pub struct Sources {
 }
 
 /// How every voice's mix is shaped: by filter 1 and filter 2, then the amp
-/// envelope; and what the modulation sources (`crate::modulation`) are set
-/// to, which shape nothing yet.
+/// envelope; what the modulation sources (`crate::modulation`) are set to;
+/// and what the mod matrix routes them to (`crate::mod_matrix`).
 #[derive(Clone, Copy)]
 pub struct Shaping {
     pub filter: FilterSettings,
     pub filter_2: Filter2Settings,
     pub envelope: Adsr,
     pub modulation: ModSettings,
+    pub routes: Routes,
 }
+
+/// What one voice plays with: the settings every voice shares, or a copy of
+/// them that the mod matrix moved in that voice.
+#[derive(Clone, Copy)]
+struct VoiceSettings {
+    sources: Sources,
+    filter: FilterSettings,
+    filter_2: Filter2Settings,
+    envelope: Adsr,
+    envelope_2: Adsr,
+    envelope_3: Adsr,
+}
+
+impl VoiceSettings {
+    /// The value `destination` moves, in the engine's units; `None` for
+    /// None, and for the destinations every voice shares, the LFOs' rates
+    /// and depths.
+    fn field(&mut self, destination: ModDestination) -> Option<&mut f32> {
+        use ModDestination as D;
+        Some(match destination {
+            D::OscAPosition => &mut self.sources.osc_a.position,
+            D::OscAWarpAmount => &mut self.sources.osc_a.warp_amount,
+            D::OscALevel => &mut self.sources.osc_a.level,
+            D::OscBPosition => &mut self.sources.osc_b.position,
+            D::OscBWarpAmount => &mut self.sources.osc_b.warp_amount,
+            D::OscBLevel => &mut self.sources.osc_b.level,
+            D::GrainASize => &mut self.sources.osc_a.grains.size,
+            D::GrainADensity => &mut self.sources.osc_a.grains.density,
+            D::GrainAPosition => &mut self.sources.osc_a.grains.position,
+            D::GrainASpray => &mut self.sources.osc_a.grains.spray,
+            D::GrainAFrameSpray => &mut self.sources.osc_a.grains.frame_spray,
+            D::GrainAPitch => &mut self.sources.osc_a.grains.transpose,
+            D::GrainAScatter => &mut self.sources.osc_a.grains.scatter,
+            D::GrainBSize => &mut self.sources.osc_b.grains.size,
+            D::GrainBDensity => &mut self.sources.osc_b.grains.density,
+            D::GrainBPosition => &mut self.sources.osc_b.grains.position,
+            D::GrainBSpray => &mut self.sources.osc_b.grains.spray,
+            D::GrainBFrameSpray => &mut self.sources.osc_b.grains.frame_spray,
+            D::GrainBPitch => &mut self.sources.osc_b.grains.transpose,
+            D::GrainBScatter => &mut self.sources.osc_b.grains.scatter,
+            D::Filter1Cutoff => &mut self.filter.cutoff,
+            D::Filter1Resonance => &mut self.filter.resonance,
+            D::Filter1Drive => &mut self.filter.drive,
+            D::Filter2Cutoff => &mut self.filter_2.cutoff,
+            D::Filter2Resonance => &mut self.filter_2.resonance,
+            D::Filter2Drive => &mut self.filter_2.drive,
+            D::SubLevel => &mut self.sources.sub,
+            D::NoiseLevel => &mut self.sources.noise,
+            D::AmpAttack => &mut self.envelope.attack,
+            D::AmpDecay => &mut self.envelope.decay,
+            D::AmpSustain => &mut self.envelope.sustain,
+            D::AmpRelease => &mut self.envelope.release,
+            D::Env2Attack => &mut self.envelope_2.attack,
+            D::Env2Decay => &mut self.envelope_2.decay,
+            D::Env2Sustain => &mut self.envelope_2.sustain,
+            D::Env2Release => &mut self.envelope_2.release,
+            D::Env3Attack => &mut self.envelope_3.attack,
+            D::Env3Decay => &mut self.envelope_3.decay,
+            D::Env3Sustain => &mut self.envelope_3.sustain,
+            D::Env3Release => &mut self.envelope_3.release,
+            D::None
+            | D::Lfo1Rate
+            | D::Lfo1Depth
+            | D::Lfo2Rate
+            | D::Lfo2Depth
+            | D::Lfo3Rate
+            | D::Lfo3Depth => return None,
+        })
+    }
+
+    /// The value `destination` moves, as for [`Self::field`].
+    fn get(&self, destination: ModDestination) -> Option<f32> {
+        let mut copy = *self;
+        copy.field(destination).map(|value| *value)
+    }
+
+    /// These settings, each destination `offsets` moves moved by its offset,
+    /// `normalized` being where each lies along its range before.
+    fn moved(&self, offsets: &Offsets, normalized: &[f32; DESTINATIONS]) -> Self {
+        let mut moved = *self;
+        for d in mod_matrix::each(offsets.live()) {
+            if let Some(value) = moved.field(ModDestination::at(d)) {
+                *value = mod_matrix::moved(*value, normalized[d], offsets.get(d), TARGETS[d].taper);
+            }
+        }
+        moved
+    }
+}
+
+/// `modulation`'s LFO rates and depths, each moved by its offset in the
+/// shared `offsets`.
+fn move_lfos(modulation: &mut ModSettings, offsets: &Offsets) {
+    use ModDestination as D;
+    for d in mod_matrix::each(offsets.live()) {
+        let [lfo_1, lfo_2, lfo_3] = &mut modulation.lfos;
+        let value = match ModDestination::at(d) {
+            D::Lfo1Rate => &mut lfo_1.rate,
+            D::Lfo1Depth => &mut lfo_1.depth,
+            D::Lfo2Rate => &mut lfo_2.rate,
+            D::Lfo2Depth => &mut lfo_2.depth,
+            D::Lfo3Rate => &mut lfo_3.rate,
+            D::Lfo3Depth => &mut lfo_3.depth,
+            _ => continue,
+        };
+        let taper = TARGETS[d].taper;
+        *value = mod_matrix::moved(*value, taper.normalize(*value), offsets.get(d), taper);
+    }
+}
+
+/// The destinations, by bit, that each slot's position, warp amount, filter
+/// 1 and filter 2 are moved by: each worked out again for a voice only while
+/// one of its own is moved.
+const POSITION: [u128; SLOTS] = [ModDestination::OscAPosition.bit(), ModDestination::OscBPosition.bit()];
+const WARP_AMOUNT: [u128; SLOTS] = [ModDestination::OscAWarpAmount.bit(), ModDestination::OscBWarpAmount.bit()];
+const FILTER_1: u128 =
+    ModDestination::Filter1Cutoff.bit() | ModDestination::Filter1Resonance.bit() | ModDestination::Filter1Drive.bit();
+const FILTER_2: u128 =
+    ModDestination::Filter2Cutoff.bit() | ModDestination::Filter2Resonance.bit() | ModDestination::Filter2Drive.bit();
 
 impl Sources {
     /// Each source's gain in a voice: its own level times [`SOURCE_GAIN`],
@@ -778,6 +906,7 @@ fn wide_slot_wave(
 }
 
 /// What every voice is shaped by in one sample.
+#[derive(Clone, Copy)]
 struct Shape {
     filter: Coefficients,
     response: Fade,
@@ -821,8 +950,10 @@ struct Tone {
     /// The note's velocity, which the envelope is scaled by.
     velocity: f32,
     /// The note's own modulation sources: ENV 2, ENV 3, its random value,
-    /// velocity and key. They change nothing in its sound yet.
+    /// velocity and key.
     sources: NoteSources,
+    /// What the mod matrix moves each destination by in this voice.
+    mods: Offsets,
     /// The last sample it made, on the left and on the right.
     last: [f32; 2],
     /// What is left of the note this one cut off, so a stolen or retriggered
@@ -860,6 +991,7 @@ impl Tone {
             envelope: Envelope::started(),
             velocity,
             sources: NoteSources::started(key, velocity, random),
+            mods: Offsets::started(),
             last: residual,
             residual,
             residual_share: if residual == [0.0; 2] { 0.0 } else { 1.0 },
@@ -1030,8 +1162,19 @@ pub struct Synth {
     /// with each note. `None` before the first note, or after Poly.
     mono: Option<usize>,
     /// The modulation sources every voice shares: the LFOs, the mod wheel,
-    /// aftertouch and the macros. They change nothing in the sound yet.
+    /// aftertouch and the macros.
     shared: Shared,
+    /// What the mod matrix moves the LFOs' rates and depths by, for every
+    /// voice.
+    lfo_mods: Offsets,
+    /// The destinations, by bit, the mod matrix moved in any voice last
+    /// sample.
+    moving: u128,
+    /// Each voice's filter coefficients and warps, last worked out, while the
+    /// mod matrix moves them in that voice: `voice_coefficients[i]` for
+    /// voice `i`, and `voice_warps[i]` for its slots.
+    voice_coefficients: [VoiceCoefficients; MAX_VOICES],
+    voice_warps: [[WarpMemo; SLOTS]; MAX_VOICES],
     /// Draws each note's Random modulation source: the same every time
     /// from a reset, and apart from every voice's noise and grain clouds.
     random: Noise,
@@ -1109,6 +1252,10 @@ impl Synth {
             voice_mode: VoiceMode::Poly,
             mono: None,
             shared: Shared::default(),
+            lfo_mods: Offsets::default(),
+            moving: 0,
+            voice_coefficients: [VoiceCoefficients::default(); MAX_VOICES],
+            voice_warps: [[WarpMemo::default(); SLOTS]; MAX_VOICES],
             random: Noise::seeded(RANDOM_SEED),
         }
     }
@@ -1159,6 +1306,8 @@ impl Synth {
         self.reading = [false; SLOTS];
         self.mono = None;
         self.shared.restart();
+        self.lfo_mods = Offsets::default();
+        self.moving = 0;
         self.random = Noise::seeded(RANDOM_SEED);
         self.table.mark_all_silent(0);
         // A reset kills the voices for the host too: it needs no NOTE_END.
@@ -1268,7 +1417,7 @@ impl Synth {
 
     /// Every modulation source's value in voice `voice` now, in
     /// [`modulation::Source::ALL`]'s order, or `None` if the voice is
-    /// silent. The sound reads none of them yet.
+    /// silent.
     #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn source_values(&self, voice: usize) -> Option<[f32; SOURCES]> {
@@ -1367,7 +1516,21 @@ impl Synth {
     ) -> [f32; 2] {
         self.attack = shaping.envelope.attack;
         self.release = shaping.envelope.release;
-        self.shared.next(&shaping.modulation, self.sample_rate);
+        let routes = &shaping.routes;
+        let mod_step = 1.0 / (MOD_GLIDE_SECONDS * self.sample_rate);
+        // The LFOs' rates and depths, moved for every voice by the shared
+        // sources' values last sample. A voice's own sources move nothing
+        // every voice shares.
+        let mut mod_settings = shaping.modulation;
+        if routes.shared() != 0 || self.lfo_mods.live() != 0 {
+            let (shared, no_note) = (&self.shared, NoteSources::default());
+            let value = |source: modulation::Source| {
+                if source.is_per_voice() { 0.0 } else { source.value(0.0, &no_note, shared) }
+            };
+            self.lfo_mods.follow(routes, routes.shared(), value, mod_step);
+            move_lfos(&mut mod_settings, &self.lfo_mods);
+        }
+        self.shared.next(&mod_settings, self.sample_rate);
         let fade = 1.0 / (TABLE_FADE_SECONDS * self.sample_rate);
         let heard = self.tones.iter().any(|tone| tone.level() != 0.0);
         self.table_a.follow(sources.osc_a.table, heard, fade);
@@ -1439,34 +1602,141 @@ impl Synth {
             );
             Some(Routing::new(&self.routing, ladder))
         };
-        let shape = Shape {
+        let shared_shape = Shape {
             filter,
             response: self.response,
             routing,
             envelope: shaping.envelope,
-            modulation: shaping.modulation,
+            modulation: mod_settings,
             sample_rate: self.sample_rate,
             steal_fade: self.steal_fade(),
             reading: [unison_a.reading, unison_b.reading],
         };
-        let [osc_a, osc_b, sub, noise] = sources.gains();
-        self.reading = [osc_a != 0.0 && self.granular_a > 0.0, osc_b != 0.0 && self.granular_b > 0.0];
+        let shared_gains = sources.gains();
+        self.reading = [shared_gains[0] != 0.0 && self.granular_a > 0.0, shared_gains[1] != 0.0 && self.granular_b > 0.0];
         let feed_a = feed(&sources.osc_a, &self.table_a, self.wavetables, &self.samples[0]);
         let feed_b = feed(&sources.osc_b, &self.table_b, self.wavetables, &self.samples[1]);
-        let places_a = self.table_a.places(self.wavetables, sources.osc_a.position);
-        let places_b = self.table_b.places(self.wavetables, sources.osc_b.position);
+        let shared_places_a = self.table_a.places(self.wavetables, sources.osc_a.position);
+        let shared_places_b = self.table_b.places(self.wavetables, sources.osc_b.position);
         // Spectral's cycles, where its wavetable oscillator is heard: a slot
         // turned all the way down, or all grain cloud, reads none.
-        let heard_a = osc_a != 0.0 && self.granular_a < 1.0;
-        let heard_b = osc_b != 0.0 && self.granular_b < 1.0;
-        let recipe_a = spectral_recipe(&warp_a, &self.table_a, sources.osc_a.position).filter(|_| heard_a);
-        let recipe_b = spectral_recipe(&warp_b, &self.table_b, sources.osc_b.position).filter(|_| heard_b);
+        let is_heard = |gain: f32, granular: f32| gain != 0.0 && granular < 1.0;
+        let heard_a = is_heard(shared_gains[0], self.granular_a);
+        let heard_b = is_heard(shared_gains[1], self.granular_b);
+        let shared_recipe_a = spectral_recipe(&warp_a, &self.table_a, sources.osc_a.position).filter(|_| heard_a);
+        let shared_recipe_b = spectral_recipe(&warp_b, &self.table_b, sources.osc_b.position).filter(|_| heard_b);
         let period = spectral::period(self.sample_rate);
+        // What every voice plays with before the mod matrix moves anything in
+        // it, and where each destination it moves lies along its range.
+        let base = VoiceSettings {
+            sources: *sources,
+            filter: shaping.filter,
+            filter_2: shaping.filter_2,
+            envelope: shaping.envelope,
+            envelope_2: mod_settings.envelope_2,
+            envelope_3: mod_settings.envelope_3,
+        };
+        let voice_routes = routes.voice();
+        let modulating = voice_routes != 0 || self.moving != 0;
+        let mut normalized = [0.0_f32; DESTINATIONS];
+        if modulating {
+            for d in mod_matrix::each(voice_routes | self.moving) {
+                if let Some(value) = base.get(ModDestination::at(d)) {
+                    normalized[d] = TARGETS[d].taper.normalize(value);
+                }
+            }
+        }
+        let mut moving = 0;
         let mut mix = [0.0, 0.0];
         for (i, tone) in self.tones.iter_mut().enumerate() {
             if tone.is_silent() {
                 continue;
             }
+            // The mod matrix in this voice: its offsets follow its slots, and
+            // what it plays with is moved by them. Moved by nothing, it plays
+            // with the shared settings, as every voice did before there was
+            // a matrix.
+            let live = if modulating {
+                let (env_1, note, shared) = (tone.envelope.level(), &tone.sources, &self.shared);
+                let value = |source: modulation::Source| source.value(env_1, note, shared);
+                tone.mods.follow(routes, voice_routes, value, mod_step);
+                tone.mods.live()
+            } else {
+                tone.mods.settle();
+                0
+            };
+            moving |= live;
+            let own_settings;
+            let settings = if live == 0 {
+                &base
+            } else {
+                own_settings = base.moved(&tone.mods, &normalized);
+                &own_settings
+            };
+            let [osc_a, osc_b, sub, noise] = if live == 0 { shared_gains } else { settings.sources.gains() };
+            if live != 0 {
+                self.reading[0] |= osc_a != 0.0 && self.granular_a > 0.0;
+                self.reading[1] |= osc_b != 0.0 && self.granular_b > 0.0;
+            }
+            let own_places_a;
+            let own_places_b;
+            let places_a = if live & POSITION[0] == 0 {
+                &shared_places_a
+            } else {
+                own_places_a = self.table_a.places(self.wavetables, settings.sources.osc_a.position);
+                &own_places_a
+            };
+            let places_b = if live & POSITION[1] == 0 {
+                &shared_places_b
+            } else {
+                own_places_b = self.table_b.places(self.wavetables, settings.sources.osc_b.position);
+                &own_places_b
+            };
+            let own_warp_a;
+            let own_warp_b;
+            let [memo_a, memo_b] = &mut self.voice_warps[i];
+            let warp_a = if live & WARP_AMOUNT[0] == 0 {
+                &warp_a
+            } else {
+                own_warp_a = Warping::new(&self.warp_a, settings.sources.osc_a.warp_amount, memo_a);
+                &own_warp_a
+            };
+            let warp_b = if live & WARP_AMOUNT[1] == 0 {
+                &warp_b
+            } else {
+                own_warp_b = Warping::new(&self.warp_b, settings.sources.osc_b.warp_amount, memo_b);
+                &own_warp_b
+            };
+            let (recipe_a, recipe_b) = if live == 0 {
+                (shared_recipe_a, shared_recipe_b)
+            } else {
+                let (heard_a, heard_b) = (is_heard(osc_a, self.granular_a), is_heard(osc_b, self.granular_b));
+                let (position_a, position_b) = (settings.sources.osc_a.position, settings.sources.osc_b.position);
+                (
+                    spectral_recipe(warp_a, &self.table_a, position_a).filter(|_| heard_a),
+                    spectral_recipe(warp_b, &self.table_b, position_b).filter(|_| heard_b),
+                )
+            };
+            let own_shape;
+            let shape = if live == 0 {
+                &shared_shape
+            } else {
+                let mut moved = shared_shape;
+                let coefficients = &mut self.voice_coefficients[i];
+                if live & FILTER_1 != 0 {
+                    moved.filter = coefficients.filter(&settings.filter, sample_rate);
+                }
+                if live & FILTER_2 != 0
+                    && let Some(routing) = &mut moved.routing
+                {
+                    routing.ladder = coefficients.ladder(&settings.filter_2, sample_rate);
+                }
+                moved.envelope = settings.envelope;
+                moved.modulation.envelope_2 = settings.envelope_2;
+                moved.modulation.envelope_3 = settings.envelope_3;
+                own_shape = moved;
+                &own_shape
+            };
             let [cycles_a, cycles_b] = &mut self.cycles[i];
             let (resynth, tables) = (&mut self.resynth, self.wavetables);
             ready_cycles(cycles_a, recipe_a, &tone.osc_a, unison_a.reading, resynth, tables, period);
@@ -1480,15 +1750,15 @@ impl Synth {
             let mut wave = 0.0;
             let mut wide = [0.0, 0.0];
             if osc_a != 0.0 {
-                let (slot, granular) = (&sources.osc_a, self.granular_a);
+                let (slot, granular) = (&settings.sources.osc_a, self.granular_a);
                 if single_a {
                     let other = || places_b.read(&tone.osc_a[0]);
                     let (osc, cloud) = (&tone.osc_a[0], &mut tone.cloud_a);
                     wave += slot_wave(
                         slot,
                         granular,
-                        &places_a,
-                        &warp_a,
+                        places_a,
+                        warp_a,
                         other,
                         &feed_a,
                         osc,
@@ -1502,8 +1772,8 @@ impl Synth {
                     let [left, right] = wide_slot_wave(
                         slot,
                         granular,
-                        &places_a,
-                        &warp_a,
+                        places_a,
+                        warp_a,
                         other,
                         &feed_a,
                         oscs,
@@ -1517,15 +1787,15 @@ impl Synth {
                 }
             }
             if osc_b != 0.0 {
-                let (slot, granular) = (&sources.osc_b, self.granular_b);
+                let (slot, granular) = (&settings.sources.osc_b, self.granular_b);
                 if single_b {
                     let other = || places_a.read(&tone.osc_b[0]);
                     let (osc, cloud) = (&tone.osc_b[0], &mut tone.cloud_b);
                     wave += slot_wave(
                         slot,
                         granular,
-                        &places_b,
-                        &warp_b,
+                        places_b,
+                        warp_b,
                         other,
                         &feed_b,
                         osc,
@@ -1539,8 +1809,8 @@ impl Synth {
                     let [left, right] = wide_slot_wave(
                         slot,
                         granular,
-                        &places_b,
-                        &warp_b,
+                        places_b,
+                        warp_b,
                         other,
                         &feed_b,
                         oscs,
@@ -1563,13 +1833,14 @@ impl Synth {
                 wave += white * noise;
             }
             let input = if stereo { [wave + wide[0], wave + wide[1]] } else { [wave, wave] };
-            let [left, right] = tone.tick(input, stereo, &shape);
+            let [left, right] = tone.tick(input, stereo, shape);
             mix[0] += left;
             mix[1] += right;
             if tone.is_silent() && !self.table.voices()[i].is_gated() {
                 self.table.mark_silent(i, sample_offset);
             }
         }
+        self.moving = moving;
         self.table.flush_ends(ends);
         [mix[0] * VOICE_GAIN, mix[1] * VOICE_GAIN]
     }
