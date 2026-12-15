@@ -42,8 +42,9 @@
 //!
 //! **Empty.** A slot routes nothing while its source or its destination is
 //! None, or its amount is 0. With every slot empty, as every slot starts and
-//! every factory preset leaves it, the voices run exactly the code they ran
-//! before there was a matrix, so every sound is unchanged to the bit.
+//! the first fifteen factory presets leave it, the voices run exactly the
+//! code they ran before there was a matrix, so every sound is unchanged to
+//! the bit.
 //!
 //! Nothing here allocates.
 
