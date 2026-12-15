@@ -7,7 +7,8 @@
 //! sample loaded into the slot, a sub oscillator and noise out, mixed in each
 //! of 16 voices (or one, in Mono and Legato) and shaped by filter 1, filter 2
 //! (off to begin with) and the amp envelope. The modulation sources
-//! (`src/modulation.rs`) run, routed nowhere yet. Fifteen factory presets
+//! (`src/modulation.rs`) move them through a 16-slot mod matrix
+//! (`src/mod_matrix.rs`), empty to begin with. Fifteen factory presets
 //! (`src/presets.rs`) set them up. The plugin state keeps any loaded sample
 //! (`src/saved_sample.rs`). `vision.md` says what is built so far.
 //!
@@ -38,7 +39,10 @@ mod grain_view;
 #[cfg_attr(not(test), allow(dead_code))]
 mod granular;
 mod meter;
-// Until the mod matrix routes them, the sources are read only by the tests.
+// Some of the matrix's measurements are read only by the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+mod mod_matrix;
+// Some of the sources' measurements are read only by the tests.
 #[cfg_attr(not(test), allow(dead_code))]
 mod modulation;
 mod oscillator;
@@ -64,6 +68,7 @@ use crate::filter::{Filter2Settings, FilterRouting, FilterSettings, FilterType};
 use crate::grain_view::GrainView;
 use crate::granular::{GrainSettings, Window};
 use crate::meter::OutputMeter;
+use crate::mod_matrix::{ModDestination, ModSource, Routes, Slot as ModSlot, MOD_SLOTS};
 use crate::modulation::{LfoSettings, LfoShape, ModSettings};
 use crate::sample::{LoadError, Loaded, SampleBank};
 use crate::synth::{GrainSource, Osc, OscMode, Shaping, Sources, Synth, VoiceMode, MAX_VOICES};
@@ -486,8 +491,8 @@ pub struct StratumParams {
     pub amp_release: FloatParam,
 
     /// Envelope 2's time from silence to full level: a modulation source
-    /// (`src/modulation.rs`), shaped as the amp envelope is. Routed nowhere
-    /// yet, so it changes no sound.
+    /// (`src/modulation.rs`), shaped as the amp envelope is, for the mod
+    /// matrix to route.
     #[param(
         id = 540,
         name = "Env 2 Attack",
@@ -578,7 +583,7 @@ pub struct StratumParams {
 
     /// LFO 1's rate: a modulation source (`src/modulation.rs`) shared by
     /// every voice, running freely from the start. It does not follow the
-    /// host's tempo. Routed nowhere yet, so it changes no sound.
+    /// host's tempo. For the mod matrix to route.
     #[param(
         id = 620,
         name = "LFO 1 Rate",
@@ -696,8 +701,7 @@ pub struct StratumParams {
     pub lfo3_shape: EnumParam<LfoShape>,
 
     /// Macro 1: a modulation source (`src/modulation.rs`) shared by every
-    /// voice, for the mod matrix to route. Routed nowhere yet, so it changes
-    /// no sound.
+    /// voice, for the mod matrix to route.
     #[param(
         id = 700,
         name = "Macro 1",
@@ -740,6 +744,255 @@ pub struct StratumParams {
         smooth = "linear(10)"
     )]
     pub macro_4: FloatParam,
+
+    /// Mod slot 1's source (`src/mod_matrix.rs`): None to begin with, so
+    /// the slot routes nothing, and a new instance, and every project saved
+    /// before there was a matrix, plays as it did. The faceplate has no
+    /// control for the matrix yet.
+    #[param(id = 800, name = "Mod 1 Source", group = "Mod Matrix", default = 0)]
+    pub mod1_source: EnumParam<ModSource>,
+
+    /// What mod slot 1 moves: None to begin with.
+    #[param(id = 801, name = "Mod 1 Destination", group = "Mod Matrix", default = 0)]
+    pub mod1_destination: EnumParam<ModDestination>,
+
+    /// How far mod slot 1 moves its destination, and which way: at 1 or -1,
+    /// with its source at its full value, across the destination's whole
+    /// range. 0 to begin with.
+    #[param(
+        id = 802,
+        name = "Mod 1 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod1_amount: FloatParam,
+
+    /// Mod slot 2's source, destination and amount, as slot 1's.
+    #[param(id = 810, name = "Mod 2 Source", group = "Mod Matrix", default = 0)]
+    pub mod2_source: EnumParam<ModSource>,
+    #[param(id = 811, name = "Mod 2 Destination", group = "Mod Matrix", default = 0)]
+    pub mod2_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 812,
+        name = "Mod 2 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod2_amount: FloatParam,
+
+    /// Mod slot 3's source, destination and amount, as slot 1's.
+    #[param(id = 820, name = "Mod 3 Source", group = "Mod Matrix", default = 0)]
+    pub mod3_source: EnumParam<ModSource>,
+    #[param(id = 821, name = "Mod 3 Destination", group = "Mod Matrix", default = 0)]
+    pub mod3_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 822,
+        name = "Mod 3 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod3_amount: FloatParam,
+
+    /// Mod slot 4's source, destination and amount, as slot 1's.
+    #[param(id = 830, name = "Mod 4 Source", group = "Mod Matrix", default = 0)]
+    pub mod4_source: EnumParam<ModSource>,
+    #[param(id = 831, name = "Mod 4 Destination", group = "Mod Matrix", default = 0)]
+    pub mod4_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 832,
+        name = "Mod 4 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod4_amount: FloatParam,
+
+    /// Mod slot 5's source, destination and amount, as slot 1's.
+    #[param(id = 840, name = "Mod 5 Source", group = "Mod Matrix", default = 0)]
+    pub mod5_source: EnumParam<ModSource>,
+    #[param(id = 841, name = "Mod 5 Destination", group = "Mod Matrix", default = 0)]
+    pub mod5_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 842,
+        name = "Mod 5 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod5_amount: FloatParam,
+
+    /// Mod slot 6's source, destination and amount, as slot 1's.
+    #[param(id = 850, name = "Mod 6 Source", group = "Mod Matrix", default = 0)]
+    pub mod6_source: EnumParam<ModSource>,
+    #[param(id = 851, name = "Mod 6 Destination", group = "Mod Matrix", default = 0)]
+    pub mod6_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 852,
+        name = "Mod 6 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod6_amount: FloatParam,
+
+    /// Mod slot 7's source, destination and amount, as slot 1's.
+    #[param(id = 860, name = "Mod 7 Source", group = "Mod Matrix", default = 0)]
+    pub mod7_source: EnumParam<ModSource>,
+    #[param(id = 861, name = "Mod 7 Destination", group = "Mod Matrix", default = 0)]
+    pub mod7_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 862,
+        name = "Mod 7 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod7_amount: FloatParam,
+
+    /// Mod slot 8's source, destination and amount, as slot 1's.
+    #[param(id = 870, name = "Mod 8 Source", group = "Mod Matrix", default = 0)]
+    pub mod8_source: EnumParam<ModSource>,
+    #[param(id = 871, name = "Mod 8 Destination", group = "Mod Matrix", default = 0)]
+    pub mod8_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 872,
+        name = "Mod 8 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod8_amount: FloatParam,
+
+    /// Mod slot 9's source, destination and amount, as slot 1's.
+    #[param(id = 880, name = "Mod 9 Source", group = "Mod Matrix", default = 0)]
+    pub mod9_source: EnumParam<ModSource>,
+    #[param(id = 881, name = "Mod 9 Destination", group = "Mod Matrix", default = 0)]
+    pub mod9_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 882,
+        name = "Mod 9 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod9_amount: FloatParam,
+
+    /// Mod slot 10's source, destination and amount, as slot 1's.
+    #[param(id = 890, name = "Mod 10 Source", group = "Mod Matrix", default = 0)]
+    pub mod10_source: EnumParam<ModSource>,
+    #[param(id = 891, name = "Mod 10 Destination", group = "Mod Matrix", default = 0)]
+    pub mod10_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 892,
+        name = "Mod 10 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod10_amount: FloatParam,
+
+    /// Mod slot 11's source, destination and amount, as slot 1's.
+    #[param(id = 900, name = "Mod 11 Source", group = "Mod Matrix", default = 0)]
+    pub mod11_source: EnumParam<ModSource>,
+    #[param(id = 901, name = "Mod 11 Destination", group = "Mod Matrix", default = 0)]
+    pub mod11_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 902,
+        name = "Mod 11 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod11_amount: FloatParam,
+
+    /// Mod slot 12's source, destination and amount, as slot 1's.
+    #[param(id = 910, name = "Mod 12 Source", group = "Mod Matrix", default = 0)]
+    pub mod12_source: EnumParam<ModSource>,
+    #[param(id = 911, name = "Mod 12 Destination", group = "Mod Matrix", default = 0)]
+    pub mod12_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 912,
+        name = "Mod 12 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod12_amount: FloatParam,
+
+    /// Mod slot 13's source, destination and amount, as slot 1's.
+    #[param(id = 920, name = "Mod 13 Source", group = "Mod Matrix", default = 0)]
+    pub mod13_source: EnumParam<ModSource>,
+    #[param(id = 921, name = "Mod 13 Destination", group = "Mod Matrix", default = 0)]
+    pub mod13_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 922,
+        name = "Mod 13 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod13_amount: FloatParam,
+
+    /// Mod slot 14's source, destination and amount, as slot 1's.
+    #[param(id = 930, name = "Mod 14 Source", group = "Mod Matrix", default = 0)]
+    pub mod14_source: EnumParam<ModSource>,
+    #[param(id = 931, name = "Mod 14 Destination", group = "Mod Matrix", default = 0)]
+    pub mod14_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 932,
+        name = "Mod 14 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod14_amount: FloatParam,
+
+    /// Mod slot 15's source, destination and amount, as slot 1's.
+    #[param(id = 940, name = "Mod 15 Source", group = "Mod Matrix", default = 0)]
+    pub mod15_source: EnumParam<ModSource>,
+    #[param(id = 941, name = "Mod 15 Destination", group = "Mod Matrix", default = 0)]
+    pub mod15_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 942,
+        name = "Mod 15 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod15_amount: FloatParam,
+
+    /// Mod slot 16's source, destination and amount, as slot 1's.
+    #[param(id = 950, name = "Mod 16 Source", group = "Mod Matrix", default = 0)]
+    pub mod16_source: EnumParam<ModSource>,
+    #[param(id = 951, name = "Mod 16 Destination", group = "Mod Matrix", default = 0)]
+    pub mod16_destination: EnumParam<ModDestination>,
+    #[param(
+        id = 952,
+        name = "Mod 16 Amount",
+        group = "Mod Matrix",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub mod16_amount: FloatParam,
 
     /// How notes share the 16 voices (`src/synth.rs`): Poly, each note in a
     /// voice of its own; Mono, one note at a time, the newest held, each
@@ -799,7 +1052,32 @@ pub struct StratumParams {
     restoring: AtomicBool,
 }
 
+/// One mod slot's Source, Destination and Amount parameters.
+type ModSlotParams<'a> = (&'a EnumParam<ModSource>, &'a EnumParam<ModDestination>, &'a FloatParam);
+
 impl StratumParams {
+    /// Each mod slot's parameters, slot 1 first.
+    fn mod_slots(&self) -> [ModSlotParams<'_>; MOD_SLOTS] {
+        [
+            (&self.mod1_source, &self.mod1_destination, &self.mod1_amount),
+            (&self.mod2_source, &self.mod2_destination, &self.mod2_amount),
+            (&self.mod3_source, &self.mod3_destination, &self.mod3_amount),
+            (&self.mod4_source, &self.mod4_destination, &self.mod4_amount),
+            (&self.mod5_source, &self.mod5_destination, &self.mod5_amount),
+            (&self.mod6_source, &self.mod6_destination, &self.mod6_amount),
+            (&self.mod7_source, &self.mod7_destination, &self.mod7_amount),
+            (&self.mod8_source, &self.mod8_destination, &self.mod8_amount),
+            (&self.mod9_source, &self.mod9_destination, &self.mod9_amount),
+            (&self.mod10_source, &self.mod10_destination, &self.mod10_amount),
+            (&self.mod11_source, &self.mod11_destination, &self.mod11_amount),
+            (&self.mod12_source, &self.mod12_destination, &self.mod12_amount),
+            (&self.mod13_source, &self.mod13_destination, &self.mod13_amount),
+            (&self.mod14_source, &self.mod14_destination, &self.mod14_amount),
+            (&self.mod15_source, &self.mod15_destination, &self.mod15_amount),
+            (&self.mod16_source, &self.mod16_destination, &self.mod16_amount),
+        ]
+    }
+
     /// Slot `slot`'s sample as the plugin state keeps it: 0 for Osc A, 1 for
     /// Osc B.
     fn saved_sample(&self, slot: usize) -> &Mutex<String> {
@@ -929,7 +1207,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The parameters' stable text keys, by ID, for presets and the AI schema.
 /// AURA has no place for them. Level has none yet.
-pub const PARAM_KEYS: [(u32, &str); 74] = [
+pub const PARAM_KEYS: [(u32, &str); 122] = [
     (100, "osc_a.wavetable"),
     (110, "osc_a.wt_pos"),
     (112, "osc_a.warp_mode"),
@@ -1003,6 +1281,54 @@ pub const PARAM_KEYS: [(u32, &str); 74] = [
     (701, "macro2.value"),
     (702, "macro3.value"),
     (703, "macro4.value"),
+    (800, "mod1.source"),
+    (801, "mod1.destination"),
+    (802, "mod1.amount"),
+    (810, "mod2.source"),
+    (811, "mod2.destination"),
+    (812, "mod2.amount"),
+    (820, "mod3.source"),
+    (821, "mod3.destination"),
+    (822, "mod3.amount"),
+    (830, "mod4.source"),
+    (831, "mod4.destination"),
+    (832, "mod4.amount"),
+    (840, "mod5.source"),
+    (841, "mod5.destination"),
+    (842, "mod5.amount"),
+    (850, "mod6.source"),
+    (851, "mod6.destination"),
+    (852, "mod6.amount"),
+    (860, "mod7.source"),
+    (861, "mod7.destination"),
+    (862, "mod7.amount"),
+    (870, "mod8.source"),
+    (871, "mod8.destination"),
+    (872, "mod8.amount"),
+    (880, "mod9.source"),
+    (881, "mod9.destination"),
+    (882, "mod9.amount"),
+    (890, "mod10.source"),
+    (891, "mod10.destination"),
+    (892, "mod10.amount"),
+    (900, "mod11.source"),
+    (901, "mod11.destination"),
+    (902, "mod11.amount"),
+    (910, "mod12.source"),
+    (911, "mod12.destination"),
+    (912, "mod12.amount"),
+    (920, "mod13.source"),
+    (921, "mod13.destination"),
+    (922, "mod13.amount"),
+    (930, "mod14.source"),
+    (931, "mod14.destination"),
+    (932, "mod14.amount"),
+    (940, "mod15.source"),
+    (941, "mod15.destination"),
+    (942, "mod15.amount"),
+    (950, "mod16.source"),
+    (951, "mod16.destination"),
+    (952, "mod16.amount"),
     (1010, "voice.mode"),
 ];
 
@@ -1086,6 +1412,9 @@ impl PluginLogic for Stratum {
             (&params.lfo3_rate, &params.lfo3_depth, &params.lfo3_phase, &params.lfo3_shape),
         ]
         .map(|(rate, depth, phase, shape)| (rate.value(), depth, phase, shape.value().to_index()));
+        let mod_slots = params
+            .mod_slots()
+            .map(|(source, destination, amount)| (source.value().to_index(), destination.value().to_index(), amount));
         // The block's peak, for the MASTER meter. Read from what is output, so
         // the meter never changes the sound.
         let mut peak = 0.0f32;
@@ -1173,6 +1502,13 @@ impl PluginLogic for Stratum {
                     }),
                     macros: [&params.macro_1, &params.macro_2, &params.macro_3, &params.macro_4].map(|m| m.read()),
                 },
+                // Every amount is read each sample, so its smoothing runs on
+                // whether or not its slot routes anything.
+                routes: Routes::new(&mod_slots.map(|(source, destination, amount)| ModSlot {
+                    source,
+                    destination,
+                    amount: amount.read(),
+                })),
             };
             let [left, right] = state.tick(at, &sources, &shaping, ends);
             let level = params.level.read();
@@ -1303,6 +1639,7 @@ mod tests {
 
     use super::*;
     use crate::factory_tables::factory_tables;
+    use crate::mod_matrix::{DESTINATIONS, MOD_GLIDE_SECONDS, TARGETS};
     use crate::modulation::{Source, SOURCES};
     use crate::synth::{Noise, SOURCE_GAIN, VOICE_GAIN};
     use crate::wav::make::{mono, wav, Store};
@@ -1609,6 +1946,56 @@ mod tests {
             (701, "Macro 2", 0.0, 1.0, 0.0, ParamUnit::None),
             (702, "Macro 3", 0.0, 1.0, 0.0, ParamUnit::None),
             (703, "Macro 4", 0.0, 1.0, 0.0, ParamUnit::None),
+            // The mod matrix: slot n's Source, Destination and Amount at
+            // 800 + 10 (n - 1), plus 0, 1 and 2.
+            (800, "Mod 1 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (801, "Mod 1 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (802, "Mod 1 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (810, "Mod 2 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (811, "Mod 2 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (812, "Mod 2 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (820, "Mod 3 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (821, "Mod 3 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (822, "Mod 3 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (830, "Mod 4 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (831, "Mod 4 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (832, "Mod 4 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (840, "Mod 5 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (841, "Mod 5 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (842, "Mod 5 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (850, "Mod 6 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (851, "Mod 6 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (852, "Mod 6 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (860, "Mod 7 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (861, "Mod 7 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (862, "Mod 7 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (870, "Mod 8 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (871, "Mod 8 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (872, "Mod 8 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (880, "Mod 9 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (881, "Mod 9 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (882, "Mod 9 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (890, "Mod 10 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (891, "Mod 10 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (892, "Mod 10 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (900, "Mod 11 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (901, "Mod 11 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (902, "Mod 11 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (910, "Mod 12 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (911, "Mod 12 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (912, "Mod 12 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (920, "Mod 13 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (921, "Mod 13 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (922, "Mod 13 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (930, "Mod 14 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (931, "Mod 14 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (932, "Mod 14 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (940, "Mod 15 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (941, "Mod 15 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (942, "Mod 15 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
+            (950, "Mod 16 Source", 0.0, 15.0, 0.0, ParamUnit::None),
+            (951, "Mod 16 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
+            (952, "Mod 16 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
             (1010, "Voice Mode", 0.0, 2.0, 0.0, ParamUnit::None),
             (1000, "Level", 0.0, 1.0, 0.8, ParamUnit::None),
         ];
@@ -1739,6 +2126,27 @@ mod tests {
         }
     }
 
+    /// Every mod slot lists the same sources and destinations, None first. A
+    /// later one goes at the end, so every saved choice keeps its meaning.
+    #[test]
+    fn the_mod_sources_and_destinations_keep_their_names_and_order() {
+        let params = StratumParams::default();
+        for slot in 0..16 {
+            let (source_id, destination_id) = (800 + 10 * slot, 801 + 10 * slot);
+            for (value, name) in (0u8..).map(f64::from).zip(ModSource::variant_names()) {
+                assert_eq!(params.format_value(source_id, value).as_deref(), Some(*name), "param {source_id}");
+                assert_eq!(params.parse_value(source_id, name), Some(value), "param {source_id}");
+            }
+            for (value, name) in (0u8..).map(f64::from).zip(ModDestination::variant_names()) {
+                let id = destination_id;
+                assert_eq!(params.format_value(id, value).as_deref(), Some(*name), "param {id}");
+                assert_eq!(params.parse_value(id, name), Some(value), "param {id}");
+            }
+        }
+        assert_eq!(params.format_value(800, 0.0).as_deref(), Some("None"));
+        assert_eq!(params.format_value(951, 46.0).as_deref(), Some("LFO 3 Depth"));
+    }
+
     #[test]
     fn parameters_keep_their_text_keys() {
         assert_eq!(
@@ -1817,6 +2225,54 @@ mod tests {
             (701, "macro2.value"),
             (702, "macro3.value"),
             (703, "macro4.value"),
+                (800, "mod1.source"),
+                (801, "mod1.destination"),
+                (802, "mod1.amount"),
+                (810, "mod2.source"),
+                (811, "mod2.destination"),
+                (812, "mod2.amount"),
+                (820, "mod3.source"),
+                (821, "mod3.destination"),
+                (822, "mod3.amount"),
+                (830, "mod4.source"),
+                (831, "mod4.destination"),
+                (832, "mod4.amount"),
+                (840, "mod5.source"),
+                (841, "mod5.destination"),
+                (842, "mod5.amount"),
+                (850, "mod6.source"),
+                (851, "mod6.destination"),
+                (852, "mod6.amount"),
+                (860, "mod7.source"),
+                (861, "mod7.destination"),
+                (862, "mod7.amount"),
+                (870, "mod8.source"),
+                (871, "mod8.destination"),
+                (872, "mod8.amount"),
+                (880, "mod9.source"),
+                (881, "mod9.destination"),
+                (882, "mod9.amount"),
+                (890, "mod10.source"),
+                (891, "mod10.destination"),
+                (892, "mod10.amount"),
+                (900, "mod11.source"),
+                (901, "mod11.destination"),
+                (902, "mod11.amount"),
+                (910, "mod12.source"),
+                (911, "mod12.destination"),
+                (912, "mod12.amount"),
+                (920, "mod13.source"),
+                (921, "mod13.destination"),
+                (922, "mod13.amount"),
+                (930, "mod14.source"),
+                (931, "mod14.destination"),
+                (932, "mod14.amount"),
+                (940, "mod15.source"),
+                (941, "mod15.destination"),
+                (942, "mod15.amount"),
+                (950, "mod16.source"),
+                (951, "mod16.destination"),
+                (952, "mod16.amount"),
                 (1010, "voice.mode"),
             ]
         );
@@ -1911,6 +2367,54 @@ mod tests {
             (701, 0.4),
             (702, 0.6),
             (703, 1.0),
+            (800, 1.0),
+            (801, 1.0),
+            (802, 0.25),
+            (810, 2.0),
+            (811, 4.0),
+            (812, -0.5),
+            (820, 3.0),
+            (821, 7.0),
+            (822, 0.75),
+            (830, 4.0),
+            (831, 10.0),
+            (832, -1.0),
+            (840, 5.0),
+            (841, 13.0),
+            (842, 1.0),
+            (850, 6.0),
+            (851, 16.0),
+            (852, -0.125),
+            (860, 7.0),
+            (861, 19.0),
+            (862, 0.375),
+            (870, 8.0),
+            (871, 22.0),
+            (872, -0.625),
+            (880, 9.0),
+            (881, 25.0),
+            (882, 0.5),
+            (890, 10.0),
+            (891, 28.0),
+            (892, -0.25),
+            (900, 11.0),
+            (901, 31.0),
+            (902, 0.875),
+            (910, 12.0),
+            (911, 34.0),
+            (912, -0.75),
+            (920, 13.0),
+            (921, 37.0),
+            (922, 0.125),
+            (930, 14.0),
+            (931, 40.0),
+            (932, -0.375),
+            (940, 15.0),
+            (941, 43.0),
+            (942, 0.625),
+            (950, 1.0),
+            (951, 46.0),
+            (952, -0.875),
             (1010, 2.0),
             (1000, 0.3),
         ];
@@ -4796,14 +5300,14 @@ mod tests {
         }
     }
 
-    /// The modulation sources are routed nowhere yet. Whatever they are set
-    /// to and wherever the mod wheel and aftertouch are, every source, in
-    /// unison, through both filters, in Poly and in Legato, plays to the bit
-    /// as with every modulation parameter at its default. With the tests
-    /// above, which pin the sound, every earlier sound, and every preset's,
-    /// stays as it was.
+    /// With every mod slot empty, as each starts, the modulation sources are
+    /// routed nowhere. Whatever they are set to and wherever the mod wheel
+    /// and aftertouch are, every source, in unison, through both filters, in
+    /// Poly and in Legato, plays to the bit as with every modulation
+    /// parameter at its default. With the tests above, which pin the sound,
+    /// every earlier sound, and every preset's, stays as it was.
     #[test]
-    fn the_modulation_sources_change_nothing_yet() {
+    fn with_every_mod_slot_empty_the_modulation_sources_change_nothing() {
         let notes = [
             NoteEvent::on(100, 1, 45, 1.0),
             NoteEvent::on(3_000, 2, 76, 0.6),
@@ -5016,12 +5520,325 @@ mod tests {
         }
     }
 
+    // ── Mod matrix ─────────────────────────────────────────────────
+
+    /// Sets mod slot `slot`, from 1 to 16, to move `destination` by
+    /// `source`, by `amount`.
+    fn route(params: &StratumParams, slot: usize, source: ModSource, destination: ModDestination, amount: f64) {
+        let (source_param, destination_param, amount_param) = params.mod_slots()[slot - 1];
+        source_param.set_value(source);
+        destination_param.set_value(destination);
+        amount_param.set_value(amount);
+    }
+
+    /// A project saved before the mod matrix holds none of its parameters.
+    /// It loads with every slot empty.
+    #[test]
+    fn a_project_saved_before_the_mod_matrix_loads_with_every_slot_empty() {
+        let saved: [(u32, f64); 3] = [(100, 9.0), (700, 0.5), (1000, 0.3)];
+        // AURA's oldest state format: how many, then each ID and value.
+        let mut state = 3u32.to_le_bytes().to_vec();
+        for (id, value) in saved {
+            state.extend(id.to_le_bytes());
+            state.extend(value.to_le_bytes());
+        }
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &state));
+        for id in (800..=950).step_by(10).flat_map(|slot| [slot, slot + 1, slot + 2]) {
+            assert_eq!(loaded.get_plain(id), Some(0.0), "param {id}");
+        }
+        for (id, value) in saved {
+            assert_eq!(loaded.get_plain(id), Some(value), "param {id}");
+        }
+    }
+
+    /// A project saved with mod slots in use reloads with them, and plays
+    /// the same, to the bit.
+    #[test]
+    fn a_saved_project_reloads_its_mod_slots_and_plays_the_same() {
+        let saved = every_source(TableChoice::RisingHarmonics, 0.3);
+        saved.lfo1_shape.set_value(LfoShape::Triangle);
+        saved.lfo1_rate.set_value(6.0);
+        saved.macro_3.set_value(0.6);
+        route(&saved, 1, ModSource::Lfo1, ModDestination::OscAPosition, 0.4);
+        route(&saved, 5, ModSource::Velocity, ModDestination::Filter1Cutoff, -0.3);
+        route(&saved, 16, ModSource::Macro3, ModDestination::Lfo1Depth, -0.5);
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &encode_state(&saved)));
+        for id in 800..=952 {
+            assert_eq!(loaded.get_plain(id), saved.get_plain(id), "param {id}");
+        }
+        let notes = [NoteEvent::on(0, 1, 52, 0.8), NoteEvent::on(1_000, 2, 64, 0.4), NoteEvent::off(6_000, 1, 52, 0.0)];
+        let before = render(&saved, SR, 256, &notes, &[], 9_600);
+        let after = render(&loaded, SR, 256, &notes, &[], 9_600);
+        assert!(peak(&before.out) > 0.0);
+        assert!(before.out == after.out, "the reloaded project plays differently");
+    }
+
+    /// A slot routes nothing while its source or its destination is None, or
+    /// its amount is 0. With every slot so, however the rest of it is set,
+    /// and every modulation source moving, every source, in unison, through
+    /// both filters, in Poly and in Legato, plays to the bit as with every
+    /// slot at its defaults.
+    #[test]
+    fn slots_that_route_nothing_change_nothing() {
+        let notes = [
+            NoteEvent::on(100, 1, 45, 1.0),
+            NoteEvent::on(3_000, 2, 76, 0.6),
+            NoteEvent::off(7_000, 1, 45, 0.0),
+            NoteEvent::off(9_000, 2, 76, 0.0),
+        ];
+        let controls = [(0, MidiMessage::control_change(0, 1, 90)), (2_000, MidiMessage::channel_pressure(0, 127))];
+        for mode in [VoiceMode::Poly, VoiceMode::Legato] {
+            let patch = || {
+                let params = every_source(TableChoice::VowelWalk, 0.6);
+                params.osc_a_unison.set_value(3);
+                params.osc_b_warp_mode.set_value(WarpMode::Fm);
+                params.osc_b_warp_amount.set_value(0.4);
+                params.filt2_on.set_value(true);
+                params.filt2_cutoff.set_value(3_000.0);
+                params.voice_mode.set_value(mode);
+                modulation_moved(&params);
+                params
+            };
+            let plain = render(&patch(), SR, 64, &notes, &controls, 12_000);
+            assert!(peak(&plain.out) > 0.0);
+            let unrouted = patch();
+            for (n, (source, destination, amount)) in unrouted.mod_slots().into_iter().enumerate() {
+                let n = u32::try_from(n).expect("a slot");
+                // A third of the slots with no source, a third with no
+                // destination and a third with no amount.
+                match n % 3 {
+                    0 => {
+                        destination.set_index(n % 46 + 1);
+                        amount.set_value(1.0);
+                    }
+                    1 => {
+                        source.set_index(n % 15 + 1);
+                        amount.set_value(-1.0);
+                    }
+                    _ => {
+                        source.set_index(n % 15 + 1);
+                        destination.set_index(n % 46 + 1);
+                    }
+                }
+            }
+            let played = render(&unrouted, SR, 64, &notes, &controls, 12_000);
+            assert!(played.out == plain.out, "{mode:?}: the sound changed");
+            assert!(played.ends == plain.ends, "{mode:?}: the ends moved");
+        }
+    }
+
+    /// A slot moves what the voices play, not the parameter: Macro 1 at full,
+    /// at an amount of -1, takes Osc A from full level to none, while the
+    /// host still sees full level; at -0.5, to half.
+    #[test]
+    fn a_slot_moves_what_the_voices_play_and_not_the_parameter() {
+        let params = full_level();
+        params.macro_1.set_value(1.0);
+        route(&params, 1, ModSource::Macro1, ModDestination::OscALevel, -1.0);
+        let silenced = render(&params, SR, 512, &chord([57]), &[], 4_800);
+        assert_eq!(peak(&silenced.out), 0.0, "Osc A still sounds");
+        assert_eq!(params.get_plain(120), Some(1.0), "the matrix moved the parameter");
+
+        route(&params, 1, ModSource::Macro1, ModDestination::OscALevel, -0.5);
+        let half = render(&params, SR, 512, &chord([57]), &[], 4_800);
+        let full = render(&full_level(), SR, 512, &chord([57]), &[], 4_800);
+        let ratio = rms(&half.out[0][2_400..]) / rms(&full.out[0][2_400..]);
+        assert!((ratio - 0.5).abs() < 1e-3, "half the amount leaves {ratio} of the level");
+    }
+
+    /// Each voice is moved by its own sources: Key to Osc A's level, from a
+    /// level of 0, leaves a note below middle C silent and plays one half
+    /// way from middle C to the top of the Key source's range at half its
+    /// level. Together, each plays as it does alone.
+    #[test]
+    fn each_voice_is_moved_by_its_own_sources() {
+        let params = full_level();
+        params.osc_a_level.set_value(0.0);
+        route(&params, 4, ModSource::Key, ModDestination::OscALevel, 1.0);
+        let low = render(&params, SR, 512, &chord([48]), &[], 9_600);
+        assert_eq!(peak(&low.out), 0.0, "key 48 sounds");
+        let high = render(&params, SR, 512, &chord([90]), &[], 9_600);
+        let level = tone_level(&high.out[0][4_800..], hz(90), SR);
+        assert!((level / (0.5 * FULL_SOURCE) - 1.0).abs() < 0.05, "key 90 plays at {level}");
+        let both = render(&params, SR, 512, &chord([48, 90]), &[], 9_600);
+        assert!(both.out == high.out, "two voices moved each other");
+
+        // Velocity moves each note's own ENV 2: a 1 s attack, shortened to
+        // 0.1 s at full velocity and to 0.32 s at half.
+        let params = full_level();
+        params.env2_attack.set_value(1.0);
+        route(&params, 2, ModSource::Velocity, ModDestination::Env2Attack, -0.25);
+        let notes = [NoteEvent::on(0, 1, 60, 1.0), NoteEvent::on(0, 2, 64, 0.5)];
+        let mut voices = sources_sounding(&played_for(&params, &notes, &[], 2_400));
+        voices.sort_by(|a, b| a[Source::Velocity as usize].total_cmp(&b[Source::Velocity as usize]));
+        let (soft, loud) = (voices[0][Source::Env2 as usize], voices[1][Source::Env2 as usize]);
+        assert!((loud - 0.5).abs() < 0.01, "50 ms into a 0.1 s attack: {loud}");
+        assert!((soft - 0.05 / 0.316).abs() < 0.01, "50 ms into a 0.32 s attack: {soft}");
+    }
+
+    /// An envelope's sustain moved all the way down holds at 0, and the
+    /// parameter where the host set it.
+    #[test]
+    fn a_slot_moves_an_envelope() {
+        let params = full_level();
+        params.env2_attack.set_value(0.01);
+        params.env2_decay.set_value(0.01);
+        params.macro_4.set_value(1.0);
+        route(&params, 9, ModSource::Macro4, ModDestination::Env2Sustain, -1.0);
+        let voices = sources_sounding(&played_for(&params, &chord([60]), &[], 4_800));
+        assert_eq!(voices[0][Source::Env2 as usize], 0.0, "ENV 2 holds above its moved sustain");
+        assert_eq!(voices[0][Source::Env1 as usize], 1.0, "the amp envelope moved with it");
+        assert_eq!(params.get_plain(560), Some(1.0));
+    }
+
+    /// The LFOs' rates and depths are shared by every voice, so a shared
+    /// source moves them for every voice, and a voice's own source moves
+    /// nothing.
+    #[test]
+    fn the_lfos_are_moved_by_the_shared_sources_alone() {
+        let params = full_level();
+        params.lfo1_shape.set_value(LfoShape::Square);
+        params.lfo2_shape.set_value(LfoShape::Square);
+        params.macro_1.set_value(1.0);
+        route(&params, 1, ModSource::Macro1, ModDestination::Lfo1Depth, -0.75);
+        route(&params, 2, ModSource::Velocity, ModDestination::Lfo2Depth, -1.0);
+        route(&params, 3, ModSource::Env1, ModDestination::Lfo2Rate, 1.0);
+        let voices = sources_sounding(&played_for(&params, &chord([50, 62]), &[], 1_000));
+        assert_eq!(voices.len(), 2);
+        for voice in &voices {
+            // The squares start high: LFO 1 at its moved depth of 0.25, LFO
+            // 2 at its full depth, still in the first half of its 1 Hz cycle.
+            assert!((voice[Source::Lfo1 as usize] - 0.25).abs() < 1e-6, "{}", voice[Source::Lfo1 as usize]);
+            assert_eq!(voice[Source::Lfo2 as usize], 1.0);
+        }
+    }
+
+    /// The largest step a full-level sine at `key` makes while its level
+    /// glides by the mod matrix across the whole of its range, with a note's
+    /// own attack too: see [`click_limit`]. A level that jumped would step by
+    /// up to [`FULL_SOURCE`] times the jump.
+    #[allow(clippy::cast_possible_truncation)]
+    fn glide_limit(key: i16) -> f32 {
+        click_limit(key) + FULL_SOURCE / (MOD_GLIDE_SECONDS * SR as f32)
+    }
+
+    /// The matrix glides, so neither a square LFO's edges nor a slot whose
+    /// destination is switched on and off under a held note click.
+    #[test]
+    fn modulation_glides_rather_than_clicks() {
+        let key = 45;
+        // A 20 Hz square takes Osc A from a quarter to three quarters of
+        // its level and back.
+        let params = full_level();
+        params.osc_a_level.set_value(0.5);
+        params.lfo1_shape.set_value(LfoShape::Square);
+        params.lfo1_rate.set_value(20.0);
+        route(&params, 1, ModSource::Lfo1, ModDestination::OscALevel, 0.25);
+        let played = render(&params, SR, 512, &chord([key]), &[], 24_000);
+        let steady = &played.out[0][2_400..];
+        let windows: Vec<f32> = steady.chunks(600).map(|w| w.iter().fold(0.0f32, |m, s| m.max(s.abs()))).collect();
+        let (low, high) = windows.iter().fold((f32::INFINITY, 0.0f32), |(l, h), &w| (l.min(w), h.max(w)));
+        assert!((high / FULL_SOURCE - 0.75).abs() < 0.05, "the square's top: {high}");
+        assert!((low / FULL_SOURCE - 0.25).abs() < 0.05, "the square's bottom: {low}");
+        let step = max_step(&played.out[0]);
+        assert!(step <= glide_limit(key), "a square edge clicks: {step}, past {}", glide_limit(key));
+
+        // Macro 1 takes Osc A to half its level through a slot whose
+        // destination comes and goes every 1,024 samples.
+        let params = full_level();
+        params.macro_1.set_value(1.0);
+        route(&params, 7, ModSource::Macro1, ModDestination::None, -0.5);
+        let destination = params.mod_slots()[6].1;
+        let played = render_changing(&params, SR, 64, &chord([key]), &[], 24_000, |at| {
+            destination.set_value(if at / 1_024 % 2 == 1 { ModDestination::OscALevel } else { ModDestination::None });
+        });
+        let steady = &played.out[0][4_800..];
+        let quietest = steady.chunks(512).map(|w| w.iter().fold(0.0f32, |m, s| m.max(s.abs()))).fold(1.0, f32::min);
+        assert!((quietest / FULL_SOURCE - 0.5).abs() < 0.05, "the slot never took effect: {quietest}");
+        let step = max_step(&played.out[0]);
+        assert!(step <= glide_limit(key), "switching the slot clicks: {step}, past {}", glide_limit(key));
+    }
+
+    /// Each destination is its parameter's, moved along its parameter's own
+    /// range, as the host's knob moves it.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn each_destination_moves_its_parameter_along_its_range() {
+        let params = StratumParams::default();
+        let infos = params.param_infos();
+        let mut ids: Vec<u32> = TARGETS.iter().map(|target| target.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), DESTINATIONS, "two destinations move one parameter");
+        for (d, target) in TARGETS.iter().enumerate() {
+            let name = ModDestination::at(d).name();
+            let info = infos.iter().find(|info| info.id == target.id).expect("a parameter");
+            assert_eq!(info.name, name, "destination {d}");
+            for share in [0.0, 0.1, 0.37, 0.5, 0.8, 1.0] {
+                let plain = info.range.denormalize(share);
+                let engine = plain as f32 * target.scale;
+                let got = f64::from(target.taper.normalize(engine));
+                assert!((got - share).abs() < 1e-4, "{name} at {share}: {got}");
+                let back = f64::from(target.taper.denormalize(share as f32) / target.scale);
+                assert!((back - plain).abs() <= plain.abs() * 1e-4 + 1e-4, "{name} at {share}: {back}, not {plain}");
+            }
+        }
+    }
+
+    /// Every destination, moved all the way either way by fast and slow,
+    /// voice and shared sources, in both oscillator modes, plays finite and
+    /// bounded, and the same in blocks of 64 as of 512.
+    #[test]
+    fn every_destination_stays_finite_bounded_and_independent_of_block_size() {
+        let notes = [
+            NoteEvent::on(0, 1, 40, 1.0),
+            NoteEvent::on(500, 2, 64, 0.3),
+            NoteEvent::on(900, 3, 88, 0.8),
+            NoteEvent::off(5_000, 1, 40, 0.0),
+            NoteEvent::off(6_000, 3, 88, 0.0),
+        ];
+        let sources = [ModSource::Lfo1, ModSource::Env2, ModSource::Random, ModSource::Key, ModSource::Macro1];
+        for granular in [false, true] {
+            for first in (0..DESTINATIONS).step_by(16) {
+                let params = every_source(TableChoice::StruckBell, 0.5);
+                params.filt1_resonance.set_value(0.9);
+                params.filt2_on.set_value(true);
+                params.osc_a_warp_mode.set_value(WarpMode::Spectral);
+                params.osc_b_warp_mode.set_value(WarpMode::Fm);
+                params.osc_b_unison.set_value(4);
+                params.lfo1_shape.set_value(LfoShape::Square);
+                params.lfo1_rate.set_value(13.0);
+                params.macro_1.set_value(1.0);
+                params.env2_attack.set_value(0.05);
+                if granular {
+                    params.gran_a_mode.set_value(OscMode::Granular);
+                    params.gran_b_mode.set_value(OscMode::Granular);
+                }
+                for (n, d) in (first..DESTINATIONS.min(first + 16)).enumerate() {
+                    let amount = if n % 2 == 0 { 1.0 } else { -1.0 };
+                    route(&params, n + 1, sources[n % sources.len()], ModDestination::at(d), amount);
+                }
+                let what = format!("granular {granular}, destinations from {first}");
+                let played = render(&params, SR, 64, &notes, &[], 12_000);
+                assert_finite(&played.out, &what);
+                assert!(peak(&played.out) > 0.0, "{what}: silent");
+                // Resonance moved to its top may ring past full scale, but
+                // nothing runs away.
+                assert!(peak(&played.out) < 4.0, "{what}: peak {}", peak(&played.out));
+                let blocks = render(&params, SR, 512, &notes, &[], 12_000);
+                assert!(blocks.out == played.out, "{what}: the block size changed the sound");
+            }
+        }
+    }
+
     // ── Real-time safety ───────────────────────────────────────────
 
     /// Neither `process` (starting, stealing, releasing and choking notes,
     /// CLAP and MIDI, more than the pool holds, while every parameter changes,
     /// the filter's type, filter 2's on and routing, both slots' modes, both
-    /// warp modes and both unison counts among them,
+    /// warp modes, both unison counts and every mod slot among them,
     /// and taking in newly loaded samples) nor `reset` allocates. The event
     /// lists have room reserved, as AURA's CLAP wrapper does.
     #[test]
@@ -5103,6 +5920,15 @@ mod tests {
             }
             params.gran_a_source.set_index(u32::from(i / 2) % 2);
             params.gran_b_source.set_index(u32::from(i / 2 + 1) % 2);
+            // Every mod slot routing a source in turn to a destination in
+            // turn, every source and destination among them, and each slot
+            // now and then empty.
+            for (n, (source, destination, amount)) in params.mod_slots().into_iter().enumerate() {
+                let n = u32::try_from(n).expect("a slot") + u32::from(i);
+                source.set_index(n % 16);
+                destination.set_index((3 * n) % 47);
+                amount.set_value(if n % 2 == 0 { 0.7 } else { -0.4 });
+            }
             let ends = [(210, 5.0, 500.0), (220, 1.0, 200.0), (230, 0.0, 1.0), (240, 0.0, 1.0), (250, 1.0, 0.0)];
             let more = [(260, -24.0, 24.0), (270, 1_200.0, 0.0)];
             for (id, low, high) in ends.into_iter().chain(more) {
@@ -5374,6 +6200,56 @@ mod tests {
             percent,
             &CPU_BUDGET,
         );
+    }
+
+    /// The same patch as [`sixteen_voices_fit_the_cpu_budget`], with all 16
+    /// mod slots routed to varied destinations, most from sources that move
+    /// every sample: each voice moves both positions, both warp amounts,
+    /// filter 1's cutoff, resonance and drive, levels, envelopes and an
+    /// LFO's rate, so reads its tables at places and warps of its own each
+    /// sample and works out its own moved values and filter coefficients
+    /// every [`crate::mod_matrix::MOD_CONTROL_SAMPLES`] samples. Like the
+    /// other wavetable timing tests, it adds one feature, the matrix, to
+    /// that patch, and is timed against the wavetable budget, [`CPU_BUDGET`].
+    #[test]
+    fn sixteen_voices_with_every_mod_slot_routed_fit_the_cpu_budget() {
+        let params = every_source(TableChoice::VowelWalk, 0.5);
+        params.filt1_cutoff.set_value(2_000.0);
+        params.filt1_resonance.set_value(0.5);
+        params.filt1_drive.set_value(0.5);
+        params.lfo1_rate.set_value(5.0);
+        params.lfo2_rate.set_value(0.7);
+        params.lfo2_shape.set_value(LfoShape::Triangle);
+        params.lfo3_rate.set_value(3.0);
+        params.lfo3_shape.set_value(LfoShape::SampleAndHold);
+        params.env2_attack.set_value(2.0);
+        params.env3_decay.set_value(3.0);
+        params.env3_sustain.set_value(0.2);
+        params.macro_1.set_value(0.5);
+        params.macro_2.set_value(0.5);
+        let slots = [
+            (ModSource::Lfo1, ModDestination::OscAPosition, 0.3),
+            (ModSource::Lfo2, ModDestination::OscBPosition, -0.3),
+            (ModSource::Env2, ModDestination::Filter1Cutoff, 0.4),
+            (ModSource::Lfo3, ModDestination::Env2Decay, 0.3),
+            (ModSource::Lfo1, ModDestination::Filter1Resonance, 0.2),
+            (ModSource::Velocity, ModDestination::OscALevel, -0.2),
+            (ModSource::Key, ModDestination::OscBLevel, 0.2),
+            (ModSource::Env3, ModDestination::OscAWarpAmount, 0.5),
+            (ModSource::Lfo2, ModDestination::OscBWarpAmount, 0.3),
+            (ModSource::Random, ModDestination::Filter1Drive, 0.3),
+            (ModSource::Lfo3, ModDestination::Env2Sustain, 0.3),
+            (ModSource::Env2, ModDestination::SubLevel, -0.2),
+            (ModSource::Macro1, ModDestination::NoiseLevel, 0.1),
+            (ModSource::Env2, ModDestination::AmpSustain, -0.2),
+            (ModSource::Lfo3, ModDestination::Env3Decay, 0.2),
+            (ModSource::Macro2, ModDestination::Lfo1Rate, 0.3),
+        ];
+        for (slot, (source, destination, amount)) in slots.into_iter().enumerate() {
+            route(&params, slot + 1, source, destination, amount);
+        }
+        let percent = cpu_percent(&params, 0);
+        report_cpu("16 voices of every source through filter 1, all 16 mod slots routed", percent, &CPU_BUDGET);
     }
 
     /// The same with both slots granular at their most grains: density at

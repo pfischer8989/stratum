@@ -150,8 +150,8 @@ did. Turning it on or off, or to the other routing, under a held note
 crossfades over 20 ms. In unison it filters each side. The faceplate's
 FILTER 2 controls are not wired yet: hosts can automate it.
 
-The modulation sources (`src/modulation.rs`) run in every voice, but nothing
-routes them yet, so they change no sound: the mod matrix comes later. ENV 1 is
+The modulation sources (`src/modulation.rs`) run in every voice, for the mod
+matrix below to route. ENV 1 is
 the amp envelope. ENV 2 and ENV 3 are envelopes of their own in each note,
 shaped as ENV 1 is, set by Env 2 Attack, Decay, Sustain and Release (IDs 540,
 550, 560 and 570, text keys `env2.attack` and so on) and Env 3's (580 to
@@ -172,10 +172,39 @@ mod wheel (MIDI CC 1) and aftertouch (MIDI channel pressure) are shared, from
 all at their defaults. The faceplate's ENV, LFO and MACROS controls are not
 wired yet: hosts can automate the parameters.
 
+The mod matrix (`src/mod_matrix.rs`) has 16 slots. Slot n's Source,
+Destination and Amount are IDs 800 + 10 (n - 1), plus 0, 1 and 2 (`modN.source`,
+`modN.destination` and `modN.amount`), so 800 to 952. Source is None, Env 1,
+Env 2, Env 3, LFO 1, LFO 2, LFO 3, Random, Velocity, Key, Mod Wheel,
+Aftertouch or Macro 1 to 4; Destination is None or one of 46 parameters: each
+oscillator's Position, Warp Amount and Level, each slot's Grain Size, Density,
+Position, Spray, Frame Spray, Pitch and Pitch Scatter, each filter's Cutoff,
+Resonance and Drive, the Sub and Noise levels, each envelope's Attack, Decay,
+Sustain and Release, and each LFO's Rate and Depth. New sources and
+destinations go at the end of their lists. Amount runs from -1 to 1, default 0.
+A slot adds its source times its amount to where its destination's parameter
+sits along its range, as the host's knob moves it, and the sum is kept within
+the range: at an amount of 1, a source at its full value moves the destination
+across its whole range (a cutoff by its whole 20 Hz to 20 kHz, in equal
+intervals). Slots on one destination add up. Each voice is moved by its own
+envelopes, random value, velocity and key, and every voice by the LFOs, mod
+wheel, aftertouch and macros; the LFOs' rates and depths are shared, so only
+those shared sources move them. The parameter itself never moves: the host
+shows and automates its own value. Each destination glides to where its slots
+put it, across its whole range in no less than 1 ms, so a square LFO, a Sample
+and Hold step or a slot changed under a note does not click. Each voice works
+out its moved values, and the filter coefficients they make, every 32 samples
+(and on its note's first), and goes between them linearly. A slot with no
+source, no destination or an amount of 0 routes nothing, and with every slot
+so, the default and every factory preset's, every sound is unchanged to the
+bit. The faceplate's MOD MATRIX is not wired yet: hosts can automate the
+slots.
+
 CI also times 16 voices playing every source through the filter in a release
 build at 48 kHz, once with both slots as wavetables, once with both warped
 (Osc A by FM, Osc B by Sync, against the wavetable budget), once through
-filter 2 in series as well (against the wavetable budget), once with both at
+filter 2 in series as well (against the wavetable budget), once with all 16
+mod slots routed (against the wavetable budget), once with both at
 8 unison copies, without and with filter 2 (against the unison budget), and
 once with both granular at their most grains (32 a note in each slot), with 1
 and with 8 unison copies, and prints the share of one core they take. Each has its own budget, set in `src/lib.rs` (`CPU_BUDGET`,

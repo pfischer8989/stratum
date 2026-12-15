@@ -5,10 +5,11 @@
 //!
 //! Every preset leaves both oscillators' warps off (`src/warp.rs`), plays
 //! one unison copy of each, plays in Poly (`src/synth.rs`), leaves filter 2
-//! off, at its defaults (`src/filter.rs`), and leaves every modulation
-//! source's settings at their defaults (`src/modulation.rs`): they all
-//! predate the warps, the unison, the voice modes, filter 2 and the
-//! modulation sources, and sound as they did before them.
+//! off, at its defaults (`src/filter.rs`), leaves every modulation
+//! source's settings at their defaults (`src/modulation.rs`) and leaves
+//! every mod slot empty (`src/mod_matrix.rs`): they all predate the warps,
+//! the unison, the voice modes, filter 2, the modulation sources and the mod
+//! matrix, and sound as they did before them.
 //!
 //! The first ten play both oscillator slots as wavetables. The five after
 //! them, also a starter set for Paul to replace, show off the hybrid: one
@@ -89,6 +90,54 @@ const MACRO1_VALUE: u32 = 700;
 const MACRO2_VALUE: u32 = 701;
 const MACRO3_VALUE: u32 = 702;
 const MACRO4_VALUE: u32 = 703;
+const MOD1_SOURCE: u32 = 800;
+const MOD1_DESTINATION: u32 = 801;
+const MOD1_AMOUNT: u32 = 802;
+const MOD2_SOURCE: u32 = 810;
+const MOD2_DESTINATION: u32 = 811;
+const MOD2_AMOUNT: u32 = 812;
+const MOD3_SOURCE: u32 = 820;
+const MOD3_DESTINATION: u32 = 821;
+const MOD3_AMOUNT: u32 = 822;
+const MOD4_SOURCE: u32 = 830;
+const MOD4_DESTINATION: u32 = 831;
+const MOD4_AMOUNT: u32 = 832;
+const MOD5_SOURCE: u32 = 840;
+const MOD5_DESTINATION: u32 = 841;
+const MOD5_AMOUNT: u32 = 842;
+const MOD6_SOURCE: u32 = 850;
+const MOD6_DESTINATION: u32 = 851;
+const MOD6_AMOUNT: u32 = 852;
+const MOD7_SOURCE: u32 = 860;
+const MOD7_DESTINATION: u32 = 861;
+const MOD7_AMOUNT: u32 = 862;
+const MOD8_SOURCE: u32 = 870;
+const MOD8_DESTINATION: u32 = 871;
+const MOD8_AMOUNT: u32 = 872;
+const MOD9_SOURCE: u32 = 880;
+const MOD9_DESTINATION: u32 = 881;
+const MOD9_AMOUNT: u32 = 882;
+const MOD10_SOURCE: u32 = 890;
+const MOD10_DESTINATION: u32 = 891;
+const MOD10_AMOUNT: u32 = 892;
+const MOD11_SOURCE: u32 = 900;
+const MOD11_DESTINATION: u32 = 901;
+const MOD11_AMOUNT: u32 = 902;
+const MOD12_SOURCE: u32 = 910;
+const MOD12_DESTINATION: u32 = 911;
+const MOD12_AMOUNT: u32 = 912;
+const MOD13_SOURCE: u32 = 920;
+const MOD13_DESTINATION: u32 = 921;
+const MOD13_AMOUNT: u32 = 922;
+const MOD14_SOURCE: u32 = 930;
+const MOD14_DESTINATION: u32 = 931;
+const MOD14_AMOUNT: u32 = 932;
+const MOD15_SOURCE: u32 = 940;
+const MOD15_DESTINATION: u32 = 941;
+const MOD15_AMOUNT: u32 = 942;
+const MOD16_SOURCE: u32 = 950;
+const MOD16_DESTINATION: u32 = 951;
+const MOD16_AMOUNT: u32 = 952;
 const GRAN_A_MODE: u32 = 200;
 const GRAN_A_SOURCE: u32 = 201;
 const GRAN_A_SIZE_MS: u32 = 210;
@@ -113,9 +162,9 @@ const GRAN_B_WINDOW: u32 = 285;
 const GRAN_B_FREEZE: u32 = 295;
 
 /// A patch's values, then every modulation source's settings at their
-/// defaults: every preset predates the modulation sources, and loading one
-/// must not leave an envelope, an LFO or a macro where the sound before set
-/// it.
+/// defaults and every mod slot empty: every preset predates the modulation
+/// sources and the mod matrix, and loading one must not leave an envelope,
+/// an LFO, a macro or a mod slot where the sound before set it.
 macro_rules! with_modulation_at_defaults {
     ($($value:expr),* $(,)?) => {
         &[
@@ -144,6 +193,54 @@ macro_rules! with_modulation_at_defaults {
             (MACRO2_VALUE, 0.0),
             (MACRO3_VALUE, 0.0),
             (MACRO4_VALUE, 0.0),
+            (MOD1_SOURCE, 0.0),
+            (MOD1_DESTINATION, 0.0),
+            (MOD1_AMOUNT, 0.0),
+            (MOD2_SOURCE, 0.0),
+            (MOD2_DESTINATION, 0.0),
+            (MOD2_AMOUNT, 0.0),
+            (MOD3_SOURCE, 0.0),
+            (MOD3_DESTINATION, 0.0),
+            (MOD3_AMOUNT, 0.0),
+            (MOD4_SOURCE, 0.0),
+            (MOD4_DESTINATION, 0.0),
+            (MOD4_AMOUNT, 0.0),
+            (MOD5_SOURCE, 0.0),
+            (MOD5_DESTINATION, 0.0),
+            (MOD5_AMOUNT, 0.0),
+            (MOD6_SOURCE, 0.0),
+            (MOD6_DESTINATION, 0.0),
+            (MOD6_AMOUNT, 0.0),
+            (MOD7_SOURCE, 0.0),
+            (MOD7_DESTINATION, 0.0),
+            (MOD7_AMOUNT, 0.0),
+            (MOD8_SOURCE, 0.0),
+            (MOD8_DESTINATION, 0.0),
+            (MOD8_AMOUNT, 0.0),
+            (MOD9_SOURCE, 0.0),
+            (MOD9_DESTINATION, 0.0),
+            (MOD9_AMOUNT, 0.0),
+            (MOD10_SOURCE, 0.0),
+            (MOD10_DESTINATION, 0.0),
+            (MOD10_AMOUNT, 0.0),
+            (MOD11_SOURCE, 0.0),
+            (MOD11_DESTINATION, 0.0),
+            (MOD11_AMOUNT, 0.0),
+            (MOD12_SOURCE, 0.0),
+            (MOD12_DESTINATION, 0.0),
+            (MOD12_AMOUNT, 0.0),
+            (MOD13_SOURCE, 0.0),
+            (MOD13_DESTINATION, 0.0),
+            (MOD13_AMOUNT, 0.0),
+            (MOD14_SOURCE, 0.0),
+            (MOD14_DESTINATION, 0.0),
+            (MOD14_AMOUNT, 0.0),
+            (MOD15_SOURCE, 0.0),
+            (MOD15_DESTINATION, 0.0),
+            (MOD15_AMOUNT, 0.0),
+            (MOD16_SOURCE, 0.0),
+            (MOD16_DESTINATION, 0.0),
+            (MOD16_AMOUNT, 0.0),
         ]
     };
 }
@@ -1076,6 +1173,8 @@ mod tests {
         assert_eq!(shown("drifting-comb-texture", OSC_B_WARP_MODE), "Off");
         assert_eq!(shown("round-sub-bass", VOICE_MODE), "Poly");
         assert_eq!(shown("round-sub-bass", FILT2_ROUTING), "Series");
+        assert_eq!(shown("round-sub-bass", MOD1_SOURCE), "None");
+        assert_eq!(shown("frozen-vowel-cloud", MOD16_DESTINATION), "None");
         assert_eq!(routing(FilterRouting::Parallel), 1.0);
         assert_eq!((enabled(false), enabled(true)), (0.0, 1.0));
         assert_eq!(warp(WarpMode::Quantize), 5.0);
@@ -1144,6 +1243,38 @@ mod tests {
             }
         }
         assert_eq!(lfo_shape(LfoShape::SampleAndHold), 5.0);
+    }
+
+    /// Every preset leaves every mod slot empty, None to None at an amount
+    /// of 0, so each sounds as it did before there was a mod matrix, and a
+    /// preset loaded after a sound that used one empties it.
+    #[test]
+    fn every_preset_leaves_every_mod_slot_empty() {
+        let fresh = StratumParams::default();
+        let slots = [
+            [MOD1_SOURCE, MOD1_DESTINATION, MOD1_AMOUNT],
+            [MOD2_SOURCE, MOD2_DESTINATION, MOD2_AMOUNT],
+            [MOD3_SOURCE, MOD3_DESTINATION, MOD3_AMOUNT],
+            [MOD4_SOURCE, MOD4_DESTINATION, MOD4_AMOUNT],
+            [MOD5_SOURCE, MOD5_DESTINATION, MOD5_AMOUNT],
+            [MOD6_SOURCE, MOD6_DESTINATION, MOD6_AMOUNT],
+            [MOD7_SOURCE, MOD7_DESTINATION, MOD7_AMOUNT],
+            [MOD8_SOURCE, MOD8_DESTINATION, MOD8_AMOUNT],
+            [MOD9_SOURCE, MOD9_DESTINATION, MOD9_AMOUNT],
+            [MOD10_SOURCE, MOD10_DESTINATION, MOD10_AMOUNT],
+            [MOD11_SOURCE, MOD11_DESTINATION, MOD11_AMOUNT],
+            [MOD12_SOURCE, MOD12_DESTINATION, MOD12_AMOUNT],
+            [MOD13_SOURCE, MOD13_DESTINATION, MOD13_AMOUNT],
+            [MOD14_SOURCE, MOD14_DESTINATION, MOD14_AMOUNT],
+            [MOD15_SOURCE, MOD15_DESTINATION, MOD15_AMOUNT],
+            [MOD16_SOURCE, MOD16_DESTINATION, MOD16_AMOUNT],
+        ];
+        for patch in &PATCHES {
+            for id in slots.into_iter().flatten() {
+                assert_eq!(value(patch, id), 0.0, "{}: param {id}", patch.key);
+                assert_eq!(Some(value(patch, id)), fresh.get_plain(id), "{}: param {id}", patch.key);
+            }
+        }
     }
 
     /// Every preset leaves filter 2 off, with every setting at its default,

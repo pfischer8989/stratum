@@ -1083,19 +1083,23 @@ mod wiring_tests {
         // them yet, and where one goes is Paul's call. Its screen shows how
         // far frame spray scatters grains. Nor do the Voice Mode, filter 2's
         // Cutoff, Resonance, Drive, Routing and On, and the modulation
-        // sources' settings (ENV 2 and ENV 3, the LFOs and the macros) yet,
-        // which the Phase 3 faceplate change wires.
+        // sources' settings (ENV 2 and ENV 3, the LFOs and the macros) and
+        // the mod matrix's 16 slots yet, which the Phase 3 faceplate change
+        // wires.
         let mut unwired: Vec<u32> =
             Params::default().param_infos().iter().map(|info| info.id).filter(|id| !wired.contains(id)).collect();
         unwired.sort_unstable();
         let envelopes = [540, 550, 560, 570, 580, 590, 600, 610];
         let lfos = [620, 621, 622, 623, 630, 631, 632, 633, 640, 641, 642, 643];
         let macros = [700, 701, 702, 703];
+        // Each slot's Source, Destination and Amount.
+        let mod_slots = (800..=950).step_by(10).flat_map(|slot| [slot, slot + 1, slot + 2]);
         let expected: Vec<u32> = [250, 255, 270, 275, 340, 350, 360, 370, 380]
             .into_iter()
             .chain(envelopes)
             .chain(lfos)
             .chain(macros)
+            .chain(mod_slots)
             .chain([1010])
             .collect();
         assert_eq!(unwired, expected, "the parameters no control drives");
