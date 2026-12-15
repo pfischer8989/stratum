@@ -22,12 +22,22 @@ Level (120), Osc B Table (150), Osc B Position (160), Osc B Level (170), Filter
 1 Cutoff (300), Resonance (310), Drive (320) and Type (330), Sub Level (400),
 Noise Level (410), Amp Attack (500), Decay (510), Sustain (520) and Release
 (530), and Level (1000).
-Fifteen factory presets (`src/presets.rs`) are a starter set for Paul to
+Twenty-one factory presets (`src/presets.rs`) are a starter set for Paul to
 replace: CLAP hosts list them in their preset browsers. Each sets every
 parameter but Level, so loading one leaves the master volume as it was. The
-first ten play both slots as wavetables; the last five (Frame Spray Shimmer,
+first ten play both slots as wavetables; the next five (Frame Spray Shimmer,
 Frozen Vowel Cloud, Scattered Bell Grains, Drifting Comb Texture and Grain
 Grit Bass) play granular clouds read from the wavetables, with frame spray.
+Those fifteen leave the warps, the unison, the voice mode, filter 2, the
+modulation sources and the mod matrix at their defaults, and sound as they
+did before them. The last six show those off, each warping an oscillator by a
+mode of its own: Wide Bend Stack (Bend, unison on both oscillators), Stepped
+Acid Line (Quantize, Legato, filter 2 in series), Sync Sweep Lead (Sync,
+Mono), Formant Vowel Morph (Formant, filter 2 in parallel, Macros 1 and 2),
+FM Glass Keys (FM) and Spectral Stretch Drift (Spectral). Each routes some
+of the envelopes, LFOs, random, velocity, key, the mod wheel, aftertouch and
+the macros through the mod matrix. They play both slots as wavetables and set
+no effects, as there are none yet.
 Paul signed off the faceplate mockup by merging
 its pull request on Dec 10, 2026 (see
 "Faceplate").
@@ -90,8 +100,8 @@ steps. Spectral stretches the spectrum instead, moving harmonic k to k^(1 +
 amount) at the same pitch: each voice makes its own stretched cycle from the
 table's spectra (`src/spectral.rs`), remade and crossfaded every 10 ms while
 the amount, position or table moves. Both
-start off, so a new instance, every factory preset and earlier projects sound
-exactly as they did; a mode change under a held note crossfades over 20 ms.
+start off, so a new instance, the first fifteen factory presets and earlier
+projects sound exactly as they did; a mode change under a held note crossfades over 20 ms.
 A warp that reads the cycle faster reads a table level with fewer harmonics,
 so it aliases less. Sync's jump, with the bend in its slope, is smoothed
 over four samples, and on high notes its sped-up read is slowed smoothly
@@ -110,8 +120,8 @@ of hard left and right at 2 copies, up to 90 % at 8, with the copies between
 spread evenly. Each copy's gain is set so that, detuned, the copies together
 are about as loud as one. A count change under a held note fades the copies
 in and out over 20 ms. Both start at 1, which plays exactly as before, the
-same on both sides, so a new instance, every factory preset and earlier
-projects sound as they did. Warps apply to every copy; for FM, each copy reads
+same on both sides, so a new instance, the first fifteen factory presets and
+earlier projects sound as they did. Warps apply to every copy; for FM, each copy reads
 the other slot's wave at that copy's own pitch, so FM stays harmonic and the
 other slot's unison never changes it.
 Grains ignore the unison. Each oscillator's UNISON knob on the faceplate sets
@@ -145,8 +155,8 @@ up to 24 dB into a soft saturation inside the feedback loop), Routing (370,
 `filt2.on`, default off). In series, filter 2 filters what filter 1 lets
 through; in parallel, each filters the mix and the voice is half of each.
 Off, the default, filter 2 is out of the signal path and not run at all, so a
-new instance, every factory preset and earlier projects sound exactly as they
-did. Turning it on or off, or to the other routing, under a held note
+new instance, the first fifteen factory presets and earlier projects sound
+exactly as they did. Turning it on or off, or to the other routing, under a held note
 crossfades over 20 ms. In unison it filters each side. The faceplate's
 FILTER 2 controls are not wired yet: hosts can automate it.
 
@@ -168,8 +178,9 @@ to 1, drawn when its envelope starts, its Velocity from 0 to 1 and its Key,
 mod wheel (MIDI CC 1) and aftertouch (MIDI channel pressure) are shared, from
 0 to 1, and glide to each new value within 10 ms; Reset All Controllers (CC
 121) sets both to 0. Macro 1 to 4 (IDs 700 to 703, `macro1.value` to
-`macro4.value`) run from 0 to 1, default 0. Every factory preset leaves them
-all at their defaults. The faceplate's ENV, LFO and MACROS controls are not
+`macro4.value`) run from 0 to 1, default 0. The first fifteen factory presets
+leave them all at their defaults; every factory preset leaves the macros at 0,
+for the player to raise. The faceplate's ENV, LFO and MACROS controls are not
 wired yet: hosts can automate the parameters.
 
 The mod matrix (`src/mod_matrix.rs`) has 16 slots. Slot n's Source,
@@ -196,8 +207,8 @@ and Hold step or a slot changed under a note does not click. Each voice works
 out its moved values, and the filter coefficients they make, every 32 samples
 (and on its note's first), and goes between them linearly. A slot with no
 source, no destination or an amount of 0 routes nothing, and with every slot
-so, the default and every factory preset's, every sound is unchanged to the
-bit. The faceplate's MOD MATRIX is not wired yet: hosts can automate the
+so, the default and the first fifteen factory presets', every sound is
+unchanged to the bit. The faceplate's MOD MATRIX is not wired yet: hosts can automate the
 slots.
 
 Each slot can also play a wavetable imported from a WAV file

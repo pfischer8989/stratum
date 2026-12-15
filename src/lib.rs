@@ -8,7 +8,7 @@
 //! of 16 voices (or one, in Mono and Legato) and shaped by filter 1, filter 2
 //! (off to begin with) and the amp envelope. The modulation sources
 //! (`src/modulation.rs`) move them through a 16-slot mod matrix
-//! (`src/mod_matrix.rs`), empty to begin with. Fifteen factory presets
+//! (`src/mod_matrix.rs`), empty to begin with. Twenty-one factory presets
 //! (`src/presets.rs`) set them up. Each slot can also play a wavetable
 //! imported from a WAV file (`src/table_import.rs`). The plugin state keeps
 //! any loaded sample and imported table (`src/saved_sample.rs`). `vision.md`
@@ -3947,10 +3947,11 @@ mod tests {
     }
 
     /// Both slots start at one unison copy, which plays the same on both
-    /// sides, to the bit: every factory preset, and every source playing with
-    /// both oscillators warped (Osc A by FM from Osc B) or both slots
-    /// granular. With the tests above, which pin the sound, this keeps every
-    /// sound from before the unison as it was, now on both sides.
+    /// sides, to the bit: every factory preset at one copy in each slot, and
+    /// every source playing with both oscillators warped (Osc A by FM from
+    /// Osc B) or both slots granular. With the tests above, which pin the
+    /// sound, this keeps every sound from before the unison as it was, now
+    /// on both sides.
     #[test]
     fn one_unison_copy_plays_the_same_on_both_sides() {
         let fresh = StratumParams::default();
@@ -3971,7 +3972,9 @@ mod tests {
         for preset in crate::presets::factory_presets() {
             let params = StratumParams::default();
             assert!(aura::apply_factory_preset(&params, preset), "{}", preset.key);
-            patches.push((preset.key, params));
+            if params.osc_a_unison.value() == 1 && params.osc_b_unison.value() == 1 {
+                patches.push((preset.key, params));
+            }
         }
         for (what, params) in patches {
             let played = render(&params, SR, 512, &notes, &[], 16_000);
@@ -7016,6 +7019,36 @@ mod tests {
             percent,
             &UNISON_CPU_BUDGET,
         );
+    }
+
+    /// The factory presets after the first fifteen, which show off the
+    /// warps, the unison, filter 2, the voice modes and the mod matrix: each,
+    /// sixteen voices of it held, timed against the budget its patch falls
+    /// under, [`UNISON_CPU_BUDGET`] if it plays either slot in unison,
+    /// otherwise [`MOD_MATRIX_CPU_BUDGET`] if it routes any mod slot, and
+    /// otherwise the wavetable budget, [`CPU_BUDGET`]. They play both slots
+    /// as wavetables. In Mono and Legato only the newest note sounds.
+    #[test]
+    fn the_later_factory_presets_fit_the_cpu_budget() {
+        for patch in &crate::presets::PATCHES[crate::presets::EARLIER_PRESETS..] {
+            let params = StratumParams::default();
+            let preset =
+                crate::presets::factory_presets().iter().find(|preset| preset.key == patch.key).expect("listed");
+            assert!(aura::apply_factory_preset(&params, preset), "{}", patch.key);
+            let unison = params.osc_a_unison.value() > 1 || params.osc_b_unison.value() > 1;
+            let routed = params.mod_slots().iter().any(|(source, destination, _)| {
+                crate::mod_matrix::route(source.value().to_index(), destination.value().to_index()).is_some()
+            });
+            let budget = if unison {
+                &UNISON_CPU_BUDGET
+            } else if routed {
+                &MOD_MATRIX_CPU_BUDGET
+            } else {
+                &CPU_BUDGET
+            };
+            let percent = cpu_percent(&params, 0);
+            report_cpu(&format!("16 voices of the {} factory preset", patch.name), percent, budget);
+        }
     }
 
     /// The same as [`sixteen_granular_voices_fit_the_cpu_budget`] with both
