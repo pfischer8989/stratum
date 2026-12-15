@@ -8,7 +8,9 @@
 //! of 16 voices (or one, in Mono and Legato) and shaped by filter 1, filter 2
 //! (off to begin with) and the amp envelope. The modulation sources
 //! (`src/modulation.rs`) move them through a 16-slot mod matrix
-//! (`src/mod_matrix.rs`), empty to begin with. Twenty-one factory presets
+//! (`src/mod_matrix.rs`), empty to begin with. A delay and then a reverb
+//! (`src/effects.rs`) play on the voices' mix before the master level, both
+//! off to begin with. Twenty-one factory presets
 //! (`src/presets.rs`) set them up. Each slot can also play a wavetable
 //! imported from a WAV file (`src/table_import.rs`). The plugin state keeps
 //! any loaded sample and imported table (`src/saved_sample.rs`). `vision.md`
@@ -28,8 +30,10 @@ use std::thread::JoinHandle;
 use aura::prelude::*;
 use aura::{MidiStatus, UmpEvent, NOTE_UNSPECIFIED};
 
+mod delay;
 mod displays;
 mod editor;
+mod effects;
 mod envelope;
 mod factory_tables;
 mod fft;
@@ -49,6 +53,7 @@ mod mod_matrix;
 mod modulation;
 mod oscillator;
 mod presets;
+mod reverb;
 // The faceplate's LOAD key loads a sample through
 // `StratumParams::load_sample`; some of the bank's other ways in are for the
 // tests.
@@ -68,6 +73,7 @@ mod wav;
 mod warp;
 mod wavetable;
 
+use crate::effects::{DelaySettings, ReverbSettings};
 use crate::envelope::Adsr;
 use crate::factory_tables::TableChoice;
 use crate::filter::{Filter2Settings, FilterRouting, FilterSettings, FilterType};
@@ -1025,6 +1031,126 @@ pub struct StratumParams {
     #[param(id = 1010, name = "Voice Mode", group = "Voice", default = 0)]
     pub voice_mode: EnumParam<VoiceMode>,
 
+    /// The reverb's size (`src/reverb.rs`): how far every delay in its plate
+    /// is scaled, from half its length at 0, through the plate as designed
+    /// at 0.5, to twice its length at 1. It glides, so moving it bends the
+    /// tail's pitch a little instead of clicking. The faceplate's REVERB
+    /// SIZE, not wired yet.
+    #[param(
+        id = 960,
+        name = "Reverb Size",
+        group = "Reverb",
+        range = "linear(0, 1)",
+        default = 0.5,
+        smooth = "linear(200)"
+    )]
+    pub reverb_size: FloatParam,
+
+    /// The reverb's decay: how long its tail takes to fall 60 dB at low
+    /// frequencies, whatever the size. The highs die sooner.
+    #[param(
+        id = 961,
+        name = "Reverb Decay",
+        group = "Reverb",
+        range = "log(0.3, 12)",
+        default = 2.0,
+        unit = "s",
+        smooth = "linear(50)"
+    )]
+    pub reverb_decay: FloatParam,
+
+    /// A high shelf on the reverb at 1.5 kHz: −1 takes 12 dB off above it, 0
+    /// is flat and 1 adds 12 dB.
+    #[param(
+        id = 962,
+        name = "Reverb Tone",
+        group = "Reverb",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub reverb_tone: FloatParam,
+
+    /// How much reverb is heard: the dry sound stays at full level up to
+    /// 0.5 while the reverb rises to full, then falls to silence at 1, all
+    /// reverb. 0 to begin with: even switched on, the dry sound then passes
+    /// through to the bit.
+    #[param(
+        id = 963,
+        name = "Reverb Mix",
+        group = "Reverb",
+        range = "linear(0, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub reverb_mix: FloatParam,
+
+    /// The reverb's power switch: the faceplate's REVERB power LED. Off to
+    /// begin with, so the reverb is not run at all and a new instance, and
+    /// every project saved before there was a reverb, plays exactly as it
+    /// did. Switching it fades the reverb in or out over 10 ms; switched on
+    /// again, it starts from silence.
+    #[param(id = 964, name = "Reverb On", group = "Reverb", default = false)]
+    pub reverb_on: BoolParam,
+
+    /// How long until each of the delay's repeats (`src/delay.rs`). It
+    /// glides, and the repeats are read between samples, so moving it bends
+    /// their pitch like a tape echo instead of clicking.
+    #[param(
+        id = 970,
+        name = "Delay Time",
+        group = "Delay",
+        range = "log(10, 1000)",
+        default = 375.0,
+        unit = "ms",
+        smooth = "linear(100)"
+    )]
+    pub delay_time: FloatParam,
+
+    /// How much of each repeat comes round again: 0 is one repeat. It stops
+    /// short of 1, so the repeats always die away.
+    #[param(
+        id = 971,
+        name = "Delay Feedback",
+        group = "Delay",
+        range = "linear(0, 0.95)",
+        default = 0.35,
+        smooth = "linear(10)"
+    )]
+    pub delay_feedback: FloatParam,
+
+    /// A filter on every repeat, inside the feedback, so each is filtered
+    /// again: below 0 a low pass, down to 1 kHz at −1, darkens the repeats;
+    /// above 0 a high pass, up to 1 kHz at 1, thins them; 0 leaves them
+    /// unfiltered.
+    #[param(
+        id = 972,
+        name = "Delay Tone",
+        group = "Delay",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub delay_tone: FloatParam,
+
+    /// How much of the repeats is heard, by the reverb's Mix law. 0 to begin
+    /// with: even switched on, the dry sound then passes through to the bit.
+    #[param(
+        id = 973,
+        name = "Delay Mix",
+        group = "Delay",
+        range = "linear(0, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub delay_mix: FloatParam,
+
+    /// The delay's power switch: the faceplate's DELAY power LED. Off to
+    /// begin with, as the reverb's is. The delay plays before the reverb, so
+    /// the reverb takes in its repeats.
+    #[param(id = 974, name = "Delay On", group = "Delay", default = false)]
+    pub delay_on: BoolParam,
+
     /// The master level.
     #[param(
         id = 1000,
@@ -1342,7 +1468,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The parameters' stable text keys, by ID, for presets and the AI schema.
 /// AURA has no place for them. Level has none yet.
-pub const PARAM_KEYS: [(u32, &str); 124] = [
+pub const PARAM_KEYS: [(u32, &str); 134] = [
     (100, "osc_a.wavetable"),
     (101, "osc_a.table_source"),
     (110, "osc_a.wt_pos"),
@@ -1467,6 +1593,16 @@ pub const PARAM_KEYS: [(u32, &str); 124] = [
     (951, "mod16.destination"),
     (952, "mod16.amount"),
     (1010, "voice.mode"),
+    (960, "reverb.size"),
+    (961, "reverb.decay"),
+    (962, "reverb.tone"),
+    (963, "reverb.mix"),
+    (964, "reverb.on"),
+    (970, "delay.time_ms"),
+    (971, "delay.feedback"),
+    (972, "delay.tone"),
+    (973, "delay.mix"),
+    (974, "delay.on"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1602,6 +1738,22 @@ impl PluginLogic for Stratum {
         let at_block_end = |param: &FloatParam| read_block(param, samples);
         let block_shared =
             (!read_shared).then(|| (lfo_settings(params, &block_lfos, at_block_end), macros(params, at_block_end)));
+        // The effects' power switches, which only change between blocks, and
+        // whether each effect runs in this block: on, or still fading out.
+        // One that does not run reads none of its settings as they move:
+        // they move on a whole block in one step, as an empty mod slot's
+        // amount does.
+        let (delay_on, reverb_on) = (params.delay_on.value(), params.reverb_on.value());
+        let [delay_runs, reverb_runs] = state.effects().begin_block(delay_on, reverb_on);
+        let delay_settings = [&params.delay_time, &params.delay_feedback, &params.delay_tone, &params.delay_mix];
+        let reverb_settings = [&params.reverb_size, &params.reverb_decay, &params.reverb_tone, &params.reverb_mix];
+        for (runs, settings) in [(delay_runs, delay_settings), (reverb_runs, reverb_settings)] {
+            if !runs {
+                for param in settings {
+                    read_block(param, samples);
+                }
+            }
+        }
         // The block's peak, for the MASTER meter. Read from what is output, so
         // the meter never changes the sound.
         let mut peak = 0.0f32;
@@ -1701,7 +1853,28 @@ impl PluginLogic for Stratum {
                     Routes::EMPTY
                 },
             };
-            let [left, right] = state.tick(at, &sources, &shaping, ends);
+            let voices = state.tick(at, &sources, &shaping, ends);
+            // Then the delay and the reverb, if either runs.
+            let [left, right] = if delay_runs || reverb_runs {
+                let delay = delay_runs.then(|| DelaySettings {
+                    on: delay_on,
+                    // The parameter is in milliseconds, the delay in seconds.
+                    time: params.delay_time.read() / 1000.0,
+                    feedback: params.delay_feedback.read(),
+                    tone: params.delay_tone.read(),
+                    mix: params.delay_mix.read(),
+                });
+                let reverb = reverb_runs.then(|| ReverbSettings {
+                    on: reverb_on,
+                    size: params.reverb_size.read(),
+                    decay: params.reverb_decay.read(),
+                    tone: params.reverb_tone.read(),
+                    mix: params.reverb_mix.read(),
+                });
+                state.effects().process(voices, delay.as_ref(), reverb.as_ref())
+            } else {
+                voices
+            };
             let level = params.level.read();
             let (left, right) = (left * level, right * level);
             peak = peak.max(left.abs()).max(right.abs());
@@ -1719,7 +1892,7 @@ impl PluginLogic for Stratum {
     }
 
     fn tail_length(state: &Self::DspState) -> u32 {
-        state.release_samples()
+        state.tail_samples()
     }
 
     /// The starter set in `src/presets.rs`, which CLAP hosts list.
@@ -2225,6 +2398,16 @@ mod tests {
             (951, "Mod 16 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
             (952, "Mod 16 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
             (1010, "Voice Mode", 0.0, 2.0, 0.0, ParamUnit::None),
+            (960, "Reverb Size", 0.0, 1.0, 0.5, ParamUnit::None),
+            (961, "Reverb Decay", 0.3, 12.0, 2.0, ParamUnit::Seconds),
+            (962, "Reverb Tone", -1.0, 1.0, 0.0, ParamUnit::None),
+            (963, "Reverb Mix", 0.0, 1.0, 0.0, ParamUnit::None),
+            (964, "Reverb On", 0.0, 1.0, 0.0, ParamUnit::None),
+            (970, "Delay Time", 10.0, 1_000.0, 375.0, ParamUnit::Milliseconds),
+            (971, "Delay Feedback", 0.0, 0.95, 0.35, ParamUnit::None),
+            (972, "Delay Tone", -1.0, 1.0, 0.0, ParamUnit::None),
+            (973, "Delay Mix", 0.0, 1.0, 0.0, ParamUnit::None),
+            (974, "Delay On", 0.0, 1.0, 0.0, ParamUnit::None),
             (1000, "Level", 0.0, 1.0, 0.8, ParamUnit::None),
         ];
         for (id, name, min, max, default, unit) in kept {
@@ -2516,6 +2699,16 @@ mod tests {
                 (951, "mod16.destination"),
                 (952, "mod16.amount"),
                 (1010, "voice.mode"),
+                (960, "reverb.size"),
+                (961, "reverb.decay"),
+                (962, "reverb.tone"),
+                (963, "reverb.mix"),
+                (964, "reverb.on"),
+                (970, "delay.time_ms"),
+                (971, "delay.feedback"),
+                (972, "delay.tone"),
+                (973, "delay.mix"),
+                (974, "delay.on"),
             ]
         );
         let ids = StratumParams::default().collect_values().0;
@@ -2660,6 +2853,16 @@ mod tests {
             (951, 46.0),
             (952, -0.875),
             (1010, 2.0),
+            (960, 0.8),
+            (961, 5.5),
+            (962, -0.4),
+            (963, 0.6),
+            (964, 1.0),
+            (970, 250.0),
+            (971, 0.7),
+            (972, 0.3),
+            (973, 0.45),
+            (974, 1.0),
             (1000, 0.3),
         ];
         let saved = StratumParams::default();
@@ -6512,12 +6715,279 @@ mod tests {
         assert!(same_to_the_bit(&plain, &routed(true)), "LFO 1 and Macro 1 routed as they move play differently");
     }
 
+    // ── Effects ────────────────────────────────────────────────────
+
+    /// Every source through filter 1, for the effects to play on.
+    fn effects_patch() -> StratumParams {
+        let params = every_source(TableChoice::VowelWalk, 0.4);
+        params.filt1_cutoff.set_value(3_000.0);
+        params.filt1_resonance.set_value(0.3);
+        params
+    }
+
+    /// Notes coming and going, for the effects to play on.
+    fn effects_notes() -> [NoteEvent; 3] {
+        [NoteEvent::on(1_024, 1, 45, 1.0), NoteEvent::on(3_000, 2, 76, 0.8), NoteEvent::off(9_000, 1, 45, 0.0)]
+    }
+
+    /// [`effects_patch`] with both effects set well away from their
+    /// defaults, but off.
+    fn effects_set_but_off() -> StratumParams {
+        let params = effects_patch();
+        params.reverb_size.set_value(0.9);
+        params.reverb_decay.set_value(8.0);
+        params.reverb_tone.set_value(-0.6);
+        params.reverb_mix.set_value(0.7);
+        params.delay_time.set_value(120.0);
+        params.delay_feedback.set_value(0.8);
+        params.delay_tone.set_value(0.5);
+        params.delay_mix.set_value(0.6);
+        params
+    }
+
+    /// Both effects start off, with Mix at 0. Off, whatever they are set
+    /// to, they change nothing; on at Mix 0, they run and the voices still
+    /// come through to the bit; switched on and off again before the notes,
+    /// they change nothing. With the tests above, which pin the sound, every
+    /// earlier sound stays as it was.
+    #[test]
+    fn the_effects_start_off_and_off_or_at_mix_0_change_nothing() {
+        let fresh = StratumParams::default();
+        assert!(!fresh.reverb_on.value() && !fresh.delay_on.value());
+        assert_eq!((fresh.reverb_mix.value(), fresh.delay_mix.value()), (0.0, 0.0));
+        let notes = effects_notes();
+        let plain = render(&effects_patch(), SR, 512, &notes, &[], 16_000);
+        assert!(peak(&plain.out) > 0.0);
+
+        let off = effects_set_but_off();
+        assert!(same_to_the_bit(&render(&off, SR, 512, &notes, &[], 16_000), &plain), "set, but off");
+
+        let at_mix_0 = effects_set_but_off();
+        at_mix_0.reverb_on.set_value(true);
+        at_mix_0.delay_on.set_value(true);
+        at_mix_0.reverb_mix.set_value(0.0);
+        at_mix_0.delay_mix.set_value(0.0);
+        assert!(same_to_the_bit(&render(&at_mix_0, SR, 512, &notes, &[], 16_000), &plain), "on, at Mix 0");
+
+        let switched = effects_set_but_off();
+        switched.reverb_on.set_value(true);
+        switched.delay_on.set_value(true);
+        let played = render_changing(&switched, SR, 512, &notes, &[], 16_000, |at| {
+            if at == 512 {
+                switched.reverb_on.set_value(false);
+                switched.delay_on.set_value(false);
+            }
+        });
+        assert!(played.out == plain.out, "on, then off before the notes");
+        assert!(played.ends == plain.ends, "the ends moved");
+    }
+
+    /// A project saved before the effects holds none of their parameters.
+    /// It loads with both off and at their defaults, and plays as its own
+    /// settings do.
+    #[test]
+    fn a_project_saved_before_the_effects_loads_with_them_off() {
+        let saved: [(u32, f64); 5] = [(100, 9.0), (110, 0.4), (170, 0.5), (300, 1_234.0), (1000, 0.3)];
+        // AURA's oldest state format: how many, then each ID and value.
+        let mut state = 5u32.to_le_bytes().to_vec();
+        for (id, value) in saved {
+            state.extend(id.to_le_bytes());
+            state.extend(value.to_le_bytes());
+        }
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &state));
+        let defaults = [(960, 0.5), (961, 2.0), (962, 0.0), (963, 0.0), (964, 0.0)]
+            .into_iter()
+            .chain([(970, 375.0), (971, 0.35), (972, 0.0), (973, 0.0), (974, 0.0)]);
+        for (id, default) in defaults {
+            assert_eq!(loaded.get_plain(id), Some(default), "param {id}");
+        }
+        assert!(!loaded.reverb_on.value() && !loaded.delay_on.value());
+
+        let by_hand = StratumParams::default();
+        for (id, value) in saved {
+            by_hand.set_plain(id, value);
+        }
+        let notes = [NoteEvent::on(0, 1, 57, 1.0), NoteEvent::off(9_000, 1, 57, 0.0)];
+        let played = render(&loaded, SR, 512, &notes, &[], 16_000);
+        assert!(peak(&played.out) > 0.0);
+        assert!(same_to_the_bit(&render(&by_hand, SR, 512, &notes, &[], 16_000), &played));
+    }
+
+    /// The delay at Mix 1 (all repeats) and Tone 0 plays the voices again,
+    /// Time later, and each repeat again Feedback times as loud, Time after
+    /// the one before. Before the first repeat there is silence.
+    #[test]
+    fn the_delay_plays_the_voices_again_time_later() {
+        let notes = [NoteEvent::on(0, 1, 57, 1.0), NoteEvent::off(2_000, 1, 57, 0.0)];
+        let dry = render(&full_level(), SR, 512, &notes, &[], 16_000);
+        assert!(peak(&dry.out) > 0.5 * FULL_SOURCE);
+        for feedback in [0.0, 0.5] {
+            let params = full_level();
+            params.delay_on.set_value(true);
+            params.delay_mix.set_value(1.0);
+            params.delay_feedback.set_value(feedback);
+            // 6,000 samples at 48 kHz: more than the note and its release.
+            params.delay_time.set_value(125.0);
+            let wet = render(&params, SR, 512, &notes, &[], 16_000);
+            #[allow(clippy::cast_possible_truncation)]
+            let second = feedback as f32;
+            for (side, (wet, dry)) in wet.out.iter().zip(&dry.out).enumerate() {
+                assert!(wet[..6_000].iter().all(|&s| s == 0.0), "side {side}: something before the first repeat");
+                for (n, &d) in dry[..6_000].iter().enumerate() {
+                    let (first, again) = (wet[6_000 + n], wet.get(12_000 + n).copied().unwrap_or(second * d));
+                    assert!((first - d).abs() < 1e-5, "feedback {feedback}, side {side}: {first} for {d} at {n}");
+                    assert!((again - second * d).abs() < 1e-5, "feedback {feedback}, side {side}: {again} at {n}");
+                }
+            }
+        }
+    }
+
+    /// The reverb rings on after the note: still sounding long after the
+    /// note and its release have ended, and much more at a longer Decay.
+    #[test]
+    fn the_reverb_rings_on_after_the_note() {
+        let notes = [NoteEvent::on(0, 1, 57, 1.0), NoteEvent::off(4_800, 1, 57, 0.0)];
+        let dry = render(&full_level(), SR, 512, &notes, &[], 48_000);
+        assert_eq!(rms(&dry.out[0][30_000..]), 0.0, "the voice alone rings on");
+        let late = |decay: f64| {
+            let params = full_level();
+            params.reverb_on.set_value(true);
+            params.reverb_mix.set_value(0.5);
+            params.reverb_decay.set_value(decay);
+            let played = render(&params, SR, 512, &notes, &[], 48_000);
+            assert_finite(&played.out, &format!("decay {decay}"));
+            // From half a second after the note's release has ended.
+            [rms(&played.out[0][30_000..]), rms(&played.out[1][30_000..])]
+        };
+        let (short, long) = (late(0.5), late(6.0));
+        for (side, (long, short)) in long.into_iter().zip(short).enumerate() {
+            assert!(short > 0.0, "side {side}: the shortest reverb has ended already");
+            assert!(long > 10.0 * short, "side {side}: {long} at Decay 6 s, {short} at 0.5 s");
+        }
+        // A mono note comes out of the reverb different on each side.
+        let params = full_level();
+        params.reverb_on.set_value(true);
+        params.reverb_mix.set_value(1.0);
+        let played = render(&params, SR, 512, &notes, &[], 24_000);
+        assert!(played.out[0] != played.out[1], "the reverb is the same on both sides");
+    }
+
+    /// The host is told the effects' tail on top of the release: the
+    /// delay's repeats, then the reverb's ring, while either runs, and the
+    /// release alone once both are off.
+    #[test]
+    fn the_tail_takes_in_the_effects() {
+        let params = full_level();
+        params.amp_release.set_value(1.5);
+        params.reverb_on.set_value(true);
+        params.reverb_decay.set_value(2.0);
+        params.delay_on.set_value(true);
+        params.delay_time.set_value(500.0);
+        params.delay_feedback.set_value(0.0);
+        params.set_sample_rate(SR);
+        params.snap_smoothers();
+        let mut state = Stratum::init(&params, SR);
+        process_block(&mut state, &params, SR, &NoteBuffer::new(), &UmpBuffer::new(), 64);
+        // 1.5 s of release, then one repeat 0.5 s on, then four RT60s of
+        // reverb and a second's margin.
+        assert_eq!(Stratum::tail_length(&state), 72_000 + 24_000 + 432_000, "with both on");
+        params.delay_on.set_value(false);
+        params.reverb_on.set_value(false);
+        for _ in 0..20 {
+            process_block(&mut state, &params, SR, &NoteBuffer::new(), &UmpBuffer::new(), 64);
+        }
+        assert_eq!(Stratum::tail_length(&state), 72_000, "with both off");
+    }
+
+    /// Switching either effect on or off under a held note, at Mix 1, and
+    /// on again from silence, fades it in and out, what goes in as well as
+    /// what comes out: no click. Each step stays within half as much again
+    /// as the largest the same note makes with the effect held on or held
+    /// off throughout. Without the fades, the dry note would drop out or
+    /// come back in one step, and the delay's first repeat would start in
+    /// one, each up to a full source, many times that.
+    #[test]
+    fn switching_the_effects_on_and_off_does_not_click() {
+        let notes = chord([45]);
+        for which in ["delay", "reverb", "both"] {
+            let patch = |on: bool| {
+                let params = full_level();
+                params.delay_mix.set_value(1.0);
+                params.delay_time.set_value(80.0);
+                params.delay_feedback.set_value(0.6);
+                params.reverb_mix.set_value(1.0);
+                params.delay_on.set_value(on && which != "reverb");
+                params.reverb_on.set_value(on && which != "delay");
+                params
+            };
+            let largest = |played: &Rendered| played.out.iter().map(|side| max_step(side)).fold(0.0f32, f32::max);
+            let held = [true, false].map(|on| largest(&render(&patch(on), SR, 512, &notes, &[], 48_000)));
+            let limit = 1.5 * held[0].max(held[1]);
+            let params = patch(false);
+            let switch = |on: bool| {
+                params.delay_on.set_value(on && which != "reverb");
+                params.reverb_on.set_value(on && which != "delay");
+            };
+            let played = render_changing(&params, SR, 512, &notes, &[], 48_000, |at| match at {
+                9_728 | 38_400 => switch(true),
+                28_672 => switch(false),
+                _ => {}
+            });
+            assert_finite(&played.out, which);
+            let step = largest(&played);
+            assert!(step < limit, "{which}: a step of {step}, past {limit}");
+        }
+    }
+
+    /// The effects play the same whatever the block size, at every sample
+    /// rate, with their switches and settings changing as they play.
+    #[test]
+    fn the_effects_sound_the_same_at_every_block_size() {
+        let mut notes = effects_notes().to_vec();
+        notes.push(NoteEvent::on(10_000, 3, 52, 0.9));
+        for sr in SAMPLE_RATES {
+            let render_at = |block: usize| {
+                let params = effects_patch();
+                params.reverb_on.set_value(true);
+                params.reverb_mix.set_value(0.5);
+                params.reverb_size.set_value(0.3);
+                params.reverb_decay.set_value(1.5);
+                params.reverb_tone.set_value(0.4);
+                params.delay_on.set_value(true);
+                params.delay_mix.set_value(0.4);
+                params.delay_time.set_value(80.0);
+                params.delay_feedback.set_value(0.6);
+                params.delay_tone.set_value(-0.5);
+                // At a block start every block size shares: the delay off,
+                // the reverb's size and the delay's time moving.
+                render_changing(&params, sr, block, &notes, &[], 16_384, |at| {
+                    if at == 8_192 {
+                        params.delay_on.set_value(false);
+                        params.reverb_size.set_value(0.8);
+                        params.delay_time.set_value(300.0);
+                        params.reverb_tone.set_value(-0.4);
+                    }
+                })
+            };
+            let first = render_at(1);
+            assert_finite(&first.out, &format!("sr={sr}"));
+            assert!(peak(&first.out) > 0.0);
+            for block in [64, 512, 4_096] {
+                let other = render_at(block);
+                assert!(first.out == other.out, "sr={sr}: block {block} sounds different from block 1");
+                assert!(first.ends == other.ends, "sr={sr}: block {block} ends notes differently");
+            }
+        }
+    }
+
     // ── Real-time safety ───────────────────────────────────────────
 
     /// Neither `process` (starting, stealing, releasing and choking notes,
     /// CLAP and MIDI, more than the pool holds, while every parameter changes,
     /// the filter's type, filter 2's on and routing, both slots' modes, both
-    /// warp modes, both unison counts and every mod slot among them,
+    /// warp modes, both unison counts and every mod slot among them, the
+    /// delay and the reverb switched on and off with their settings moving,
     /// and taking in newly loaded samples) nor `reset` allocates. The event
     /// lists have room reserved, as AURA's CLAP wrapper does.
     #[test]
@@ -6582,6 +7052,13 @@ mod tests {
             params.filt2_on.set_value(i % 3 != 0);
             params.filt2_routing.set_index(u32::from(i / 3) % 2);
             params.filt2_cutoff.set_value(if i % 2 == 0 { 12_000.0 } else { 200.0 });
+            // The delay and the reverb each on, off, and on again from
+            // silence, in turns of their own, their times and sizes moving
+            // from one end to the other.
+            params.delay_on.set_value(i % 3 != 1);
+            params.reverb_on.set_value(i % 4 != 2);
+            params.delay_time.set_value(if i % 2 == 0 { 15.0 } else { 990.0 });
+            params.reverb_decay.set_value(if i % 2 == 0 { 0.3 } else { 12.0 });
             // One slot granular in each block, the other a wavetable, and the
             // grains' settings from one end of their ranges to the other.
             params.gran_a_mode.set_index(u32::from(i) % 2);
@@ -6664,6 +7141,12 @@ mod tests {
                 &params.macro_2,
                 &params.macro_3,
                 &params.macro_4,
+                &params.reverb_size,
+                &params.reverb_tone,
+                &params.reverb_mix,
+                &params.delay_feedback,
+                &params.delay_tone,
+                &params.delay_mix,
                 &params.level,
             ] {
                 param.set_value(if i % 2 == 0 { 0.2 } else { 0.9 });
@@ -7078,6 +7561,56 @@ mod tests {
             percent,
             &GRANULAR_UNISON_CPU_BUDGET,
         );
+    }
+    /// The same as [`sixteen_voices_fit_the_cpu_budget`] with the delay and
+    /// the reverb both on, at middling settings: timed against the
+    /// wavetable budget, [`CPU_BUDGET`]. The effects run once on the mix,
+    /// not in each voice.
+    #[test]
+    fn sixteen_voices_through_reverb_and_delay_fit_the_cpu_budget() {
+        let params = every_source(TableChoice::VowelWalk, 0.5);
+        params.filt1_cutoff.set_value(2_000.0);
+        params.filt1_resonance.set_value(0.5);
+        params.filt1_drive.set_value(0.5);
+        with_effects_on(&params);
+        let percent = cpu_percent(&params, 0);
+        report_cpu("16 voices of every source through filter 1, then the delay and the reverb", percent, &CPU_BUDGET);
+    }
+
+    /// The same as [`sixteen_voices_in_unison_fit_the_cpu_budget`] with the
+    /// delay and the reverb both on: timed against the unison budget,
+    /// [`UNISON_CPU_BUDGET`].
+    #[test]
+    fn sixteen_voices_in_unison_through_reverb_and_delay_fit_the_cpu_budget() {
+        let params = every_source(TableChoice::VowelWalk, 0.5);
+        params.filt1_cutoff.set_value(2_000.0);
+        params.filt1_resonance.set_value(0.5);
+        params.filt1_drive.set_value(0.5);
+        params.osc_a_unison.set_value(8);
+        params.osc_b_unison.set_value(8);
+        with_effects_on(&params);
+        let percent = cpu_percent(&params, 0);
+        report_cpu(
+            "16 voices of every source through filter 1, both oscillators at 8 unison copies, then the delay and \
+             the reverb",
+            percent,
+            &UNISON_CPU_BUDGET,
+        );
+    }
+
+    /// Both effects on, at middling settings, their tones away from flat so
+    /// both of the delay's filters run.
+    fn with_effects_on(params: &StratumParams) {
+        params.delay_on.set_value(true);
+        params.delay_time.set_value(300.0);
+        params.delay_feedback.set_value(0.5);
+        params.delay_tone.set_value(-0.3);
+        params.delay_mix.set_value(0.3);
+        params.reverb_on.set_value(true);
+        params.reverb_size.set_value(0.7);
+        params.reverb_decay.set_value(4.0);
+        params.reverb_tone.set_value(0.2);
+        params.reverb_mix.set_value(0.4);
     }
 }
 
