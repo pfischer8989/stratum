@@ -38,7 +38,7 @@ use aura::prelude::ParamEnum;
 
 use crate::oscillator::{wrap_phase, Oscillator};
 use crate::synth::Noise;
-use crate::wavetable::{Frames, Wavetable, FRAME_LEN};
+use crate::wavetable::{level_len, Frames, Wavetable, FRAME_LEN};
 
 /// Grains in each cloud's pool: as many sound at once, at most.
 pub const MAX_GRAINS: usize = 32;
@@ -214,20 +214,6 @@ impl<'a> Feed<'a> {
             None => self.table,
         }
     }
-
-    /// What `read` reads, if it is here.
-    #[cfg(test)]
-    fn find(&self, read: &Read) -> Option<Source<'a>> {
-        match *read {
-            Read::Nothing => None,
-            Read::Table { .. } => self.table,
-            Read::Sample { id, .. } => self
-                .samples
-                .into_iter()
-                .flatten()
-                .find(|source| matches!(source, Source::Sample { id: i, .. } if *i == id)),
-        }
-    }
 }
 
 /// A [`Feed`] as its grains read it this sample, worked out once for all of
@@ -353,9 +339,11 @@ impl GrainSettings {
 enum Read {
     #[default]
     Nothing,
-    /// One place in a wavetable: a frame, and how far from there to the next,
-    /// as [`Oscillator::place`] gives them.
-    Table { osc: Oscillator, frame: usize, morph: f32 },
+    /// One place in a wavetable: a frame, as [`Oscillator::place`] gives it,
+    /// read at the level of the table [`Oscillator::level`] picks for the
+    /// grain's pitch. How far the place is from the frame to the next, and
+    /// where the grain is in its cycle, are in its [`Pool`].
+    Table { frame: usize, level: usize },
     /// A place in a sample, in samples, and how many it moves on each sample,
     /// in the sample with ID `id`.
     Sample { at: f64, rate: f64, id: u32 },
@@ -384,103 +372,239 @@ fn fold(x: f64, last: f64) -> f64 {
     (if y > last { 2.0 * last - y } else { y }).clamp(0.0, last)
 }
 
-/// One grain: a window's worth of its source.
-#[derive(Clone, Copy, Default)]
-struct Grain {
-    read: Read,
-    window: Window,
-    /// Samples played, and samples in all: it has finished once they match.
-    age: u32,
-    len: u32,
-    /// `1 / len`, the share of the grain each sample is.
-    step: f32,
-    /// Its level: what keeps the cloud near the source's own level.
-    gain: f32,
+/// The four samples around place `i` in `cycle`, a power of two long and
+/// looped, from the one before it to the second after: the samples
+/// [`Oscillator::read_at`] reads there.
+#[inline]
+fn around(cycle: &[f32], i: usize) -> [f32; 4] {
+    // Away from the cycle's ends, as nearly every place is, they lie side by
+    // side.
+    if let Some(&[a, b, c, d]) = cycle.get(i.wrapping_sub(1)..i.wrapping_add(3)) {
+        return [a, b, c, d];
+    }
+    // Adding `wrap` steps back one sample.
+    let wrap = cycle.len() - 1;
+    let sample = |offset: usize| cycle[(i + offset) & wrap];
+    [sample(wrap), sample(0), sample(1), sample(2)]
 }
 
-impl Grain {
-    fn is_done(&self) -> bool {
-        self.age >= self.len
+/// The samples around a place in a frame, `from`, and around the same place
+/// in the next, `to`, each `morph` of the way from one to the other.
+#[inline]
+fn morphed(from: [f32; 4], to: [f32; 4], morph: f32) -> [f32; 4] {
+    let sample = |n: usize| from[n] + (to[n] - from[n]) * morph;
+    [sample(0), sample(1), sample(2), sample(3)]
+}
+
+/// The cubic curve through the samples around a place in a cycle, from the
+/// one before it to the second after, `t` of the way from the second to the
+/// third: what [`Oscillator::read_at`] gives there, to within float
+/// rounding. It multiplies by a third and a sixth rather than dividing by 3
+/// and 6, which can round the last bit the other way, as grains have since
+/// they were first made faster.
+#[inline]
+fn cubic([a, b, c, d]: [f32; 4], t: f32) -> f32 {
+    const THIRD: f32 = 1.0 / 3.0;
+    const SIXTH: f32 = 1.0 / 6.0;
+    // Halving by multiplying is exact.
+    let c1 = c - a * THIRD - b * 0.5 - d * SIXTH;
+    let c2 = (a + c) * 0.5 - b;
+    let c3 = (d - a) * SIXTH + (b - c) * 0.5;
+    ((c3 * t + c2) * t + c1) * t + b
+}
+
+/// A cloud's pool of grains, one grain a window's worth of its source. It is
+/// laid out field by field, grain `k` in element `k` of each array, so that
+/// each sample the same arithmetic runs for many grains side by side: see
+/// [`Self::next`].
+#[derive(Clone, Copy)]
+struct Pool {
+    read: [Read; MAX_GRAINS],
+    window: [Window; MAX_GRAINS],
+    /// Samples played, and samples in all: a grain has finished once they
+    /// match.
+    age: [u32; MAX_GRAINS],
+    len: [u32; MAX_GRAINS],
+    /// `1 / len`, the share of the grain each sample is.
+    step: [f32; MAX_GRAINS],
+    /// Its level: what keeps the cloud near the source's own level.
+    gain: [f32; MAX_GRAINS],
+    /// A grain from a table: where it is in its cycle, from 0 up to 1, and
+    /// how far it moves on each sample, as a wavetable [`Oscillator`] at its
+    /// pitch is and moves; how many samples its level's cycle has; and how
+    /// far its place is from its frame to the next, from 0 up to 1.
+    phase: [f32; MAX_GRAINS],
+    advance: [f32; MAX_GRAINS],
+    cycle_len: [f32; MAX_GRAINS],
+    morph: [f32; MAX_GRAINS],
+}
+
+impl Pool {
+    /// No grain sounding.
+    const EMPTY: Self = Self {
+        read: [Read::Nothing; MAX_GRAINS],
+        window: [Window::Hann; MAX_GRAINS],
+        age: [0; MAX_GRAINS],
+        len: [0; MAX_GRAINS],
+        step: [0.0; MAX_GRAINS],
+        gain: [0.0; MAX_GRAINS],
+        phase: [0.0; MAX_GRAINS],
+        advance: [0.0; MAX_GRAINS],
+        cycle_len: [0.0; MAX_GRAINS],
+        morph: [0.0; MAX_GRAINS],
+    };
+
+    /// Whether grain `k` has finished.
+    #[inline]
+    fn is_done(&self, k: usize) -> bool {
+        self.age[k] >= self.len[k]
     }
 
-    /// The next sample, read from what it reads in `now`. A grain whose
-    /// source is not there, or is of another kind, plays silence until it
-    /// finishes.
+    /// The next sample of every grain sounding, added up in the pool's
+    /// order, each read from what it reads in `now`: to the bit what the
+    /// grains played before the pool was laid out field by field, which the
+    /// tests hold it to. A grain whose source is not there, or is of another
+    /// kind, plays silence until it finishes.
+    ///
+    /// It goes through the grains four times. The first and the third do
+    /// the same arithmetic for every grain, with nothing to choose between,
+    /// so the compiler works it out for several grains at once: first where
+    /// each grain is in its window and in its cycle, and third the cubic
+    /// curve through the samples around that place, times the window and the
+    /// gain. The second gathers each sounding grain's window level and
+    /// samples, and moves its read on; the fourth adds the grains up, in
+    /// order, as one float after another, as before.
     #[inline]
     fn next(&mut self, now: &Now<'_>, windows: &[WindowTable; 4]) -> f32 {
-        let window = windows[self.window as usize].at(self.age as f32 * self.step);
-        let wave = match &mut self.read {
-            Read::Table { osc, frame, morph } => match now.tables {
-                Tables::One(table) => {
-                    let wave = osc.read_cycles(&table, *frame, *morph);
-                    osc.advance();
-                    wave
-                }
-                Tables::Two { playing, leaving, share } => {
-                    let mut wave = osc.read_cycles(&playing, *frame, *morph);
-                    wave += (osc.read_cycles(&leaving, *frame, *morph) - wave) * share;
-                    osc.advance();
-                    wave
-                }
-                Tables::Nothing => 0.0,
-            },
-            Read::Sample { at, rate, id } => match now.sample(*id) {
-                Some(samples) if !samples.is_empty() => {
-                    let wave = read_sample(samples, *at);
-                    *at += *rate;
-                    let len = samples.len() as f64;
-                    if *at >= len {
-                        *at = at.rem_euclid(len);
-                    }
-                    wave
-                }
-                _ => 0.0,
-            },
-            Read::Nothing => 0.0,
-        };
-        self.age += 1;
-        wave * window * self.gain
-    }
+        let mut lanes = Lanes::EMPTY;
+        // Where each grain is in its window, as `WindowTable::at` finds it,
+        // and in its cycle, as `Oscillator::read_at` does. `as` turns
+        // anything below 0, and NaN, into 0; converting in 32 bits gives the
+        // same numbers as in 64.
+        for k in 0..MAX_GRAINS {
+            let x = self.age[k] as f32 * self.step[k] * WINDOW_POINTS as f32;
+            let i = (x as u32).min(WINDOW_POINTS as u32 - 1);
+            lanes.window_at[k] = i;
+            lanes.window_t[k] = (x - i as f32).clamp(0.0, 1.0);
+            let x = self.phase[k] * self.cycle_len[k];
+            let i = x as u32;
+            lanes.cycle_at[k] = i;
+            lanes.cycle_t[k] = x - i as f32;
+            let sounding = self.age[k] < self.len[k];
+            lanes.sounding[k] = sounding;
+            self.age[k] += u32::from(sounding);
+        }
 
-    /// [`Self::next`] as it was before it was made faster, which tests hold
-    /// it to: `source` is what [`Feed::find`] finds for it.
-    #[cfg(test)]
-    fn next_before(&mut self, source: Option<Source<'_>>, windows: &[WindowTable; 4]) -> f32 {
-        let window = {
-            let table = &windows[self.window as usize];
-            let x = self.age as f32 * self.step * WINDOW_POINTS as f32;
-            let i = (x as usize).min(WINDOW_POINTS - 1);
-            let t = (x - i as f32).clamp(0.0, 1.0);
-            table.points[i] + (table.points[i + 1] - table.points[i]) * t
-        };
-        let wave = match (&mut self.read, source) {
-            (Read::Table { osc, frame, morph }, Some(Source::Wavetable(table))) => {
-                let wave = osc.read_at(table, *frame, *morph);
-                osc.advance();
-                wave
+        // Each sounding grain's window level and what it reads.
+        for k in 0..MAX_GRAINS {
+            if !lanes.sounding[k] {
+                continue;
             }
-            (Read::Table { osc, frame, morph }, Some(Source::Wavetables { playing, leaving, leaving_share })) => {
-                let mut wave = osc.read_at(playing, *frame, *morph);
-                if leaving_share > 0.0 {
-                    wave += (osc.read_at(leaving, *frame, *morph) - wave) * leaving_share.min(1.0);
+            let points = &windows[self.window[k] as usize].points;
+            let i = (lanes.window_at[k] as usize).min(WINDOW_POINTS - 1);
+            lanes.window[k] = points[i] + (points[i + 1] - points[i]) * lanes.window_t[k];
+            match self.read[k] {
+                Read::Table { frame, level } => {
+                    let i = lanes.cycle_at[k] as usize;
+                    let morph = self.morph[k];
+                    let read = |table: &Frames<'_>| {
+                        let (from, to) = table.cycles(frame, level);
+                        morphed(around(from, i), around(to, i), morph)
+                    };
+                    match now.tables {
+                        Tables::One(table) => {
+                            [lanes.a[k], lanes.b[k], lanes.c[k], lanes.d[k]] = read(&table);
+                            lanes.from_table[k] = true;
+                        }
+                        Tables::Two { playing, leaving, share } => {
+                            let t = lanes.cycle_t[k];
+                            let wave = cubic(read(&playing), t);
+                            lanes.wave[k] = wave + (cubic(read(&leaving), t) - wave) * share;
+                        }
+                        Tables::Nothing => continue,
+                    }
+                    self.phase[k] = wrap_phase(self.phase[k] + self.advance[k]);
                 }
-                osc.advance();
-                wave
-            }
-            (Read::Sample { at, rate, .. }, Some(Source::Sample { samples, .. })) if !samples.is_empty() => {
-                let wave = read_sample(samples, *at);
-                *at += *rate;
-                let len = samples.len() as f64;
-                if *at >= len {
-                    *at = at.rem_euclid(len);
+                Read::Sample { at, rate, id } => {
+                    if let Some(samples) = now.sample(id)
+                        && !samples.is_empty()
+                    {
+                        lanes.wave[k] = read_sample(samples, at);
+                        let mut at = at + rate;
+                        let len = samples.len() as f64;
+                        if at >= len {
+                            at = at.rem_euclid(len);
+                        }
+                        self.read[k] = Read::Sample { at, rate, id };
+                    }
                 }
-                wave
+                Read::Nothing => {}
             }
-            _ => 0.0,
-        };
-        self.age += 1;
-        wave * window * self.gain
+        }
+
+        // Each grain's sample: the curve through what it read from one
+        // table, or the wave it read otherwise, times its window and gain.
+        let mut waves = [0.0; MAX_GRAINS];
+        for k in 0..MAX_GRAINS {
+            let curve = cubic([lanes.a[k], lanes.b[k], lanes.c[k], lanes.d[k]], lanes.cycle_t[k]);
+            let wave = if lanes.from_table[k] { curve } else { lanes.wave[k] };
+            waves[k] = wave * lanes.window[k] * self.gain[k];
+        }
+
+        let mut out = 0.0;
+        for (wave, sounding) in waves.into_iter().zip(lanes.sounding) {
+            if sounding {
+                out += wave;
+            }
+        }
+        out
     }
+}
+
+/// What one sample's passes through a cloud's grains ([`Pool::next`]) hand
+/// on from one to the next: grain `k`'s in element `k` of each array.
+struct Lanes {
+    /// Whether the grain was sounding at the start of the sample.
+    sounding: [bool; MAX_GRAINS],
+    /// Where it is in its window: the point in the window's table at or
+    /// before it, and how far it is from there to the next, from 0 to 1;
+    /// and the window's level there.
+    window_at: [u32; MAX_GRAINS],
+    window_t: [f32; MAX_GRAINS],
+    window: [f32; MAX_GRAINS],
+    /// A grain from a table: the sample in its cycle at or before its
+    /// place, and how far the place is from there to the next, from 0 up
+    /// to 1.
+    cycle_at: [u32; MAX_GRAINS],
+    cycle_t: [f32; MAX_GRAINS],
+    /// Whether it reads one table now, and if so the four samples around its
+    /// place, from the one before, `a`, to the second after, `d`, each
+    /// morphed from its frame towards the next: one array each, so the third
+    /// pass finds each grain's in the same place as the next grain's. If
+    /// not, `wave` is what it read.
+    from_table: [bool; MAX_GRAINS],
+    a: [f32; MAX_GRAINS],
+    b: [f32; MAX_GRAINS],
+    c: [f32; MAX_GRAINS],
+    d: [f32; MAX_GRAINS],
+    wave: [f32; MAX_GRAINS],
+}
+
+impl Lanes {
+    const EMPTY: Self = Self {
+        sounding: [false; MAX_GRAINS],
+        window_at: [0; MAX_GRAINS],
+        window_t: [0.0; MAX_GRAINS],
+        window: [0.0; MAX_GRAINS],
+        cycle_at: [0; MAX_GRAINS],
+        cycle_t: [0.0; MAX_GRAINS],
+        from_table: [false; MAX_GRAINS],
+        a: [0.0; MAX_GRAINS],
+        b: [0.0; MAX_GRAINS],
+        c: [0.0; MAX_GRAINS],
+        d: [0.0; MAX_GRAINS],
+        wave: [0.0; MAX_GRAINS],
+    };
 }
 
 /// One grain as the faceplate's grain screen shows it: see
@@ -497,7 +621,7 @@ pub struct Glimpse {
 /// One voice's grains, and what starts them.
 #[derive(Clone, Copy)]
 pub struct GrainCloud {
-    grains: [Grain; MAX_GRAINS],
+    grains: Pool,
     /// Grains due to start: one does each time this reaches 1.
     due: f64,
     /// How far the read head has gone from the position since the note
@@ -511,6 +635,10 @@ pub struct GrainCloud {
     /// Grains started since the note did.
     started: u32,
     timing: Timing,
+    /// In tests, the cloud as it was before its pool was laid out field by
+    /// field, which then plays in its place: see [`play_as_before`].
+    #[cfg(test)]
+    before: Option<before::GrainCloud>,
 }
 
 /// What [`GrainCloud::next_from`] works out from the settings and the sample
@@ -571,7 +699,7 @@ impl GrainCloud {
         // Makes the windows now, so playing never has to.
         window_tables();
         Self {
-            grains: [Grain::default(); MAX_GRAINS],
+            grains: Pool::EMPTY,
             due: 0.0,
             travel: 0.0,
             step: 0.0,
@@ -579,6 +707,8 @@ impl GrainCloud {
             random: Noise::seeded(seed),
             started: 0,
             timing: Timing::UNSET,
+            #[cfg(test)]
+            before: PLAY_AS_BEFORE.get().then(|| before::GrainCloud::new(seed)),
         }
     }
 
@@ -586,10 +716,17 @@ impl GrainCloud {
     /// [`Oscillator::new`]: every grain stops, the read head goes back to the
     /// position, and the first grain starts on the next sample.
     pub fn start(&mut self, step: f32) {
+        #[cfg(test)]
+        let before = self.before.map(|mut before| {
+            before.start(step);
+            before
+        });
         *self = Self {
             due: 1.0,
             step: within(step, 0.0, 1.0, 0.0),
             random: self.random,
+            #[cfg(test)]
+            before,
             ..Self::new(0)
         };
     }
@@ -599,25 +736,43 @@ impl GrainCloud {
     /// start from now on take the new one, and the read head and the phase
     /// run on.
     pub fn retune(&mut self, step: f32) {
+        #[cfg(test)]
+        if let Some(before) = &mut self.before {
+            before.retune(step);
+        }
         self.step = within(step, 0.0, 1.0, 0.0);
     }
 
     /// Grains sounding now.
     #[must_use]
     pub fn active(&self) -> usize {
-        self.grains.iter().filter(|grain| !grain.is_done()).count()
+        #[cfg(test)]
+        if let Some(before) = &self.before {
+            return before.active();
+        }
+        (0..MAX_GRAINS).filter(|&k| !self.grains.is_done(k)).count()
     }
 
     /// Grains started since the note did.
     #[must_use]
     pub fn started(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(before) = &self.before {
+            return before.started();
+        }
         self.started
     }
 
     /// Whether a grain still sounding reads the sample with ID `id`.
     #[must_use]
     pub fn reads_sample(&self, id: u32) -> bool {
-        self.grains.iter().any(|grain| !grain.is_done() && matches!(grain.read, Read::Sample { id: i, .. } if i == id))
+        #[cfg(test)]
+        if let Some(before) = &self.before {
+            return before.reads_sample(id);
+        }
+        let grains = &self.grains;
+        (0..MAX_GRAINS)
+            .any(|k| !grains.is_done(k) && matches!(grains.read[k], Read::Sample { id: i, .. } if i == id))
     }
 
     /// Where the read head is now, from 0 to 1 across the source new grains
@@ -627,6 +782,10 @@ impl GrainCloud {
     /// changes nothing.
     #[must_use]
     pub fn head(&self, position: f32, frames: usize, sample_len: Option<usize>) -> f32 {
+        #[cfg(test)]
+        if let Some(before) = &self.before {
+            return before.head(position, frames, sample_len);
+        }
         let position = f64::from(within(position, 0.0, 1.0, 0.0));
         let head = match sample_len {
             Some(len) if len > 0 => {
@@ -647,16 +806,21 @@ impl GrainCloud {
     /// as long as `sample_len` gives for its ID, and is left out if it gives
     /// none. For the faceplate: it changes nothing, and allocates nothing.
     pub fn glimpse(&self, frames: usize, sample_len: impl Fn(u32) -> Option<usize>, mut each: impl FnMut(usize, Glimpse)) {
+        #[cfg(test)]
+        if let Some(before) = &self.before {
+            return before.glimpse(frames, sample_len, each);
+        }
         let windows = window_tables();
         let last = frames.saturating_sub(1) as f32;
-        for (slot, grain) in self.grains.iter().enumerate() {
-            if grain.is_done() {
+        let grains = &self.grains;
+        for slot in 0..MAX_GRAINS {
+            if grains.is_done(slot) {
                 continue;
             }
-            let at = match grain.read {
-                Read::Table { frame, morph, .. } => {
+            let at = match grains.read[slot] {
+                Read::Table { frame, .. } => {
                     if last > 0.0 {
-                        (frame as f32 + morph) / last
+                        (frame as f32 + grains.morph[slot]) / last
                     } else {
                         0.0
                     }
@@ -667,7 +831,7 @@ impl GrainCloud {
                 },
                 Read::Nothing => continue,
             };
-            let level = windows[grain.window as usize].at(grain.age as f32 * grain.step);
+            let level = windows[grains.window[slot] as usize].at(grains.age[slot] as f32 * grains.step[slot]);
             each(slot, Glimpse { at: within(at, 0.0, 1.0, 0.0), level: within(level, 0.0, 1.0, 0.0) });
         }
     }
@@ -687,6 +851,10 @@ impl GrainCloud {
     /// while there is nothing to start from. Allocates nothing, and stays
     /// finite for any settings.
     pub fn next_from(&mut self, feed: &Feed<'_>, settings: &GrainSettings, sample_rate: f32) -> f32 {
+        #[cfg(test)]
+        if let Some(before) = &mut self.before {
+            return before.next_from(feed, settings, sample_rate);
+        }
         let settings = settings.sanitized();
         let sample_rate = within(sample_rate, 1.0, 1.0e6, 48_000.0);
         let start = feed.start().filter(|source| !source.is_empty());
@@ -702,14 +870,7 @@ impl GrainCloud {
         }
         self.due = (self.due + due_step).min(2.0);
 
-        let windows = window_tables();
-        let now = Now::of(feed);
-        let mut out = 0.0;
-        for grain in &mut self.grains {
-            if !grain.is_done() {
-                out += grain.next(&now, windows);
-            }
-        }
+        let out = self.grains.next(&Now::of(feed), window_tables());
         if !settings.freeze {
             self.travel += 1.0;
         }
@@ -717,43 +878,10 @@ impl GrainCloud {
         out
     }
 
-    /// [`Self::next_from`] as it was before it was made faster, which tests
-    /// hold it to.
-    #[cfg(test)]
-    fn next_from_before(&mut self, feed: &Feed<'_>, settings: &GrainSettings, sample_rate: f32) -> f32 {
-        let settings = settings.sanitized();
-        let sample_rate = within(sample_rate, 1.0, 1.0e6, 48_000.0);
-        let start = feed.start().filter(|source| !source.is_empty());
-        if start.is_none() && self.active() == 0 {
-            return 0.0;
-        }
-        let len = (settings.size * sample_rate).round().max(1.0);
-        let density = settings.density.min(MAX_GRAINS as f32 * sample_rate / len);
-        if self.due >= 1.0
-            && let Some(start) = start
-        {
-            self.spawn(start, &settings, density, len as u32);
-        }
-        self.due = (self.due + f64::from(density / sample_rate)).min(2.0);
-
-        let windows = window_tables();
-        let mut out = 0.0;
-        for grain in &mut self.grains {
-            if !grain.is_done() {
-                out += grain.next_before(feed.find(&grain.read), windows);
-            }
-        }
-        if !settings.freeze {
-            self.travel += 1.0;
-        }
-        self.phase = wrap_phase(self.phase + self.step * transposition(settings.transpose));
-        out
-    }
-
     /// Starts a grain `len` samples long in the first free slot, if there is
     /// one; if not, it starts once a slot frees.
     fn spawn(&mut self, source: Source<'_>, settings: &GrainSettings, density: f32, len: u32) {
-        let Some(slot) = self.grains.iter().position(Grain::is_done) else {
+        let Some(slot) = (0..MAX_GRAINS).find(|&k| self.grains.is_done(k)) else {
             return;
         };
         self.due -= 1.0;
@@ -766,6 +894,7 @@ impl GrainCloud {
         let cents = settings.transpose * 100.0 + settings.scatter * self.random.sample();
         let ratio = (cents / 1200.0).exp2();
 
+        let grains = &mut self.grains;
         let read = match source {
             Source::Wavetable(table) | Source::Wavetables { playing: table, .. } => {
                 let last = (table.frames() - 1) as f64;
@@ -774,7 +903,13 @@ impl GrainCloud {
                 let position = if last > 0.0 { (fold(frame, last) / last) as f32 } else { 0.0 };
                 let phase = self.phase + settings.spray * 0.5 * self.random.sample();
                 let (frame, morph) = Oscillator::place(table, position);
-                Read::Table { osc: Oscillator::new(self.step * ratio).at_phase(phase), frame, morph }
+                // Its wavetable oscillator, as it would play, taken apart.
+                let osc = Oscillator::new(self.step * ratio).at_phase(phase);
+                grains.phase[slot] = osc.phase();
+                grains.advance[slot] = osc.step();
+                grains.cycle_len[slot] = level_len(osc.level()) as u32 as f32;
+                grains.morph[slot] = morph;
+                Read::Table { frame, level: osc.level() }
             }
             Source::Sample { samples, root_step, id } => {
                 let len = samples.len() as f64;
@@ -785,7 +920,12 @@ impl GrainCloud {
                 Read::Sample { at, rate, id }
             }
         };
-        self.grains[slot] = Grain { read, window, age: 0, len, step: 1.0 / len as f32, gain };
+        grains.read[slot] = read;
+        grains.window[slot] = window;
+        grains.age[slot] = 0;
+        grains.len[slot] = len;
+        grains.step[slot] = 1.0 / len as f32;
+        grains.gain[slot] = gain;
         self.started += 1;
     }
 }
@@ -803,9 +943,357 @@ fn transposition(semitones: f32) -> f32 {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Whether clouds made on this thread play as they did before their
+    /// pools were laid out field by field: see [`play_as_before`].
+    static PLAY_AS_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every grain cloud made on this thread meanwhile playing as
+/// clouds did before their pools were laid out field by field
+/// ([`before::GrainCloud`]): for tests that hold the synth to what it played
+/// then, to the bit.
+#[cfg(test)]
+pub(crate) fn play_as_before<R>(f: impl FnOnce() -> R) -> R {
+    PLAY_AS_BEFORE.set(true);
+    let result = f();
+    PLAY_AS_BEFORE.set(false);
+    result
+}
+
+/// The grain cloud as it was before its pool was laid out field by field,
+/// which tests hold [`GrainCloud`] to, to the bit, with its grains one
+/// struct each; and the way its grains read before they were first made
+/// faster, which tests hold it to within float rounding.
+#[cfg(test)]
+mod before {
+    use super::*;
+
+    /// How a grain reads its source.
+    #[derive(Clone, Copy, Default)]
+    enum Read {
+        #[default]
+        Nothing,
+        /// One place in a wavetable: a frame, and how far from there to the
+        /// next, as [`Oscillator::place`] gives them.
+        Table { osc: Oscillator, frame: usize, morph: f32 },
+        /// A place in a sample, in samples, and how many it moves on each
+        /// sample, in the sample with ID `id`.
+        Sample { at: f64, rate: f64, id: u32 },
+    }
+
+    /// What `read` reads in `feed`, if it is there.
+    fn find<'a>(feed: &Feed<'a>, read: &Read) -> Option<Source<'a>> {
+        match *read {
+            Read::Nothing => None,
+            Read::Table { .. } => feed.table,
+            Read::Sample { id, .. } => feed
+                .samples
+                .into_iter()
+                .flatten()
+                .find(|source| matches!(source, Source::Sample { id: i, .. } if *i == id)),
+        }
+    }
+
+    /// One grain: a window's worth of its source.
+    #[derive(Clone, Copy, Default)]
+    struct Grain {
+        read: Read,
+        window: Window,
+        /// Samples played, and samples in all: it has finished once they
+        /// match.
+        age: u32,
+        len: u32,
+        /// `1 / len`, the share of the grain each sample is.
+        step: f32,
+        /// Its level: what keeps the cloud near the source's own level.
+        gain: f32,
+    }
+
+    impl Grain {
+        fn is_done(&self) -> bool {
+            self.age >= self.len
+        }
+
+        /// The next sample, read from what it reads in `now`. A grain whose
+        /// source is not there, or is of another kind, plays silence until
+        /// it finishes.
+        #[inline]
+        fn next(&mut self, now: &Now<'_>, windows: &[WindowTable; 4]) -> f32 {
+            let window = windows[self.window as usize].at(self.age as f32 * self.step);
+            let wave = match &mut self.read {
+                Read::Table { osc, frame, morph } => match now.tables {
+                    Tables::One(table) => {
+                        let wave = osc.read_cycles(&table, *frame, *morph);
+                        osc.advance();
+                        wave
+                    }
+                    Tables::Two { playing, leaving, share } => {
+                        let mut wave = osc.read_cycles(&playing, *frame, *morph);
+                        wave += (osc.read_cycles(&leaving, *frame, *morph) - wave) * share;
+                        osc.advance();
+                        wave
+                    }
+                    Tables::Nothing => 0.0,
+                },
+                Read::Sample { at, rate, id } => match now.sample(*id) {
+                    Some(samples) if !samples.is_empty() => {
+                        let wave = read_sample(samples, *at);
+                        *at += *rate;
+                        let len = samples.len() as f64;
+                        if *at >= len {
+                            *at = at.rem_euclid(len);
+                        }
+                        wave
+                    }
+                    _ => 0.0,
+                },
+                Read::Nothing => 0.0,
+            };
+            self.age += 1;
+            wave * window * self.gain
+        }
+
+        /// [`Self::next`] as it was before it was first made faster: `source`
+        /// is what [`find`] finds for it.
+        fn next_before(&mut self, source: Option<Source<'_>>, windows: &[WindowTable; 4]) -> f32 {
+            let window = {
+                let table = &windows[self.window as usize];
+                let x = self.age as f32 * self.step * WINDOW_POINTS as f32;
+                let i = (x as usize).min(WINDOW_POINTS - 1);
+                let t = (x - i as f32).clamp(0.0, 1.0);
+                table.points[i] + (table.points[i + 1] - table.points[i]) * t
+            };
+            let wave = match (&mut self.read, source) {
+                (Read::Table { osc, frame, morph }, Some(Source::Wavetable(table))) => {
+                    let wave = osc.read_at(table, *frame, *morph);
+                    osc.advance();
+                    wave
+                }
+                (Read::Table { osc, frame, morph }, Some(Source::Wavetables { playing, leaving, leaving_share })) => {
+                    let mut wave = osc.read_at(playing, *frame, *morph);
+                    if leaving_share > 0.0 {
+                        wave += (osc.read_at(leaving, *frame, *morph) - wave) * leaving_share.min(1.0);
+                    }
+                    osc.advance();
+                    wave
+                }
+                (Read::Sample { at, rate, .. }, Some(Source::Sample { samples, .. })) if !samples.is_empty() => {
+                    let wave = read_sample(samples, *at);
+                    *at += *rate;
+                    let len = samples.len() as f64;
+                    if *at >= len {
+                        *at = at.rem_euclid(len);
+                    }
+                    wave
+                }
+                _ => 0.0,
+            };
+            self.age += 1;
+            wave * window * self.gain
+        }
+    }
+
+    /// One voice's grains, and what starts them, as [`super::GrainCloud`]'s
+    /// were.
+    #[derive(Clone, Copy)]
+    pub(super) struct GrainCloud {
+        grains: [Grain; MAX_GRAINS],
+        due: f64,
+        travel: f64,
+        step: f32,
+        phase: f32,
+        random: Noise,
+        started: u32,
+        timing: Timing,
+    }
+
+    impl GrainCloud {
+        pub(super) fn new(seed: usize) -> Self {
+            window_tables();
+            Self {
+                grains: [Grain::default(); MAX_GRAINS],
+                due: 0.0,
+                travel: 0.0,
+                step: 0.0,
+                phase: 0.0,
+                random: Noise::seeded(seed),
+                started: 0,
+                timing: Timing::UNSET,
+            }
+        }
+
+        pub(super) fn start(&mut self, step: f32) {
+            *self = Self { due: 1.0, step: within(step, 0.0, 1.0, 0.0), random: self.random, ..Self::new(0) };
+        }
+
+        pub(super) fn retune(&mut self, step: f32) {
+            self.step = within(step, 0.0, 1.0, 0.0);
+        }
+
+        pub(super) fn active(&self) -> usize {
+            self.grains.iter().filter(|grain| !grain.is_done()).count()
+        }
+
+        pub(super) fn started(&self) -> u32 {
+            self.started
+        }
+
+        pub(super) fn reads_sample(&self, id: u32) -> bool {
+            self.grains
+                .iter()
+                .any(|grain| !grain.is_done() && matches!(grain.read, Read::Sample { id: i, .. } if i == id))
+        }
+
+        pub(super) fn head(&self, position: f32, frames: usize, sample_len: Option<usize>) -> f32 {
+            let position = f64::from(within(position, 0.0, 1.0, 0.0));
+            let head = match sample_len {
+                Some(len) if len > 0 => {
+                    let len = len as f64;
+                    (position * len + self.travel).rem_euclid(len) / len
+                }
+                _ => {
+                    let last = frames.saturating_sub(1) as f64;
+                    if last > 0.0 { fold(position * last + self.travel / FRAME_LEN as f64, last) / last } else { 0.0 }
+                }
+            };
+            (head as f32).clamp(0.0, 1.0)
+        }
+
+        pub(super) fn glimpse(
+            &self,
+            frames: usize,
+            sample_len: impl Fn(u32) -> Option<usize>,
+            mut each: impl FnMut(usize, Glimpse),
+        ) {
+            let windows = window_tables();
+            let last = frames.saturating_sub(1) as f32;
+            for (slot, grain) in self.grains.iter().enumerate() {
+                if grain.is_done() {
+                    continue;
+                }
+                let at = match grain.read {
+                    Read::Table { frame, morph, .. } => {
+                        if last > 0.0 {
+                            (frame as f32 + morph) / last
+                        } else {
+                            0.0
+                        }
+                    }
+                    Read::Sample { at, id, .. } => match sample_len(id) {
+                        Some(len) if len > 0 => (at / len as f64) as f32,
+                        _ => continue,
+                    },
+                    Read::Nothing => continue,
+                };
+                let level = windows[grain.window as usize].at(grain.age as f32 * grain.step);
+                each(slot, Glimpse { at: within(at, 0.0, 1.0, 0.0), level: within(level, 0.0, 1.0, 0.0) });
+            }
+        }
+
+        pub(super) fn next_from(&mut self, feed: &Feed<'_>, settings: &GrainSettings, sample_rate: f32) -> f32 {
+            let settings = settings.sanitized();
+            let sample_rate = within(sample_rate, 1.0, 1.0e6, 48_000.0);
+            let start = feed.start().filter(|source| !source.is_empty());
+            if start.is_none() && self.active() == 0 {
+                return 0.0;
+            }
+            self.timing.follow(&settings, sample_rate);
+            let Timing { len, starts, due_step, speed, .. } = self.timing;
+            if self.due >= 1.0
+                && let Some(start) = start
+            {
+                self.spawn(start, &settings, starts, len as u32);
+            }
+            self.due = (self.due + due_step).min(2.0);
+
+            let windows = window_tables();
+            let now = Now::of(feed);
+            let mut out = 0.0;
+            for grain in &mut self.grains {
+                if !grain.is_done() {
+                    out += grain.next(&now, windows);
+                }
+            }
+            if !settings.freeze {
+                self.travel += 1.0;
+            }
+            self.phase = wrap_phase(self.phase + self.step * speed);
+            out
+        }
+
+        /// [`Self::next_from`] as it was before it was first made faster.
+        pub(super) fn next_from_before(&mut self, feed: &Feed<'_>, settings: &GrainSettings, sample_rate: f32) -> f32 {
+            let settings = settings.sanitized();
+            let sample_rate = within(sample_rate, 1.0, 1.0e6, 48_000.0);
+            let start = feed.start().filter(|source| !source.is_empty());
+            if start.is_none() && self.active() == 0 {
+                return 0.0;
+            }
+            let len = (settings.size * sample_rate).round().max(1.0);
+            let density = settings.density.min(MAX_GRAINS as f32 * sample_rate / len);
+            if self.due >= 1.0
+                && let Some(start) = start
+            {
+                self.spawn(start, &settings, density, len as u32);
+            }
+            self.due = (self.due + f64::from(density / sample_rate)).min(2.0);
+
+            let windows = window_tables();
+            let mut out = 0.0;
+            for grain in &mut self.grains {
+                if !grain.is_done() {
+                    out += grain.next_before(find(feed, &grain.read), windows);
+                }
+            }
+            if !settings.freeze {
+                self.travel += 1.0;
+            }
+            self.phase = wrap_phase(self.phase + self.step * transposition(settings.transpose));
+            out
+        }
+
+        fn spawn(&mut self, source: Source<'_>, settings: &GrainSettings, density: f32, len: u32) {
+            let Some(slot) = self.grains.iter().position(Grain::is_done) else {
+                return;
+            };
+            self.due -= 1.0;
+            let window = settings.window;
+            let overlap = density * settings.size;
+            let gain = 1.0 / (overlap * window_tables()[window as usize].mean).max(1.0);
+            let cents = settings.transpose * 100.0 + settings.scatter * self.random.sample();
+            let ratio = (cents / 1200.0).exp2();
+
+            let read = match source {
+                Source::Wavetable(table) | Source::Wavetables { playing: table, .. } => {
+                    let last = (table.frames() - 1) as f64;
+                    let spray = f64::from(settings.frame_spray * self.random.sample()) * 0.5 * table.frames() as f64;
+                    let frame = f64::from(settings.position) * last + self.travel / FRAME_LEN as f64 + spray;
+                    let position = if last > 0.0 { (fold(frame, last) / last) as f32 } else { 0.0 };
+                    let phase = self.phase + settings.spray * 0.5 * self.random.sample();
+                    let (frame, morph) = Oscillator::place(table, position);
+                    Read::Table { osc: Oscillator::new(self.step * ratio).at_phase(phase), frame, morph }
+                }
+                Source::Sample { samples, root_step, id } => {
+                    let len = samples.len() as f64;
+                    let spray = f64::from(settings.spray * self.random.sample()) * 0.5 * len;
+                    let at = (f64::from(settings.position) * len + self.travel + spray).rem_euclid(len);
+                    let rate = f64::from(self.step / root_step * ratio);
+                    let rate = if rate.is_finite() && rate > 0.0 { rate.min(MAX_RATE) } else { 1.0 };
+                    Read::Sample { at, rate, id }
+                }
+            };
+            self.grains[slot] = Grain { read, window, age: 0, len, step: 1.0 / len as f32, gain };
+            self.started += 1;
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{count_allocations, harmonic_levels};
+    use crate::wavetable::LEVELS;
 
     const SAMPLE_RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
 
@@ -1259,8 +1747,8 @@ mod tests {
         assert!(played[9_599] == 0.0);
     }
 
-    /// The grains play what they played before they were made faster, to
-    /// within float rounding: from tables, two tables crossfading, samples
+    /// The grains play what they played before they were first made faster,
+    /// to within float rounding: from tables, two tables crossfading, samples
     /// and nothing, with the source changing under grains still sounding,
     /// with every window, on a low and a high note, with the pool full,
     /// grains sprayed, scattered and transposed, frozen, and settings
@@ -1307,9 +1795,10 @@ mod tests {
         for window in Window::ALL {
             for (s, settings) in [full, busy, frozen, GrainSettings::default()].into_iter().enumerate() {
                 for step in [0.004, 12_543.9 / sample_rate] {
-                    let mut before = GrainCloud::new(s);
-                    before.start(step);
-                    let mut after = before;
+                    let mut old = before::GrainCloud::new(s);
+                    old.start(step);
+                    let mut after = GrainCloud::new(s);
+                    after.start(step);
                     for i in 0..feeds.len() * 2_400 {
                         let feed = &feeds[i / 2_400];
                         // Every fifth stretch of 1000 samples, longer, higher
@@ -1320,7 +1809,7 @@ mod tests {
                             settings
                         };
                         let settings = GrainSettings { window, ..settings };
-                        let want = before.next_from_before(feed, &settings, sample_rate);
+                        let want = old.next_from_before(feed, &settings, sample_rate);
                         let got = after.next_from(feed, &settings, sample_rate);
                         assert!(
                             (got - want).abs() <= 1e-5,
@@ -1329,11 +1818,205 @@ mod tests {
                         );
                         loudest = loudest.max(want.abs());
                     }
-                    assert_eq!(after.started(), before.started());
+                    assert_eq!(after.started(), old.started());
                 }
             }
         }
         assert!(loudest > 0.5, "the clouds were nearly silent, so the test proves little: {loudest}");
+    }
+
+    /// Reading the four samples around a place side by side, as nearly every
+    /// place in a cycle is read, reads what reading them one at a time
+    /// does, around every place in a cycle of every level's length, and
+    /// past its end.
+    #[test]
+    fn reading_around_a_place_reads_each_sample_as_one_at_a_time() {
+        for level in 0..LEVELS {
+            let len = level_len(level);
+            let cycle: Vec<f32> = (0..len).map(|i| i as f32 + 0.5).collect();
+            // Adding `wrap` steps back one sample.
+            let wrap = len - 1;
+            for i in 0..len + 5 {
+                let want = [cycle[(i + wrap) & wrap], cycle[i & wrap], cycle[(i + 1) & wrap], cycle[(i + 2) & wrap]];
+                assert_eq!(around(&cycle, i), want, "level {level}, place {i}");
+            }
+        }
+    }
+
+    /// Asserts that `cloud` shows what `old` shows, `i` samples into `what`:
+    /// the grains sounding and started, the samples they read, the read head
+    /// and the grain screen.
+    fn assert_seen_as_before(old: &before::GrainCloud, cloud: &GrainCloud, what: &str, i: usize) {
+        assert_eq!(cloud.active(), old.active(), "{what}: grains sounding at {i}");
+        assert_eq!(cloud.started(), old.started(), "{what}: grains started at {i}");
+        for id in 0..4 {
+            assert_eq!(cloud.reads_sample(id), old.reads_sample(id), "{what}: reading sample {id} at {i}");
+        }
+        for (position, frames, sample_len) in [(0.3, 49, None), (0.7, 3, Some(48_000)), (0.9, 1, Some(3))] {
+            let (got, want) = (cloud.head(position, frames, sample_len), old.head(position, frames, sample_len));
+            assert_eq!(got.to_bits(), want.to_bits(), "{what}: the read head at {i}");
+        }
+        let sample_len = |id: u32| [None, Some(48_000), Some(3), Some(1)].get(id as usize).copied().flatten();
+        let (mut seen, mut was) = (Vec::new(), Vec::new());
+        cloud.glimpse(49, sample_len, |slot, glimpse| seen.push((slot, glimpse)));
+        old.glimpse(49, sample_len, |slot, glimpse| was.push((slot, glimpse)));
+        assert_eq!(seen, was, "{what}: the grain screen at {i}");
+    }
+
+    /// The cloud plays what it played before its pool was laid out field by
+    /// field, to the bit: from one table, from two crossfading (none, some
+    /// and all of the one leaving), from a table of one frame, from long,
+    /// short and one-sample samples, from a sample and a table together, and
+    /// from nothing, with the source changing under grains still sounding;
+    /// with every window, on low, middle and high notes, at three sample
+    /// rates; with the pool full and sparse, grains sprayed, sprayed across
+    /// the frames, scattered and transposed, frozen and not, settings
+    /// changing as they play and settings that are not numbers; through a
+    /// legato change of note and a new note. It starts as many grains, keeps
+    /// as many sounding, reads the same samples, and shows the grain screen
+    /// the same grains in the same places. Then the CPU budget's own patch,
+    /// with the pool full, on its lowest and highest notes.
+    #[test]
+    fn grains_play_to_the_bit_as_before() {
+        let long = noise(48_000);
+        let short = [1.0, -1.0, 0.5];
+        let one = [0.75];
+        let (table, other, single) = (rising_sines(49), rising_sines(3), rising_sines(1));
+        let long = Source::Sample { samples: &long, root_step: 0.004, id: 1 };
+        let short = Source::Sample { samples: &short, root_step: 0.01, id: 2 };
+        let one = Source::Sample { samples: &one, root_step: 0.5, id: 3 };
+        let feeds = [
+            Feed::only(Source::Wavetable(&table)),
+            Feed::only(Source::Wavetables { playing: &table, leaving: &other, leaving_share: 0.4 }),
+            Feed::only(long),
+            Feed::only(Source::Wavetables { playing: &other, leaving: &table, leaving_share: 1.5 }),
+            Feed { table: Some(Source::Wavetable(&other)), samples: [Some(long), Some(short)], start_sample: Some(1) },
+            Feed::only(Source::Wavetable(&single)),
+            Feed { table: Some(Source::Wavetable(&table)), samples: [Some(one), None], start_sample: Some(0) },
+            Feed::only(Source::Wavetables { playing: &table, leaving: &other, leaving_share: 0.0 }),
+            Feed { table: Some(long), samples: [Some(short), Some(long)], start_sample: None },
+            Feed::default(),
+        ];
+        // The pool full by 0.2 s in.
+        let full = GrainSettings {
+            size: 0.2,
+            density: MAX_DENSITY,
+            position: 0.5,
+            spray: 0.5,
+            frame_spray: 0.5,
+            scatter: 50.0,
+            ..GrainSettings::default()
+        };
+        let busy = GrainSettings {
+            size: 0.01,
+            density: 150.0,
+            position: 0.8,
+            spray: 1.0,
+            frame_spray: 1.0,
+            transpose: 12.0,
+            scatter: MAX_SCATTER,
+            ..GrainSettings::default()
+        };
+        let frozen = GrainSettings { freeze: true, transpose: -7.0, ..full };
+        let sparse = GrainSettings {
+            size: 0.05,
+            density: 3.0,
+            position: 0.3,
+            spray: 0.2,
+            frame_spray: 0.9,
+            transpose: -MAX_TRANSPOSE,
+            scatter: 300.0,
+            ..GrainSettings::default()
+        };
+        let nonsense = GrainSettings {
+            size: f32::NAN,
+            density: f32::INFINITY,
+            position: -1.0,
+            spray: f32::NAN,
+            frame_spray: 7.0,
+            transpose: f32::NEG_INFINITY,
+            scatter: f32::NAN,
+            ..GrainSettings::default()
+        };
+        let all = [full, busy, frozen, GrainSettings::default(), sparse, nonsense];
+        let stretch = 1_200;
+        let mut loudest = 0.0f32;
+        for window in Window::ALL {
+            for (s, settings) in all.into_iter().enumerate() {
+                for (n, step) in [0.004, 220.0 / 48_000.0, 12_543.9 / 48_000.0].into_iter().enumerate() {
+                    let sample_rate = SAMPLE_RATES[(s + n) % SAMPLE_RATES.len()];
+                    let what = format!("{window:?}, settings {s}, step {step}, {sample_rate} Hz");
+                    let mut old = before::GrainCloud::new(s + n);
+                    let mut cloud = GrainCloud::new(s + n);
+                    old.start(step);
+                    cloud.start(step);
+                    for i in 0..feeds.len() * stretch {
+                        if i == 5 * stretch {
+                            // A legato change of note.
+                            old.retune(step * 1.5);
+                            cloud.retune(step * 1.5);
+                        }
+                        if i == 8 * stretch {
+                            old.start(step);
+                            cloud.start(step);
+                        }
+                        let feed = &feeds[i / stretch];
+                        // Every fifth stretch of 1000 samples, longer, higher
+                        // grains, sprayed less.
+                        let settings = if (i / 1_000) % 5 == 4 {
+                            GrainSettings {
+                                size: settings.size * 1.5,
+                                transpose: settings.transpose + 3.0,
+                                spray: settings.spray * 0.5,
+                                ..settings
+                            }
+                        } else {
+                            settings
+                        };
+                        let settings = GrainSettings { window, ..settings };
+                        let want = old.next_from(feed, &settings, sample_rate);
+                        let got = cloud.next_from(feed, &settings, sample_rate);
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "{what}, feed {}: {got}, not {want}, at {i}",
+                            i / stretch
+                        );
+                        loudest = loudest.max(want.abs());
+                        if i % 250 == 0 {
+                            assert_seen_as_before(&old, &cloud, &what, i);
+                        }
+                    }
+                    assert_seen_as_before(&old, &cloud, &what, feeds.len() * stretch);
+                }
+            }
+        }
+        assert!(loudest > 0.5, "the clouds were nearly silent, so the test proves little: {loudest}");
+
+        // The CPU budget's patch (`crate::tests`), from a table of 49 frames.
+        let settings = GrainSettings {
+            size: MAX_SIZE,
+            density: MAX_DENSITY,
+            position: 0.5,
+            spray: 0.5,
+            frame_spray: 0.5,
+            scatter: 50.0,
+            ..GrainSettings::default()
+        };
+        let source = Source::Wavetable(&table);
+        for (n, hz) in [130.81, 311.13].into_iter().enumerate() {
+            let mut old = before::GrainCloud::new(n);
+            let mut cloud = GrainCloud::new(n);
+            old.start(hz / 48_000.0);
+            cloud.start(hz / 48_000.0);
+            for i in 0..30_000 {
+                let want = old.next_from(&Feed::only(source), &settings, 48_000.0);
+                let got = cloud.next_from(&Feed::only(source), &settings, 48_000.0);
+                assert_eq!(got.to_bits(), want.to_bits(), "{hz} Hz: {got}, not {want}, at {i}");
+            }
+            assert_eq!(cloud.active(), MAX_GRAINS, "{hz} Hz: the pool is not full, so the test proves less");
+            assert_seen_as_before(&old, &cloud, &format!("the CPU patch at {hz} Hz"), 30_000);
+        }
     }
 
     #[test]
