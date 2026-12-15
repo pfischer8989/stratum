@@ -53,6 +53,7 @@ use std::sync::Arc;
 use aura::midi::midi_note_to_freq;
 use aura::prelude::*;
 
+use crate::effects::Effects;
 use crate::envelope::{self, Adsr, Envelope};
 use crate::factory_tables::factory_tables;
 use crate::filter::{
@@ -1434,6 +1435,10 @@ pub struct Synth {
     /// Draws each note's Random modulation source: the same every time
     /// from a reset, and apart from every voice's noise and grain clouds.
     random: Noise,
+    /// The delay and the reverb after the voices (`crate::effects`), which
+    /// `process` runs on what [`Self::tick`] gives. Their lines are sized
+    /// here, for the sample rate the synth is made for.
+    effects: Effects,
     /// For tests: every sample as the synth played before it skipped what
     /// is switched off, to show it plays the same. Every voice goes through
     /// the general voice loop, never the plain one; moved by nothing, each
@@ -1525,6 +1530,7 @@ impl Synth {
             voice_mods: [VoiceMods::default(); MAX_VOICES],
             unsettled: false,
             random: Noise::seeded(RANDOM_SEED),
+            effects: Effects::new(sample_rate),
             #[cfg(test)]
             general_only: false,
         }
@@ -1617,10 +1623,24 @@ impl Synth {
         self.voice_mods = [VoiceMods::default(); MAX_VOICES];
         self.unsettled = false;
         self.random = Noise::seeded(RANDOM_SEED);
+        self.effects.reset(sample_rate);
         self.table.mark_all_silent(0);
         // A reset kills the voices for the host too: it needs no NOTE_END.
         self.event.clear();
         self.table.flush_ends(&mut self.event);
+    }
+
+    /// The delay and the reverb after the voices.
+    pub fn effects(&mut self) -> &mut Effects {
+        &mut self.effects
+    }
+
+    /// Samples from the last note-off to silence, at most: a note's release,
+    /// with the release as last set, then the effects' tail, at their
+    /// settings as last worked out (none with both off).
+    #[must_use]
+    pub fn tail_samples(&self) -> u32 {
+        self.release_samples().saturating_add(self.effects.tail_samples())
     }
 
     /// Samples from a note's release to silence, at most, with the release

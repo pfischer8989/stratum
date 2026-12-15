@@ -231,12 +231,43 @@ at most about 2.8 MB a slot, restored as samples are. The faceplate has no
 control for importing yet (`StratumParams::load_table` is the way in), and its
 oscillator screens show the factory table.
 
+After the voices and before the master Level, a delay and then a reverb play
+on the voices' stereo mix (`src/effects.rs`), with no new dependency. The
+delay (`src/delay.rs`, written here) is a stereo echo, each side its own line
+with feedback: Delay Time (ID 970, text key `delay.time_ms`, 10 to 1,000 ms,
+default 375 ms; it glides, so moving it bends the repeats' pitch like a tape
+echo), Feedback (971, `delay.feedback`, 0 to 0.95, default 0.35), Tone (972,
+`delay.tone`, -1 to 1, default 0: a one-pole low pass on every repeat below 0,
+down to 1 kHz at -1, a one-pole high pass above 0, up to 1 kHz at 1, inside
+the feedback, so each repeat is filtered again), Mix (973, `delay.mix`, 0 to
+1, default 0) and On (974, `delay.on`, default off). The reverb
+(`src/reverb.rs`) is a plate ported from Paul's earlier reverb plugin: input
+diffusers into a figure-eight tank of two cross-coupled halves, each with a
+gently modulated allpass, delays and damping, with stereo output taps. Reverb
+Size (ID 960, `reverb.size`, 0 to 1, default 0.5) scales every delay in the
+plate from half its length to twice it, exponentially, as designed at 0.5;
+Decay (961, `reverb.decay`, 0.3 to 12 s, default 2 s) is the low-frequency
+RT60 whatever the size; Tone (962, `reverb.tone`, -1 to 1, default 0) is a
+high shelf at 1.5 kHz, -12 to +12 dB; Mix (963, `reverb.mix`, 0 to 1, default
+0); and On (964, `reverb.on`, default off). Both Mixes follow the same law:
+the dry sound stays at full level up to 0.5 while the effect rises to full,
+then falls to silence at 1. Switching an effect on or off fades what goes in
+and what comes out over 10 ms, so it never clicks; switched on again, it
+starts from silence. Off, the default and every factory preset's, an effect
+is not run at all; at Mix 0 it runs and the dry sound passes through it to
+the bit; so every earlier sound is unchanged. Every line is sized when the
+plugin is activated, tails are flushed to exact zero below -160 dB, and the
+host is told the effects' tail on top of the release. The faceplate's REVERB
+and DELAY sections are not wired yet: hosts can automate the parameters.
+
 CI also times 16 voices playing every source through the filter in a release
 build at 48 kHz, once with both slots as wavetables, once with both warped
 (Osc A by FM, Osc B by Sync, against the wavetable budget), once through
 filter 2 in series as well (against the wavetable budget), once with all 16
 mod slots routed (against its own mod-matrix budget), once with both at
-8 unison copies, without and with filter 2 (against the unison budget), and
+8 unison copies, without and with filter 2 (against the unison budget), once
+through the delay and the reverb (against the wavetable budget) and once more
+so at 8 unison copies (against the unison budget), and
 once with both granular at their most grains (32 a note in each slot), with 1
 and with 8 unison copies, and prints the share of one core they take. Each has its own budget, set in `src/lib.rs` (`CPU_BUDGET`,
 `UNISON_CPU_BUDGET`, `MOD_MATRIX_CPU_BUDGET`, `GRANULAR_CPU_BUDGET` and

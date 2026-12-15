@@ -23,8 +23,11 @@
 //! unison, through filter 2 in series and in parallel, in Mono and in
 //! Legato, and route the envelopes, the LFOs, random, velocity, key, the mod
 //! wheel, aftertouch and the macros through the mod matrix. They play both
-//! slots as wavetables, from their factory tables. There are no effects yet,
-//! so none sets any.
+//! slots as wavetables, from their factory tables.
+//!
+//! Every preset leaves the delay and the reverb off, at their defaults
+//! (`src/effects.rs`): they all predate the effects, and sound as they did
+//! before them.
 //!
 //! A preset sets every parameter that has a text key ([`crate::PARAM_KEYS`]),
 //! so nothing from the sound before is left behind. It never sets Level (ID
@@ -150,6 +153,16 @@ const MOD15_AMOUNT: u32 = 942;
 const MOD16_SOURCE: u32 = 950;
 const MOD16_DESTINATION: u32 = 951;
 const MOD16_AMOUNT: u32 = 952;
+const REVERB_SIZE: u32 = 960;
+const REVERB_DECAY: u32 = 961;
+const REVERB_TONE: u32 = 962;
+const REVERB_MIX: u32 = 963;
+const REVERB_ON: u32 = 964;
+const DELAY_TIME_MS: u32 = 970;
+const DELAY_FEEDBACK: u32 = 971;
+const DELAY_TONE: u32 = 972;
+const DELAY_MIX: u32 = 973;
+const DELAY_ON: u32 = 974;
 const GRAN_A_MODE: u32 = 200;
 const GRAN_A_SOURCE: u32 = 201;
 const GRAN_A_SIZE_MS: u32 = 210;
@@ -177,14 +190,12 @@ const GRAN_B_FREEZE: u32 = 295;
 /// defaults and every mod slot empty: the first fifteen presets predate the
 /// modulation sources and the mod matrix, and loading one must not leave an
 /// envelope, an LFO, a macro or a mod slot where the sound before set it.
-/// Then both slots on their factory tables: the first fifteen presets predate
-/// imported tables, and loading one must not leave a slot playing one.
+/// Then, through `with_factory_tables!`, both slots on their factory tables
+/// and the delay and the reverb off, at their defaults.
 macro_rules! with_modulation_at_defaults {
     ($($value:expr),* $(,)?) => {
-        &[
+        with_factory_tables![
             $($value,)*
-            (OSC_A_TABLE_SOURCE, table_source(TableSource::Factory)),
-            (OSC_B_TABLE_SOURCE, table_source(TableSource::Factory)),
             (ENV2_ATTACK, 0.005),
             (ENV2_DECAY, 0.2),
             (ENV2_SUSTAIN, 1.0),
@@ -306,16 +317,28 @@ macro_rules! with_wavetable_slots {
     };
 }
 
-/// A patch's values, then both slots on their factory tables: the presets
-/// that show off the warps, the unison, filter 2 and the mod matrix predate
-/// imported tables too, and loading one must not leave a slot playing one.
-/// They set every modulation source and mod slot themselves.
+/// A patch's values, then both slots on their factory tables and the delay
+/// and the reverb off, at their defaults: every preset predates imported
+/// tables and the effects, and loading one must not leave a slot playing an
+/// imported table, or either effect on. The presets that show off the warps,
+/// the unison, filter 2 and the mod matrix use it directly, and set every
+/// modulation source and mod slot themselves.
 macro_rules! with_factory_tables {
     ($($value:expr),* $(,)?) => {
         &[
             $($value,)*
             (OSC_A_TABLE_SOURCE, table_source(TableSource::Factory)),
             (OSC_B_TABLE_SOURCE, table_source(TableSource::Factory)),
+            (REVERB_SIZE, 0.5),
+            (REVERB_DECAY, 2.0),
+            (REVERB_TONE, 0.0),
+            (REVERB_MIX, 0.0),
+            (REVERB_ON, enabled(false)),
+            (DELAY_TIME_MS, 375.0),
+            (DELAY_FEEDBACK, 0.35),
+            (DELAY_TONE, 0.0),
+            (DELAY_MIX, 0.0),
+            (DELAY_ON, enabled(false)),
         ]
     };
 }
@@ -360,7 +383,8 @@ const fn routing(kind: FilterRouting) -> f64 {
     kind as u8 as f64
 }
 
-/// Filter 2 on or off as the plain value its parameter takes.
+/// Filter 2, the reverb or the delay on or off as the plain value its
+/// parameter takes.
 const fn enabled(on: bool) -> f64 {
     if on { 1.0 } else { 0.0 }
 }
@@ -1876,6 +1900,8 @@ mod tests {
                         | FILT1_TYPE
                         | FILT2_ROUTING
                         | FILT2_ON
+                        | REVERB_ON
+                        | DELAY_ON
                         | GRAN_A_MODE
                         | GRAN_B_MODE
                         | GRAN_A_SOURCE
@@ -2066,6 +2092,24 @@ mod tests {
                 assert_eq!(Some(value(patch, id)), fresh.get_plain(id), "{}: param {id}", patch.key);
             }
             assert_eq!(value(patch, FILT2_ON), enabled(false), "{}", patch.key);
+        }
+    }
+
+    /// Every preset leaves the delay and the reverb off, with every setting
+    /// at its default, so each sounds as it did before there were effects,
+    /// and a preset loaded after a sound that used them switches them off.
+    #[test]
+    fn every_preset_leaves_the_effects_off() {
+        let fresh = StratumParams::default();
+        let ids = [REVERB_SIZE, REVERB_DECAY, REVERB_TONE, REVERB_MIX, REVERB_ON]
+            .into_iter()
+            .chain([DELAY_TIME_MS, DELAY_FEEDBACK, DELAY_TONE, DELAY_MIX, DELAY_ON]);
+        for patch in &PATCHES {
+            for id in ids.clone() {
+                assert_eq!(Some(value(patch, id)), fresh.get_plain(id), "{}: param {id}", patch.key);
+            }
+            assert_eq!(value(patch, REVERB_ON), enabled(false), "{}", patch.key);
+            assert_eq!(value(patch, DELAY_ON), enabled(false), "{}", patch.key);
         }
     }
 
