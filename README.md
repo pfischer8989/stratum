@@ -141,8 +141,8 @@ starts the envelope again. There is no glide. Each slot's unison copies
 follow the one note. Changed from Poly under held notes, the newest plays on
 and the others fade out but stay held, to go back to. The host is told a note
 ended once it stops sounding: in Mono and Legato, a held note the one note
-moved on from ends when it is let go. The faceplate has no control for it
-yet: hosts can automate it.
+moved on from ends when it is let go. The POLY, MONO and LEGATO keys in the
+faceplate's MASTER section set it.
 
 Filter 2 (`src/filter.rs`) is a ladder-style low pass: the textbook four-pole
 ladder, four one-pole low passes in a row with the last one's output fed back
@@ -157,8 +157,10 @@ through; in parallel, each filters the mix and the voice is half of each.
 Off, the default, filter 2 is out of the signal path and not run at all, so a
 new instance, the first fifteen factory presets and earlier projects sound
 exactly as they did. Turning it on or off, or to the other routing, under a held note
-crossfades over 20 ms. In unison it filters each side. The faceplate's
-FILTER 2 controls are not wired yet: hosts can automate it.
+crossfades over 20 ms. In unison it filters each side. On the faceplate,
+FILTER 2's SERIES and PARALLEL keys set its Routing, its CUTOFF, RES and DRIVE
+knobs the rest, and a click on its power LED turns it on or off; its screen
+draws the ladder's response, glowing hotter with drive.
 
 The modulation sources (`src/modulation.rs`) run in every voice, for the mod
 matrix below to route. ENV 1 is
@@ -180,8 +182,11 @@ mod wheel (MIDI CC 1) and aftertouch (MIDI channel pressure) are shared, from
 121) sets both to 0. Macro 1 to 4 (IDs 700 to 703, `macro1.value` to
 `macro4.value`) run from 0 to 1, default 0. The first fifteen factory presets
 leave them all at their defaults; every factory preset leaves the macros at 0,
-for the player to raise. The faceplate's ENV, LFO and MACROS controls are not
-wired yet: hosts can automate the parameters.
+for the player to raise. On the faceplate, the ENV section's keys 1, 2 and 3
+pick the envelope its knobs set and its screen draws (1 is the amp envelope),
+and the LFO section's keys pick an LFO the same way; its screen draws two
+cycles of the LFO's shape at its depth and phase, and a click on the screen
+steps the Shape on, a right click back. MACROS 1 to 4 set the macros.
 
 The mod matrix (`src/mod_matrix.rs`) has 16 slots. Slot n's Source,
 Destination and Amount are IDs 800 + 10 (n - 1), plus 0, 1 and 2 (`modN.source`,
@@ -208,8 +213,14 @@ out its moved values, and the filter coefficients they make, every 32 samples
 (and on its note's first), and goes between them linearly. A slot with no
 source, no destination or an amount of 0 routes nothing, and with every slot
 so, the default and the first fifteen factory presets', every sound is
-unchanged to the bit. The faceplate's MOD MATRIX is not wired yet: hosts can automate the
-slots.
+unchanged to the bit. On the faceplate's MOD MATRIX, a click on a slot's
+source or destination steps it on, a right click steps it back and the mouse
+wheel steps either way; a drag along its amount sets the amount, and a double
+click puts it back to 0. A source stepped round to none frees the slot. Each
+source's key above the slots is lit while a slot routes it somewhere, and
+dragging the key onto a knob a slot can move routes the source there at +50 %
+in the first slot with no source (the knob lights while it is under the
+pointer). Each step, drag and drop reaches the host as parameter gestures.
 
 Each slot can also play a wavetable imported from a WAV file
 (`src/table_import.rs`), with no new dependency: the same reader as samples
@@ -257,8 +268,9 @@ starts from silence. Off, the default and every factory preset's, an effect
 is not run at all; at Mix 0 it runs and the dry sound passes through it to
 the bit; so every earlier sound is unchanged. Every line is sized when the
 plugin is activated, tails are flushed to exact zero below -160 dB, and the
-host is told the effects' tail on top of the release. The faceplate's REVERB
-and DELAY sections are not wired yet: hosts can automate the parameters.
+host is told the effects' tail on top of the release. On the faceplate, the
+REVERB and DELAY knobs set them, and a click on each section's power LED
+switches it On or off.
 
 CI also times 16 voices playing every source through the filter in a release
 build at 48 kHz, once with both slots as wavetables, once with both warped
@@ -285,10 +297,15 @@ and Osc B TABLE (a stepper through the 16 factory tables), WAVETABLE and
 GRANULAR (the slot's mode), POSITION, WARP (the knob, and the mode name above
 it, which a click steps on), UNISON and LEVEL, SUB (beside Osc A's screen)
 and NOISE (beside Osc B's), the GRAIN section, FILTER 1's type keys, CUTOFF,
-RES and DRIVE, ENV 1's ATK, DEC, SUS and REL (the amp envelope), and the Level
-knob under MASTER. A knob drag reaches the host as a normal parameter gesture,
-and a click on a key, a stepper key, a warp mode name or FREEZE is one whole
-gesture.
+RES and DRIVE, FILTER 2's keys, knobs and power LED, the ENV section's keys
+and knobs (ENV 1, the amp envelope, ENV 2 and ENV 3), the LFO section's keys,
+knobs and screen (a click steps the shape), MACROS 1 to 4, the MOD MATRIX's
+slots and source keys, the REVERB and DELAY knobs and power LEDs, and under
+MASTER the Level knob and the POLY, MONO and LEGATO keys. A knob drag reaches
+the host as a normal parameter gesture, and a click on a key, a stepper key,
+a warp mode name, the LFO screen, a power LED or FREEZE is one whole gesture.
+Each slot's Frame Spray and Pitch Scatter and each oscillator's Table Source
+have no control on the faceplate yet.
 
 The GRAIN section edits the slot its OSC A and OSC B keys pick (Osc A when the
 editor first opens): SOURCE (TABLE or SAMPLE, the slot's Grain Source), LOAD,
@@ -305,20 +322,21 @@ The audio thread hands the grains to the editor once a block through atomics
 (`src/grain_view.rs`), as it does the meter's peak.
 
 The oscillator screens draw the chosen table as a stack of its frames, with
-the wave at the position lit (`src/displays.rs`), and FILTER 1's screen draws
-the filter's response from its type, cutoff and resonance, glowing hotter with
-drive. The MASTER meter shows the output's peak: the audio thread hands it to
+the wave at the position lit (`src/displays.rs`), and the FILTER 1 and FILTER
+2 screens draw each filter's response from its type, cutoff and resonance,
+glowing hotter with drive. The MASTER meter shows the output's peak: the audio thread hands it to
 the editor through one atomic, and the LEDs rise at once, fall back at 24 dB a
-second and hold the highest peak for a second (`src/meter.rs`). Every other
-knob, key and screen is a placeholder for a later phase, wired to nothing;
-ENV 2 and 3 stay unlit, and the describe-a-sound box is disabled. The picture
-above is the signed-off mockup. CI also renders `faceplate-new-instance.png`,
-the wired controls at their defaults, `faceplate-meter-filter.png`, the meter
-and filter screen lit, `faceplate-granular-keys.png`, the granular keys and
-FREEZE lit, and, in the `faceplate-live-screenshots` artifact, five states
-with the real oscillator and grain pictures (`faceplate-live-*.png`), two of
-them with grains the engine played: Osc A granular from a table, and Osc B
-reading a loaded sample, frozen.
+second and hold the highest peak for a second (`src/meter.rs`). The
+describe-a-sound box is disabled until a later phase. The picture above is
+the signed-off mockup. CI also renders `faceplate-new-instance.png`, the
+wired controls at their defaults, `faceplate-meter-filter.png`, the meter and
+filter screen lit, `faceplate-granular-keys.png`, the granular keys and FREEZE
+lit, `faceplate-warp-unison.png`, `faceplate-modulation.png` and
+`faceplate-effects.png`, and, in the `faceplate-live-screenshots` artifact,
+six states with the real oscillator and grain pictures
+(`faceplate-live-*.png`), two of them with grains the engine played (Osc A
+granular from a table, and Osc B reading a loaded sample, frozen) and one with
+the modulation and effects set as the editor shows them.
 
 | File | What it holds |
 |---|---|
