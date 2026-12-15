@@ -266,35 +266,111 @@ impl<T: Copy> Part<T> {
     }
 }
 
+/// A value that goes from where it is to where it is aimed, by the same
+/// step each sample.
+#[derive(Clone, Copy, Debug, Default)]
+struct Glide {
+    now: f32,
+    step: f32,
+}
+
+impl Glide {
+    /// Aims it at `to`, `samples` from now: from `from` if given, else from
+    /// where it is.
+    fn aim(&mut self, from: Option<f32>, to: f32, samples: f32) {
+        if let Some(from) = from {
+            self.now = from;
+        }
+        self.step = (to - self.now) / samples;
+    }
+
+    fn advance(&mut self) {
+        self.now += self.step;
+    }
+}
+
 /// Both filters' coefficients for one voice whose settings the mod matrix
-/// moves (`crate::mod_matrix`), worked out part by part: the cutoff's
-/// tangent, filter 1's damping and each drive's saturation each again only
-/// when what it comes from changes. A voice whose cutoff alone moves works
-/// out only the tangent each sample. The same as [`Coefficients::new`] and
+/// moves (`crate::mod_matrix`). Each filter's bent cutoff, and filter 1's
+/// damping, which take a tangent and a power to work out, are worked out
+/// only when aimed, every so often, and go there linearly in between, so
+/// they never step. Each drive's saturation is worked out again only when
+/// the drive changes. Aimed at once, they are what [`Coefficients::new`] and
 /// [`LadderCoefficients::new`] give, to the bit.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VoiceCoefficients {
-    bend: Part<f32>,
-    damping: Part<f32>,
+    bend: Glide,
+    damping: Glide,
     drive: Part<Drive>,
-    ladder_bend: Part<f32>,
+    ladder_bend: Glide,
     ladder_drive: Part<Drive>,
+    /// Whether filter 1 and filter 2 were moved when last aimed, so go on
+    /// from where they are.
+    moved: [bool; 2],
 }
 
 impl VoiceCoefficients {
-    /// Filter 1's, for `settings` at `sample_rate`.
-    pub fn filter(&mut self, settings: &FilterSettings, sample_rate: f32) -> Coefficients {
-        let g = self.bend.get([settings.cutoff, sample_rate], || prewarp(settings.cutoff, sample_rate));
-        let k = self.damping.get([settings.resonance, 0.0], || damping(settings.resonance));
-        let drive = self.drive.get([settings.drive, 0.0], || Drive::new(settings.drive));
-        Coefficients::from_parts(g, k, drive)
+    /// Aims filter 1, if `moved[0]`, and filter 2, if `moved[1]`, at their
+    /// coefficients for the settings `to`, `samples` from now at
+    /// `sample_rate`: from where they are; from those for `from` if they were
+    /// not moved when last aimed; or there at once if `at_once`.
+    pub fn aim(
+        &mut self,
+        moved: [bool; 2],
+        from: (&FilterSettings, &Filter2Settings),
+        to: (&FilterSettings, &Filter2Settings),
+        sample_rate: f32,
+        samples: f32,
+        at_once: bool,
+    ) {
+        if moved[0] {
+            let (g, k) = (prewarp(to.0.cutoff, sample_rate), damping(to.0.resonance));
+            let start = if at_once {
+                Some((g, k))
+            } else if self.moved[0] {
+                None
+            } else {
+                Some((prewarp(from.0.cutoff, sample_rate), damping(from.0.resonance)))
+            };
+            self.bend.aim(start.map(|(g, _)| g), g, samples);
+            self.damping.aim(start.map(|(_, k)| k), k, samples);
+        }
+        if moved[1] {
+            let g = prewarp(to.1.cutoff, sample_rate);
+            let start = if at_once {
+                Some(g)
+            } else if self.moved[1] {
+                None
+            } else {
+                Some(prewarp(from.1.cutoff, sample_rate))
+            };
+            self.ladder_bend.aim(start, g, samples);
+        }
+        self.moved = moved;
     }
 
-    /// Filter 2's, for `settings` at `sample_rate`.
-    pub fn ladder(&mut self, settings: &Filter2Settings, sample_rate: f32) -> LadderCoefficients {
-        let g = self.ladder_bend.get([settings.cutoff, sample_rate], || prewarp(settings.cutoff, sample_rate));
+    /// Filter 1's now, with `settings`' drive.
+    pub fn filter(&mut self, settings: &FilterSettings) -> Coefficients {
+        let drive = self.drive.get([settings.drive, 0.0], || Drive::new(settings.drive));
+        Coefficients::from_parts(self.bend.now, self.damping.now, drive)
+    }
+
+    /// Filter 2's now, with `settings`' resonance and drive.
+    pub fn ladder(&mut self, settings: &Filter2Settings) -> LadderCoefficients {
         let drive = self.ladder_drive.get([settings.drive, 0.0], || Drive::new(settings.drive));
-        LadderCoefficients::from_parts(g, settings.resonance, drive)
+        LadderCoefficients::from_parts(self.ladder_bend.now, settings.resonance, drive)
+    }
+
+    /// One sample on.
+    pub fn advance(&mut self) {
+        self.bend.advance();
+        self.damping.advance();
+        self.ladder_bend.advance();
+    }
+
+    /// Neither filter moved any more: the next aim starts each from where
+    /// it is told to.
+    pub fn release(&mut self) {
+        self.moved = [false; 2];
     }
 }
 
@@ -670,11 +746,53 @@ mod tests {
             {
                 let one = FilterSettings { response: 0, cutoff, resonance, drive };
                 let two = Filter2Settings { on: true, routing: 0, cutoff, resonance, drive };
+                voice.aim([true, true], (&one, &two), (&one, &two), sample_rate, 32.0, true);
                 let shared = format!("{:?}", Coefficients::new(&one, sample_rate));
-                assert_eq!(format!("{:?}", voice.filter(&one, sample_rate)), shared);
+                assert_eq!(format!("{:?}", voice.filter(&one)), shared);
                 let shared = format!("{:?}", LadderCoefficients::new(&two, sample_rate));
-                assert_eq!(format!("{:?}", voice.ladder(&two, sample_rate)), shared);
+                assert_eq!(format!("{:?}", voice.ladder(&two)), shared);
+                // Aimed where they are, they stay there, to the bit.
+                voice.aim([true, true], (&one, &two), (&one, &two), sample_rate, 32.0, false);
+                voice.advance();
+                assert_eq!(format!("{:?}", voice.filter(&one)), format!("{:?}", Coefficients::new(&one, sample_rate)));
             }
         }
+    }
+
+    /// Aimed from one cutoff and resonance to another, a voice's filters go
+    /// there evenly over the samples given, from the first's coefficients,
+    /// and land on the second's.
+    #[test]
+    fn voice_coefficients_glide_from_one_setting_to_another() {
+        let sample_rate = 48_000.0;
+        let (low, high) = (500.0, 4_000.0);
+        let one = |cutoff, resonance| FilterSettings { response: 0, cutoff, resonance, drive: 0.0 };
+        let two = |cutoff| Filter2Settings { on: true, routing: 0, cutoff, resonance: 0.5, drive: 0.0 };
+        let (from_1, to_1, from_2, to_2) = (one(low, 0.0), one(high, 0.8), two(low), two(high));
+        let mut voice = VoiceCoefficients::default();
+        voice.aim([true, true], (&from_1, &from_2), (&to_1, &to_2), sample_rate, 4.0, false);
+        let (g_from, g_to) = (prewarp(low, sample_rate), prewarp(high, sample_rate));
+        let (k_from, k_to) = (damping(0.0), damping(0.8));
+        let first = voice.filter(&to_1);
+        assert!((first.k - k_from).abs() < 1e-6, "{} not {k_from}", first.k);
+        let mut last_k = first.k;
+        for n in 1..=4_u8 {
+            voice.advance();
+            let share = f32::from(n) / 4.0;
+            let ladder = voice.ladder(&to_2);
+            let g = g_from + (g_to - g_from) * share;
+            assert!((ladder.g - g / (1.0 + g)).abs() < 1e-5, "sample {n}: {}", ladder.g);
+            let k = voice.filter(&to_1).k;
+            assert!((k - (k_from + (k_to - k_from) * share)).abs() < 1e-5, "sample {n}: {k}");
+            assert!(k < last_k, "the damping does not fall evenly");
+            last_k = k;
+        }
+        // Aimed again from where they are, they start there.
+        voice.aim([true, true], (&from_1, &from_2), (&to_1, &to_2), sample_rate, 4.0, false);
+        assert!((voice.filter(&to_1).k - k_to).abs() < 1e-5);
+        // Let go and aimed again, they start from the settings given.
+        voice.release();
+        voice.aim([true, false], (&from_1, &from_2), (&to_1, &to_2), sample_rate, 4.0, false);
+        assert!((voice.filter(&to_1).k - k_from).abs() < 1e-6);
     }
 }

@@ -192,7 +192,9 @@ wheel, aftertouch and macros; the LFOs' rates and depths are shared, so only
 those shared sources move them. The parameter itself never moves: the host
 shows and automates its own value. Each destination glides to where its slots
 put it, across its whole range in no less than 1 ms, so a square LFO, a Sample
-and Hold step or a slot changed under a note does not click. A slot with no
+and Hold step or a slot changed under a note does not click. Each voice works
+out its moved values, and the filter coefficients they make, every 32 samples
+(and on its note's first), and goes between them linearly. A slot with no
 source, no destination or an amount of 0 routes nothing, and with every slot
 so, the default and every factory preset's, every sound is unchanged to the
 bit. The faceplate's MOD MATRIX is not wired yet: hosts can automate the

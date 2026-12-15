@@ -6206,9 +6206,10 @@ mod tests {
     /// both oscillators warped, with every one of the 16 mod slots routed,
     /// most from sources that move every sample: each voice moves both
     /// positions, both warp amounts, both filters' cutoffs and more, so
-    /// reads its tables at places of its own and works out its own filter
-    /// coefficients and warps each sample. Timed against the wavetable
-    /// budget, [`CPU_BUDGET`].
+    /// reads its tables at places and warps of its own each sample, and
+    /// works out its own moved values and filter coefficients every
+    /// [`crate::mod_matrix::MOD_CONTROL_SAMPLES`] samples. Timed against the wavetable budget,
+    /// [`CPU_BUDGET`].
     #[test]
     fn sixteen_voices_with_every_mod_slot_routed_fit_the_cpu_budget() {
         let params = every_source(TableChoice::VowelWalk, 0.5);

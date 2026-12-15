@@ -34,6 +34,12 @@
 //! them, as it starts from silence. Each amount is also smoothed by the host
 //! over 10 ms.
 //!
+//! **Control rate.** Each voice works out its moved values, and the filter
+//! coefficients they make, once every [`MOD_CONTROL_SAMPLES`] samples (and
+//! on its note's first), and goes between them linearly each sample, so
+//! nothing steps. The samples are counted from the last reset, so the block
+//! size never changes the sound.
+//!
 //! **Empty.** A slot routes nothing while its source or its destination is
 //! None, or its amount is 0. With every slot empty, as every slot starts and
 //! every factory preset leaves it, the voices run exactly the code they ran
@@ -50,6 +56,10 @@ pub const MOD_SLOTS: usize = 16;
 /// The shortest time a destination's offset takes to move across its whole
 /// range.
 pub const MOD_GLIDE_SECONDS: f32 = 0.001;
+
+/// How many samples apart each voice works out its moved values: see the
+/// module's notes. 32 samples is 0.67 ms at 48 kHz.
+pub const MOD_CONTROL_SAMPLES: u32 = 32;
 
 /// What a slot's Source parameter lists: None, then every modulation source
 /// in [`Source::ALL`]'s order. Saved projects depend on the names and the
@@ -392,7 +402,8 @@ impl Default for Routes {
 }
 
 /// The bit of destination `index` in a mask.
-const fn bit(index: usize) -> u128 {
+#[must_use]
+pub const fn bit(index: usize) -> u128 {
     1 << index
 }
 
@@ -518,6 +529,13 @@ impl Offsets {
             }
         }
         self.fresh = false;
+    }
+
+    /// Whether the next [`Self::follow`] puts each offset where its routes
+    /// do at once, as for a note's first sample.
+    #[must_use]
+    pub fn is_fresh(&self) -> bool {
+        self.fresh
     }
 
     /// From now on the offsets glide, even if [`Self::follow`] was not

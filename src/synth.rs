@@ -58,7 +58,9 @@ use crate::filter::{
 };
 use crate::grain_view::{GrainPicture, GrainView};
 use crate::granular::{Feed, GrainCloud, GrainSettings, Source};
-use crate::mod_matrix::{self, ModDestination, Offsets, Routes, DESTINATIONS, MOD_GLIDE_SECONDS, TARGETS};
+use crate::mod_matrix::{
+    self, ModDestination, Offsets, Routes, DESTINATIONS, MOD_CONTROL_SAMPLES, MOD_GLIDE_SECONDS, TARGETS,
+};
 use crate::modulation::{self, ModSettings, NoteSources, Shared, SOURCES};
 use crate::oscillator::{Oscillator, Place};
 use crate::sample::{Sample, SampleBank, SLOTS};
@@ -298,6 +300,129 @@ fn move_lfos(modulation: &mut ModSettings, offsets: &Offsets) {
         };
         let taper = TARGETS[d].taper;
         *value = mod_matrix::moved(*value, taper.normalize(*value), offsets.get(d), taper);
+    }
+}
+
+/// Where each destination in `mask` lies along its range in `base`, by its
+/// index in [`TARGETS`]; 0 for the rest.
+fn normalize(base: &VoiceSettings, mask: u128) -> [f32; DESTINATIONS] {
+    let mut normalized = [0.0; DESTINATIONS];
+    for d in mod_matrix::each(mask) {
+        if let Some(value) = base.get(ModDestination::at(d)) {
+            normalized[d] = TARGETS[d].taper.normalize(value);
+        }
+    }
+    normalized
+}
+
+/// The values the mod matrix moves in one voice, each going linearly from
+/// where it was last aimed to where it is aimed now, by the same step each
+/// sample, so it never steps.
+#[derive(Clone, Copy)]
+struct Glides {
+    /// Each destination's value now, and its step each sample, by its index
+    /// in [`TARGETS`].
+    now: [f32; DESTINATIONS],
+    step: [f32; DESTINATIONS],
+    /// The destinations it holds, by bit: those moved when last aimed, and
+    /// those going back to where they are not moved.
+    held: u128,
+    /// The destinations moved when last aimed.
+    moved: u128,
+}
+
+// By hand: std has no `Default` for arrays longer than 32.
+impl Default for Glides {
+    fn default() -> Self {
+        Self { now: [0.0; DESTINATIONS], step: [0.0; DESTINATIONS], held: 0, moved: 0 }
+    }
+}
+
+impl Glides {
+    /// Aims each destination `moved` now, or moved when last aimed, at its
+    /// value in `to`, `samples` from now: from where it is; from its value in
+    /// `from` if it was not held; or there at once if `at_once`. A
+    /// destination moved neither now nor when last aimed is let go: it has
+    /// come back to `from`'s value.
+    fn aim(&mut self, moved: u128, from: &VoiceSettings, to: &VoiceSettings, samples: f32, at_once: bool) {
+        let held = if at_once { moved } else { moved | self.moved };
+        for d in mod_matrix::each(held) {
+            let destination = ModDestination::at(d);
+            let Some(target) = to.get(destination) else { continue };
+            if at_once {
+                self.now[d] = target;
+            } else if self.held & mod_matrix::bit(d) == 0 {
+                self.now[d] = from.get(destination).unwrap_or(target);
+            }
+            self.step[d] = if at_once { 0.0 } else { (target - self.now[d]) / samples };
+        }
+        self.held = held;
+        self.moved = moved;
+    }
+
+    /// `base`, each destination held at its value now.
+    fn settings(&self, base: &VoiceSettings) -> VoiceSettings {
+        let mut settings = *base;
+        for d in mod_matrix::each(self.held) {
+            if let Some(value) = settings.field(ModDestination::at(d)) {
+                *value = self.now[d];
+            }
+        }
+        settings
+    }
+
+    /// One sample on.
+    fn advance(&mut self) {
+        for d in mod_matrix::each(self.held) {
+            self.now[d] += self.step[d];
+        }
+    }
+}
+
+/// What the mod matrix keeps for one voice between samples: its moved values
+/// and filter coefficients, worked out every [`MOD_CONTROL_SAMPLES`] samples
+/// and gone between linearly, and its warps.
+#[derive(Clone, Copy, Default)]
+struct VoiceMods {
+    glides: Glides,
+    coefficients: VoiceCoefficients,
+    warps: [WarpMemo; SLOTS],
+}
+
+impl VoiceMods {
+    /// Aims the voice's values at `to`, with the destinations its offsets
+    /// move now `moved`, [`MOD_CONTROL_SAMPLES`] samples from now: from
+    /// `from`, the unmoved settings, for what was not moved before; at once
+    /// for a note's first sample.
+    fn aim(&mut self, moved: u128, from: &VoiceSettings, to: &VoiceSettings, sample_rate: f32, at_once: bool) {
+        #[allow(clippy::cast_precision_loss)]
+        let samples = MOD_CONTROL_SAMPLES as f32;
+        self.glides.aim(moved, from, to, samples, at_once);
+        let held = self.glides.held;
+        self.coefficients.aim(
+            [held & FILTER_1 != 0, held & FILTER_2 != 0],
+            (&from.filter, &from.filter_2),
+            (&to.filter, &to.filter_2),
+            sample_rate,
+            samples,
+            at_once,
+        );
+    }
+
+    /// One sample on.
+    fn advance(&mut self) {
+        self.glides.advance();
+        self.coefficients.advance();
+    }
+
+    /// Nothing moved any more: the next aim starts from the unmoved
+    /// settings.
+    fn release(&mut self) {
+        if self.glides.held != 0 || self.glides.moved != 0 {
+            self.glides.held = 0;
+            self.glides.moved = 0;
+            self.coefficients.release();
+        }
     }
 }
 
@@ -1167,14 +1292,16 @@ pub struct Synth {
     /// What the mod matrix moves the LFOs' rates and depths by, for every
     /// voice.
     lfo_mods: Offsets,
-    /// The destinations, by bit, the mod matrix moved in any voice last
+    /// The destinations, by bit, the mod matrix held in any voice last
     /// sample.
     moving: u128,
-    /// Each voice's filter coefficients and warps, last worked out, while the
-    /// mod matrix moves them in that voice: `voice_coefficients[i]` for
-    /// voice `i`, and `voice_warps[i]` for its slots.
-    voice_coefficients: [VoiceCoefficients; MAX_VOICES],
-    voice_warps: [[WarpMemo; SLOTS]; MAX_VOICES],
+    /// Samples until the mod matrix next works out each voice's moved
+    /// values, counted from the last reset, so the block size never changes
+    /// when.
+    control_in: u32,
+    /// What the mod matrix keeps for each voice: `voice_mods[i]` for voice
+    /// `i`.
+    voice_mods: [VoiceMods; MAX_VOICES],
     /// Draws each note's Random modulation source: the same every time
     /// from a reset, and apart from every voice's noise and grain clouds.
     random: Noise,
@@ -1254,8 +1381,8 @@ impl Synth {
             shared: Shared::default(),
             lfo_mods: Offsets::default(),
             moving: 0,
-            voice_coefficients: [VoiceCoefficients::default(); MAX_VOICES],
-            voice_warps: [[WarpMemo::default(); SLOTS]; MAX_VOICES],
+            control_in: 0,
+            voice_mods: [VoiceMods::default(); MAX_VOICES],
             random: Noise::seeded(RANDOM_SEED),
         }
     }
@@ -1308,6 +1435,8 @@ impl Synth {
         self.shared.restart();
         self.lfo_mods = Offsets::default();
         self.moving = 0;
+        self.control_in = 0;
+        self.voice_mods = [VoiceMods::default(); MAX_VOICES];
         self.random = Noise::seeded(RANDOM_SEED);
         self.table.mark_all_silent(0);
         // A reset kills the voices for the host too: it needs no NOTE_END.
@@ -1638,14 +1767,18 @@ impl Synth {
         };
         let voice_routes = routes.voice();
         let modulating = voice_routes != 0 || self.moving != 0;
-        let mut normalized = [0.0_f32; DESTINATIONS];
-        if modulating {
-            for d in mod_matrix::each(voice_routes | self.moving) {
-                if let Some(value) = base.get(ModDestination::at(d)) {
-                    normalized[d] = TARGETS[d].taper.normalize(value);
-                }
-            }
-        }
+        // Every voice's moved values are worked out on the same samples, one
+        // in every MOD_CONTROL_SAMPLES, and a note's on its first, and go
+        // between linearly. The offsets go as far each time as they glide
+        // in that many samples.
+        let control = self.control_in == 0;
+        self.control_in = if control { MOD_CONTROL_SAMPLES - 1 } else { self.control_in - 1 };
+        #[allow(clippy::cast_precision_loss)]
+        let control_step = mod_step * MOD_CONTROL_SAMPLES as f32;
+        // Where each destination lies along its range, worked out only on a
+        // sample a voice needs it.
+        let mut normalized = None;
+        let mod_mask = voice_routes | self.moving;
         let mut moving = 0;
         let mut mix = [0.0, 0.0];
         for (i, tone) in self.tones.iter_mut().enumerate() {
@@ -1656,13 +1789,21 @@ impl Synth {
             // what it plays with is moved by them. Moved by nothing, it plays
             // with the shared settings, as every voice did before there was
             // a matrix.
+            let mods = &mut self.voice_mods[i];
             let live = if modulating {
-                let (env_1, note, shared) = (tone.envelope.level(), &tone.sources, &self.shared);
-                let value = |source: modulation::Source| source.value(env_1, note, shared);
-                tone.mods.follow(routes, voice_routes, value, mod_step);
-                tone.mods.live()
+                let at_once = tone.mods.is_fresh();
+                if control || at_once {
+                    let (env_1, note, shared) = (tone.envelope.level(), &tone.sources, &self.shared);
+                    let value = |source: modulation::Source| source.value(env_1, note, shared);
+                    tone.mods.follow(routes, voice_routes, value, control_step);
+                    let normalized = normalized.get_or_insert_with(|| normalize(&base, mod_mask));
+                    let target = base.moved(&tone.mods, normalized);
+                    mods.aim(tone.mods.live(), &base, &target, sample_rate, at_once);
+                }
+                mods.glides.held
             } else {
                 tone.mods.settle();
+                mods.release();
                 0
             };
             moving |= live;
@@ -1670,7 +1811,7 @@ impl Synth {
             let settings = if live == 0 {
                 &base
             } else {
-                own_settings = base.moved(&tone.mods, &normalized);
+                own_settings = mods.glides.settings(&base);
                 &own_settings
             };
             let [osc_a, osc_b, sub, noise] = if live == 0 { shared_gains } else { settings.sources.gains() };
@@ -1694,7 +1835,7 @@ impl Synth {
             };
             let own_warp_a;
             let own_warp_b;
-            let [memo_a, memo_b] = &mut self.voice_warps[i];
+            let [memo_a, memo_b] = &mut mods.warps;
             let warp_a = if live & WARP_AMOUNT[0] == 0 {
                 &warp_a
             } else {
@@ -1722,18 +1863,19 @@ impl Synth {
                 &shared_shape
             } else {
                 let mut moved = shared_shape;
-                let coefficients = &mut self.voice_coefficients[i];
+                let coefficients = &mut mods.coefficients;
                 if live & FILTER_1 != 0 {
-                    moved.filter = coefficients.filter(&settings.filter, sample_rate);
+                    moved.filter = coefficients.filter(&settings.filter);
                 }
                 if live & FILTER_2 != 0
                     && let Some(routing) = &mut moved.routing
                 {
-                    routing.ladder = coefficients.ladder(&settings.filter_2, sample_rate);
+                    routing.ladder = coefficients.ladder(&settings.filter_2);
                 }
                 moved.envelope = settings.envelope;
                 moved.modulation.envelope_2 = settings.envelope_2;
                 moved.modulation.envelope_3 = settings.envelope_3;
+                mods.advance();
                 own_shape = moved;
                 &own_shape
             };
