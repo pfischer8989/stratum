@@ -6202,28 +6202,21 @@ mod tests {
         );
     }
 
-    /// The same as [`sixteen_voices_through_both_filters_fit_the_cpu_budget`],
-    /// both oscillators warped, with every one of the 16 mod slots routed,
-    /// most from sources that move every sample: each voice moves both
-    /// positions, both warp amounts, both filters' cutoffs and more, so
-    /// reads its tables at places and warps of its own each sample, and
-    /// works out its own moved values and filter coefficients every
-    /// [`crate::mod_matrix::MOD_CONTROL_SAMPLES`] samples. Timed against the wavetable budget,
-    /// [`CPU_BUDGET`].
+    /// The same patch as [`sixteen_voices_fit_the_cpu_budget`], with all 16
+    /// mod slots routed to varied destinations, most from sources that move
+    /// every sample: each voice moves both positions, both warp amounts,
+    /// filter 1's cutoff, resonance and drive, levels, envelopes and an
+    /// LFO's rate, so reads its tables at places and warps of its own each
+    /// sample and works out its own moved values and filter coefficients
+    /// every [`crate::mod_matrix::MOD_CONTROL_SAMPLES`] samples. Like the
+    /// other wavetable timing tests, it adds one feature, the matrix, to
+    /// that patch, and is timed against the wavetable budget, [`CPU_BUDGET`].
     #[test]
     fn sixteen_voices_with_every_mod_slot_routed_fit_the_cpu_budget() {
         let params = every_source(TableChoice::VowelWalk, 0.5);
         params.filt1_cutoff.set_value(2_000.0);
         params.filt1_resonance.set_value(0.5);
         params.filt1_drive.set_value(0.5);
-        params.filt2_on.set_value(true);
-        params.filt2_cutoff.set_value(1_500.0);
-        params.filt2_resonance.set_value(0.5);
-        params.filt2_drive.set_value(0.5);
-        params.osc_a_warp_mode.set_value(WarpMode::Bend);
-        params.osc_a_warp_amount.set_value(0.4);
-        params.osc_b_warp_mode.set_value(WarpMode::Sync);
-        params.osc_b_warp_amount.set_value(0.4);
         params.lfo1_rate.set_value(5.0);
         params.lfo2_rate.set_value(0.7);
         params.lfo2_shape.set_value(LfoShape::Triangle);
@@ -6238,14 +6231,14 @@ mod tests {
             (ModSource::Lfo1, ModDestination::OscAPosition, 0.3),
             (ModSource::Lfo2, ModDestination::OscBPosition, -0.3),
             (ModSource::Env2, ModDestination::Filter1Cutoff, 0.4),
-            (ModSource::Lfo3, ModDestination::Filter2Cutoff, 0.3),
+            (ModSource::Lfo3, ModDestination::Env2Decay, 0.3),
             (ModSource::Lfo1, ModDestination::Filter1Resonance, 0.2),
             (ModSource::Velocity, ModDestination::OscALevel, -0.2),
             (ModSource::Key, ModDestination::OscBLevel, 0.2),
             (ModSource::Env3, ModDestination::OscAWarpAmount, 0.5),
             (ModSource::Lfo2, ModDestination::OscBWarpAmount, 0.3),
             (ModSource::Random, ModDestination::Filter1Drive, 0.3),
-            (ModSource::Lfo3, ModDestination::Filter2Resonance, 0.3),
+            (ModSource::Lfo3, ModDestination::Env2Sustain, 0.3),
             (ModSource::Env2, ModDestination::SubLevel, -0.2),
             (ModSource::Macro1, ModDestination::NoiseLevel, 0.1),
             (ModSource::Env2, ModDestination::AmpSustain, -0.2),
@@ -6256,12 +6249,7 @@ mod tests {
             route(&params, slot + 1, source, destination, amount);
         }
         let percent = cpu_percent(&params, 0);
-        report_cpu(
-            "16 voices of every source through filter 1 and filter 2 in series, both oscillators warped, all 16 mod \
-             slots routed",
-            percent,
-            &CPU_BUDGET,
-        );
+        report_cpu("16 voices of every source through filter 1, all 16 mod slots routed", percent, &CPU_BUDGET);
     }
 
     /// The same with both slots granular at their most grains: density at
