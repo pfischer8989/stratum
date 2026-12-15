@@ -174,11 +174,11 @@ const GRAN_B_WINDOW: u32 = 285;
 const GRAN_B_FREEZE: u32 = 295;
 
 /// A patch's values, then every modulation source's settings at their
-/// defaults and every mod slot empty: every preset predates the modulation
-/// sources and the mod matrix, and loading one must not leave an envelope,
-/// an LFO, a macro or a mod slot where the sound before set it. Then both
-/// slots on their factory tables: every preset predates imported tables, and
-/// loading one must not leave a slot playing one.
+/// defaults and every mod slot empty: the first fifteen presets predate the
+/// modulation sources and the mod matrix, and loading one must not leave an
+/// envelope, an LFO, a macro or a mod slot where the sound before set it.
+/// Then both slots on their factory tables: the first fifteen presets predate
+/// imported tables, and loading one must not leave a slot playing one.
 macro_rules! with_modulation_at_defaults {
     ($($value:expr),* $(,)?) => {
         &[
