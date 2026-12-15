@@ -66,6 +66,9 @@ mod synth;
 // has no control for imports yet.
 #[cfg_attr(not(test), allow(dead_code))]
 mod table_import;
+// The whole plugin played through its CLAP entry, as a host plays it.
+#[cfg(all(test, feature = "clap"))]
+mod hosted_render;
 #[cfg(test)]
 mod test_support;
 #[cfg_attr(not(test), allow(dead_code))]
