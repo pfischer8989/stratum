@@ -22,12 +22,22 @@ Level (120), Osc B Table (150), Osc B Position (160), Osc B Level (170), Filter
 1 Cutoff (300), Resonance (310), Drive (320) and Type (330), Sub Level (400),
 Noise Level (410), Amp Attack (500), Decay (510), Sustain (520) and Release
 (530), and Level (1000).
-Fifteen factory presets (`src/presets.rs`) are a starter set for Paul to
+Twenty-one factory presets (`src/presets.rs`) are a starter set for Paul to
 replace: CLAP hosts list them in their preset browsers. Each sets every
 parameter but Level, so loading one leaves the master volume as it was. The
-first ten play both slots as wavetables; the last five (Frame Spray Shimmer,
+first ten play both slots as wavetables; the next five (Frame Spray Shimmer,
 Frozen Vowel Cloud, Scattered Bell Grains, Drifting Comb Texture and Grain
 Grit Bass) play granular clouds read from the wavetables, with frame spray.
+Those fifteen leave the warps, the unison, the voice mode, filter 2, the
+modulation sources and the mod matrix at their defaults, and sound as they
+did before them. The last six show those off, each warping an oscillator by a
+mode of its own: Wide Bend Stack (Bend, unison on both oscillators), Stepped
+Acid Line (Quantize, Legato, filter 2 in series), Sync Sweep Lead (Sync,
+Mono), Formant Vowel Morph (Formant, filter 2 in parallel, Macros 1 and 2),
+FM Glass Keys (FM) and Spectral Stretch Drift (Spectral). Each routes some
+of the envelopes, LFOs, random, velocity, key, the mod wheel, aftertouch and
+the macros through the mod matrix. They play both slots as wavetables and
+leave the delay and the reverb off.
 Paul signed off the faceplate mockup by merging
 its pull request on Dec 10, 2026 (see
 "Faceplate").
@@ -90,8 +100,8 @@ steps. Spectral stretches the spectrum instead, moving harmonic k to k^(1 +
 amount) at the same pitch: each voice makes its own stretched cycle from the
 table's spectra (`src/spectral.rs`), remade and crossfaded every 10 ms while
 the amount, position or table moves. Both
-start off, so a new instance, every factory preset and earlier projects sound
-exactly as they did; a mode change under a held note crossfades over 20 ms.
+start off, so a new instance, the first fifteen factory presets and earlier
+projects sound exactly as they did; a mode change under a held note crossfades over 20 ms.
 A warp that reads the cycle faster reads a table level with fewer harmonics,
 so it aliases less. Sync's jump, with the bend in its slope, is smoothed
 over four samples, and on high notes its sped-up read is slowed smoothly
@@ -110,8 +120,8 @@ of hard left and right at 2 copies, up to 90 % at 8, with the copies between
 spread evenly. Each copy's gain is set so that, detuned, the copies together
 are about as loud as one. A count change under a held note fades the copies
 in and out over 20 ms. Both start at 1, which plays exactly as before, the
-same on both sides, so a new instance, every factory preset and earlier
-projects sound as they did. Warps apply to every copy; for FM, each copy reads
+same on both sides, so a new instance, the first fifteen factory presets and
+earlier projects sound as they did. Warps apply to every copy; for FM, each copy reads
 the other slot's wave at that copy's own pitch, so FM stays harmonic and the
 other slot's unison never changes it.
 Grains ignore the unison. Each oscillator's UNISON knob on the faceplate sets
@@ -131,8 +141,8 @@ starts the envelope again. There is no glide. Each slot's unison copies
 follow the one note. Changed from Poly under held notes, the newest plays on
 and the others fade out but stay held, to go back to. The host is told a note
 ended once it stops sounding: in Mono and Legato, a held note the one note
-moved on from ends when it is let go. The faceplate has no control for it
-yet: hosts can automate it.
+moved on from ends when it is let go. The POLY, MONO and LEGATO keys in the
+faceplate's MASTER section set it.
 
 Filter 2 (`src/filter.rs`) is a ladder-style low pass: the textbook four-pole
 ladder, four one-pole low passes in a row with the last one's output fed back
@@ -145,10 +155,12 @@ up to 24 dB into a soft saturation inside the feedback loop), Routing (370,
 `filt2.on`, default off). In series, filter 2 filters what filter 1 lets
 through; in parallel, each filters the mix and the voice is half of each.
 Off, the default, filter 2 is out of the signal path and not run at all, so a
-new instance, every factory preset and earlier projects sound exactly as they
-did. Turning it on or off, or to the other routing, under a held note
-crossfades over 20 ms. In unison it filters each side. The faceplate's
-FILTER 2 controls are not wired yet: hosts can automate it.
+new instance, the first fifteen factory presets and earlier projects sound
+exactly as they did. Turning it on or off, or to the other routing, under a held note
+crossfades over 20 ms. In unison it filters each side. On the faceplate,
+FILTER 2's SERIES and PARALLEL keys set its Routing, its CUTOFF, RES and DRIVE
+knobs the rest, and a click on its power LED turns it on or off; its screen
+draws the ladder's response, glowing hotter with drive.
 
 The modulation sources (`src/modulation.rs`) run in every voice, for the mod
 matrix below to route. ENV 1 is
@@ -168,9 +180,13 @@ to 1, drawn when its envelope starts, its Velocity from 0 to 1 and its Key,
 mod wheel (MIDI CC 1) and aftertouch (MIDI channel pressure) are shared, from
 0 to 1, and glide to each new value within 10 ms; Reset All Controllers (CC
 121) sets both to 0. Macro 1 to 4 (IDs 700 to 703, `macro1.value` to
-`macro4.value`) run from 0 to 1, default 0. Every factory preset leaves them
-all at their defaults. The faceplate's ENV, LFO and MACROS controls are not
-wired yet: hosts can automate the parameters.
+`macro4.value`) run from 0 to 1, default 0. The first fifteen factory presets
+leave them all at their defaults; every factory preset leaves the macros at 0,
+for the player to raise. On the faceplate, the ENV section's keys 1, 2 and 3
+pick the envelope its knobs set and its screen draws (1 is the amp envelope),
+and the LFO section's keys pick an LFO the same way; its screen draws two
+cycles of the LFO's shape at its depth and phase, and a click on the screen
+steps the Shape on, a right click back. MACROS 1 to 4 set the macros.
 
 The mod matrix (`src/mod_matrix.rs`) has 16 slots. Slot n's Source,
 Destination and Amount are IDs 800 + 10 (n - 1), plus 0, 1 and 2 (`modN.source`,
@@ -196,19 +212,78 @@ and Hold step or a slot changed under a note does not click. Each voice works
 out its moved values, and the filter coefficients they make, every 32 samples
 (and on its note's first), and goes between them linearly. A slot with no
 source, no destination or an amount of 0 routes nothing, and with every slot
-so, the default and every factory preset's, every sound is unchanged to the
-bit. The faceplate's MOD MATRIX is not wired yet: hosts can automate the
-slots.
+so, the default and the first fifteen factory presets', every sound is
+unchanged to the bit. On the faceplate's MOD MATRIX, a click on a slot's
+source or destination steps it on, a right click steps it back and the mouse
+wheel steps either way; a drag along its amount sets the amount, and a double
+click puts it back to 0. A source stepped round to none frees the slot. Each
+source's key above the slots is lit while a slot routes it somewhere, and
+dragging the key onto a knob a slot can move routes the source there at +50 %
+in the first slot with no source (the knob lights while it is under the
+pointer). Each step, drag and drop reaches the host as parameter gestures.
+
+Each slot can also play a wavetable imported from a WAV file
+(`src/table_import.rs`), with no new dependency: the same reader as samples
+mixes it to one channel and splits it into frames of 2,048 samples, one cycle
+each, at most 256 of them (a longer file keeps its first 256, a part frame at
+the end is dropped, and a file of less than one frame is turned down). The
+samples keep the file's own level; the file's sample rate plays no part. The
+table's band-limited copies are built on a worker thread, and the audio thread
+takes the finished table with an atomic swap at its next block and crossfades
+to it over 20 ms, as to any change of table; it hands the table before back
+for the importing thread to free. Each slot's Table Source (Osc A's at ID 101,
+Osc B's at 151: Factory or Imported) picks the factory table its Table
+parameter names or its imported one; with none imported, it plays the factory
+table either way. Grains from the table, and Spectral, read the table the slot
+plays. Table Source starts on Factory, and every factory preset sets it there,
+so every earlier sound is unchanged. A project keeps each slot's imported
+table in the state (`table_a` and `table_b`): its frames, as a sample is kept,
+at most about 2.8 MB a slot, restored as samples are. The faceplate has no
+control for importing yet (`StratumParams::load_table` is the way in), and its
+oscillator screens show the factory table.
+
+After the voices and before the master Level, a delay and then a reverb play
+on the voices' stereo mix (`src/effects.rs`), with no new dependency. The
+delay (`src/delay.rs`, written here) is a stereo echo, each side its own line
+with feedback: Delay Time (ID 970, text key `delay.time_ms`, 10 to 1,000 ms,
+default 375 ms; it glides, so moving it bends the repeats' pitch like a tape
+echo), Feedback (971, `delay.feedback`, 0 to 0.95, default 0.35), Tone (972,
+`delay.tone`, -1 to 1, default 0: a one-pole low pass on every repeat below 0,
+down to 1 kHz at -1, a one-pole high pass above 0, up to 1 kHz at 1, inside
+the feedback, so each repeat is filtered again), Mix (973, `delay.mix`, 0 to
+1, default 0) and On (974, `delay.on`, default off). The reverb
+(`src/reverb.rs`) is a plate ported from Paul's earlier reverb plugin: input
+diffusers into a figure-eight tank of two cross-coupled halves, each with a
+gently modulated allpass, delays and damping, with stereo output taps. Reverb
+Size (ID 960, `reverb.size`, 0 to 1, default 0.5) scales every delay in the
+plate from half its length to twice it, exponentially, as designed at 0.5;
+Decay (961, `reverb.decay`, 0.3 to 12 s, default 2 s) is the low-frequency
+RT60 whatever the size; Tone (962, `reverb.tone`, -1 to 1, default 0) is a
+high shelf at 1.5 kHz, -12 to +12 dB; Mix (963, `reverb.mix`, 0 to 1, default
+0); and On (964, `reverb.on`, default off). Both Mixes follow the same law:
+the dry sound stays at full level up to 0.5 while the effect rises to full,
+then falls to silence at 1. Switching an effect on or off fades what goes in
+and what comes out over 10 ms, so it never clicks; switched on again, it
+starts from silence. Off, the default and every factory preset's, an effect
+is not run at all; at Mix 0 it runs and the dry sound passes through it to
+the bit; so every earlier sound is unchanged. Every line is sized when the
+plugin is activated, tails are flushed to exact zero below -160 dB, and the
+host is told the effects' tail on top of the release. On the faceplate, the
+REVERB and DELAY knobs set them, and a click on each section's power LED
+switches it On or off.
 
 CI also times 16 voices playing every source through the filter in a release
 build at 48 kHz, once with both slots as wavetables, once with both warped
 (Osc A by FM, Osc B by Sync, against the wavetable budget), once through
 filter 2 in series as well (against the wavetable budget), once with all 16
-mod slots routed (against the wavetable budget), once with both at
-8 unison copies, without and with filter 2 (against the unison budget), and
+mod slots routed (against its own mod-matrix budget), once with both at
+8 unison copies, without and with filter 2 (against the unison budget), once
+through the delay and the reverb (against the wavetable budget) and once more
+so at 8 unison copies (against the unison budget), and
 once with both granular at their most grains (32 a note in each slot), with 1
 and with 8 unison copies, and prints the share of one core they take. Each has its own budget, set in `src/lib.rs` (`CPU_BUDGET`,
-`UNISON_CPU_BUDGET`, `GRANULAR_CPU_BUDGET` and `GRANULAR_UNISON_CPU_BUDGET`)
+`UNISON_CPU_BUDGET`, `MOD_MATRIX_CPU_BUDGET`, `GRANULAR_CPU_BUDGET` and
+`GRANULAR_UNISON_CPU_BUDGET`)
 and stated in
 [vision.md](vision.md) under "CPU budgets".
 
@@ -222,10 +297,15 @@ and Osc B TABLE (a stepper through the 16 factory tables), WAVETABLE and
 GRANULAR (the slot's mode), POSITION, WARP (the knob, and the mode name above
 it, which a click steps on), UNISON and LEVEL, SUB (beside Osc A's screen)
 and NOISE (beside Osc B's), the GRAIN section, FILTER 1's type keys, CUTOFF,
-RES and DRIVE, ENV 1's ATK, DEC, SUS and REL (the amp envelope), and the Level
-knob under MASTER. A knob drag reaches the host as a normal parameter gesture,
-and a click on a key, a stepper key, a warp mode name or FREEZE is one whole
-gesture.
+RES and DRIVE, FILTER 2's keys, knobs and power LED, the ENV section's keys
+and knobs (ENV 1, the amp envelope, ENV 2 and ENV 3), the LFO section's keys,
+knobs and screen (a click steps the shape), MACROS 1 to 4, the MOD MATRIX's
+slots and source keys, the REVERB and DELAY knobs and power LEDs, and under
+MASTER the Level knob and the POLY, MONO and LEGATO keys. A knob drag reaches
+the host as a normal parameter gesture, and a click on a key, a stepper key,
+a warp mode name, the LFO screen, a power LED or FREEZE is one whole gesture.
+Each slot's Frame Spray and Pitch Scatter and each oscillator's Table Source
+have no control on the faceplate yet.
 
 The GRAIN section edits the slot its OSC A and OSC B keys pick (Osc A when the
 editor first opens): SOURCE (TABLE or SAMPLE, the slot's Grain Source), LOAD,
@@ -242,20 +322,21 @@ The audio thread hands the grains to the editor once a block through atomics
 (`src/grain_view.rs`), as it does the meter's peak.
 
 The oscillator screens draw the chosen table as a stack of its frames, with
-the wave at the position lit (`src/displays.rs`), and FILTER 1's screen draws
-the filter's response from its type, cutoff and resonance, glowing hotter with
-drive. The MASTER meter shows the output's peak: the audio thread hands it to
+the wave at the position lit (`src/displays.rs`), and the FILTER 1 and FILTER
+2 screens draw each filter's response from its type, cutoff and resonance,
+glowing hotter with drive. The MASTER meter shows the output's peak: the audio thread hands it to
 the editor through one atomic, and the LEDs rise at once, fall back at 24 dB a
-second and hold the highest peak for a second (`src/meter.rs`). Every other
-knob, key and screen is a placeholder for a later phase, wired to nothing;
-ENV 2 and 3 stay unlit, and the describe-a-sound box is disabled. The picture
-above is the signed-off mockup. CI also renders `faceplate-new-instance.png`,
-the wired controls at their defaults, `faceplate-meter-filter.png`, the meter
-and filter screen lit, `faceplate-granular-keys.png`, the granular keys and
-FREEZE lit, and, in the `faceplate-live-screenshots` artifact, five states
-with the real oscillator and grain pictures (`faceplate-live-*.png`), two of
-them with grains the engine played: Osc A granular from a table, and Osc B
-reading a loaded sample, frozen.
+second and hold the highest peak for a second (`src/meter.rs`). The
+describe-a-sound box is disabled until a later phase. The picture above is
+the signed-off mockup. CI also renders `faceplate-new-instance.png`, the
+wired controls at their defaults, `faceplate-meter-filter.png`, the meter and
+filter screen lit, `faceplate-granular-keys.png`, the granular keys and FREEZE
+lit, `faceplate-warp-unison.png`, `faceplate-modulation.png` and
+`faceplate-effects.png`, and, in the `faceplate-live-screenshots` artifact,
+six states with the real oscillator and grain pictures
+(`faceplate-live-*.png`), two of them with grains the engine played (Osc A
+granular from a table, and Osc B reading a loaded sample, frozen) and one with
+the modulation and effects set as the editor shows them.
 
 | File | What it holds |
 |---|---|

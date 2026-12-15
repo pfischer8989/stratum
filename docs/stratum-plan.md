@@ -54,7 +54,7 @@ Granular is not a bolt-on effect. Each of the two oscillator slots is a wavetabl
 - Band-limited mipmaps: each frame is stored in octave-spaced copies with the harmonics above Nyquist removed, built with an FFT when a table loads (in init or on the loader thread, never in process). The oscillator picks the copy for the note's pitch, so high notes do not alias.
 - Warp modes, to start with six of Vital's families built our own way: bend, sync, formant shift, phase or frequency modulation from the other oscillator, quantize, and a spectral stretch. More come later.
 - Factory tables are generated in code (harmonic sweeps, vowels, bells, noise-to-tone), so there are no audio files in the repo and no licence questions.
-- Wavetable import: a WAV file split into 2048-sample frames. It needs a WAV reader, which is a new dependency for Paul to approve.
+- Wavetable import: a WAV file split into 2048-sample frames, read by the plugin's own WAV reader, with no new dependency.
 
 ### Granular engine
 
@@ -247,7 +247,7 @@ Done when: tests show grain count follows density, windows overlap to a flat lev
 
 - A 16-slot mod matrix with 3 envelopes, 3 LFOs, random, velocity, key, wheel and macros, and drag-and-drop in the GUI.
 - Six warp modes, unison, a second filter, and a basic reverb and delay.
-- WAV wavetable import, once Paul approves the extra dependency.
+- WAV wavetable import, with the plugin's own WAV reader.
 Done when: modulation is smooth and automatable, a saved project reloads identically, parameter IDs and mod-slot layout are pinned by tests, and the CPU budget still holds with unison and effects on.
 
 ### Phase 4: AI describe-a-sound

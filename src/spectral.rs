@@ -38,6 +38,8 @@
 
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
+use std::ops::Index;
+
 use crate::fft::Fft;
 use crate::oscillator::Oscillator;
 use crate::wavetable::{level_harmonics, level_len, Wavetable, MAX_LEVEL_LEN, SPECTRUM_LEN};
@@ -104,9 +106,13 @@ impl Resynth {
         }
     }
 
-    /// Makes the cycle `recipe` says, from `tables`, in the start of `cycle`,
-    /// and gives its length: its level's. Allocates nothing.
-    pub fn make(&mut self, tables: &[Wavetable], recipe: &Recipe, cycle: &mut [f32]) -> usize {
+    /// Makes the cycle `recipe` says, from `tables` (the factory tables, or
+    /// those and the slots' imported ones), in the start of `cycle`, and
+    /// gives its length: its level's. Allocates nothing.
+    pub fn make<T>(&mut self, tables: &T, recipe: &Recipe, cycle: &mut [f32]) -> usize
+    where
+        T: Index<usize, Output = Wavetable> + ?Sized,
+    {
         let len = level_len(recipe.level);
         let Self { fft, re, im, log2s } = self;
         let (re, im) = (&mut re[..len], &mut im[..len]);
@@ -235,7 +241,10 @@ impl Cycles {
     /// has changed, when its clock says or, for a level with more harmonics,
     /// at once, and crossfades to it over the next `period` samples. Then it
     /// moves its clock and the crossfade on a sample.
-    pub fn follow(&mut self, recipe: &Recipe, resynth: &mut Resynth, tables: &[Wavetable], period: u32) {
+    pub fn follow<T>(&mut self, recipe: &Recipe, resynth: &mut Resynth, tables: &T, period: u32)
+    where
+        T: Index<usize, Output = Wavetable> + ?Sized,
+    {
         let period = period.max(1);
         let tick = self.countdown == 0;
         if tick {
@@ -276,7 +285,10 @@ impl Cycles {
     }
 
     /// Makes the cycle `recipe` says in buffer `buffer`.
-    fn remake(&mut self, buffer: usize, recipe: &Recipe, resynth: &mut Resynth, tables: &[Wavetable]) {
+    fn remake<T>(&mut self, buffer: usize, recipe: &Recipe, resynth: &mut Resynth, tables: &T)
+    where
+        T: Index<usize, Output = Wavetable> + ?Sized,
+    {
         self.lens[buffer] = resynth.make(tables, recipe, &mut self.buffers[buffer]);
     }
 

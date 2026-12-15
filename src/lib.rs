@@ -8,9 +8,13 @@
 //! of 16 voices (or one, in Mono and Legato) and shaped by filter 1, filter 2
 //! (off to begin with) and the amp envelope. The modulation sources
 //! (`src/modulation.rs`) move them through a 16-slot mod matrix
-//! (`src/mod_matrix.rs`), empty to begin with. Fifteen factory presets
-//! (`src/presets.rs`) set them up. The plugin state keeps any loaded sample
-//! (`src/saved_sample.rs`). `vision.md` says what is built so far.
+//! (`src/mod_matrix.rs`), empty to begin with. A delay and then a reverb
+//! (`src/effects.rs`) play on the voices' mix before the master level, both
+//! off to begin with. Twenty-one factory presets
+//! (`src/presets.rs`) set them up. Each slot can also play a wavetable
+//! imported from a WAV file (`src/table_import.rs`). The plugin state keeps
+//! any loaded sample and imported table (`src/saved_sample.rs`). `vision.md`
+//! says what is built so far.
 //!
 //! ```bash
 //! cargo aura build --clap --release
@@ -18,7 +22,7 @@
 //! ```
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -26,8 +30,10 @@ use std::thread::JoinHandle;
 use aura::prelude::*;
 use aura::{MidiStatus, UmpEvent, NOTE_UNSPECIFIED};
 
+mod delay;
 mod displays;
 mod editor;
+mod effects;
 mod envelope;
 mod factory_tables;
 mod fft;
@@ -47,6 +53,7 @@ mod mod_matrix;
 mod modulation;
 mod oscillator;
 mod presets;
+mod reverb;
 // The faceplate's LOAD key loads a sample through
 // `StratumParams::load_sample`; some of the bank's other ways in are for the
 // tests.
@@ -64,6 +71,7 @@ mod wav;
 mod warp;
 mod wavetable;
 
+use crate::effects::{DelaySettings, ReverbSettings};
 use crate::envelope::Adsr;
 use crate::factory_tables::TableChoice;
 use crate::filter::{Filter2Settings, FilterRouting, FilterSettings, FilterType};
@@ -73,7 +81,8 @@ use crate::meter::OutputMeter;
 use crate::mod_matrix::{ModDestination, ModSource, Routes, Slot as ModSlot, MOD_SLOTS};
 use crate::modulation::{LfoSettings, LfoShape, ModSettings, Source, LFOS, MACROS};
 use crate::sample::{LoadError, Loaded, SampleBank};
-use crate::synth::{GrainSource, Osc, OscMode, Shaping, Sources, Synth, VoiceMode, MAX_VOICES};
+use crate::synth::{GrainSource, Osc, OscMode, Shaping, Sources, Synth, TableSource, VoiceMode, MAX_VOICES};
+use crate::table_import::{Import, ImportError, TableBank};
 use crate::warp::WarpMode;
 
 // ---------------------------------------------------------------------------
@@ -85,6 +94,15 @@ pub struct StratumParams {
     /// Which wavetable Osc A plays.
     #[param(id = 100, name = "Osc A Table", group = "Osc A", default = 0)]
     pub osc_a_table: EnumParam<TableChoice>,
+
+    /// Whether Osc A plays its factory table, as Osc A Table picks it, or
+    /// the table imported into Osc A from a WAV file
+    /// ([`Self::load_table`]). While none is imported, it plays the factory
+    /// table either way. Factory to begin with, so a new instance, every
+    /// project saved before there was a choice, and every factory preset,
+    /// sounds as it did. Grains from the table read the one it plays.
+    #[param(id = 101, name = "Osc A Table Source", group = "Osc A", default = 0)]
+    pub osc_a_table_source: EnumParam<TableSource>,
 
     /// Where in its table Osc A is: 0 is the first frame, 1 the last.
     #[param(
@@ -135,6 +153,11 @@ pub struct StratumParams {
     /// Which wavetable Osc B plays.
     #[param(id = 150, name = "Osc B Table", group = "Osc B", default = 0)]
     pub osc_b_table: EnumParam<TableChoice>,
+
+    /// Whether Osc B plays its factory table or the table imported into
+    /// Osc B, as Osc A's Table Source does for Osc A.
+    #[param(id = 151, name = "Osc B Table Source", group = "Osc B", default = 0)]
+    pub osc_b_table_source: EnumParam<TableSource>,
 
     /// Where in its table Osc B is: 0 is the first frame, 1 the last.
     #[param(
@@ -422,7 +445,7 @@ pub struct StratumParams {
 
     /// Off to begin with: filter 2 is out of the signal path, so a new
     /// instance, and every project saved before there was a filter 2, plays
-    /// exactly as it did. The faceplate has no control for filter 2 yet.
+    /// exactly as it did. The faceplate's FILTER 2 power LED switches it.
     #[param(id = 380, name = "Filter 2 On", group = "Filter 2", default = false)]
     pub filt2_on: BoolParam,
 
@@ -749,8 +772,8 @@ pub struct StratumParams {
 
     /// Mod slot 1's source (`src/mod_matrix.rs`): None to begin with, so
     /// the slot routes nothing, and a new instance, and every project saved
-    /// before there was a matrix, plays as it did. The faceplate has no
-    /// control for the matrix yet.
+    /// before there was a matrix, plays as it did. The faceplate's MOD
+    /// MATRIX sets it.
     #[param(id = 800, name = "Mod 1 Source", group = "Mod Matrix", default = 0)]
     pub mod1_source: EnumParam<ModSource>,
 
@@ -1002,9 +1025,130 @@ pub struct StratumParams {
     /// changing only the pitch while a note is held. Letting go of the
     /// newest note goes back to the newest note still held. Poly to begin
     /// with, so a new instance, and every project saved before there was a
-    /// choice, plays as it did. The faceplate has no control for it yet.
+    /// choice, plays as it did. The faceplate's MASTER section's POLY, MONO
+    /// and LEGATO keys set it.
     #[param(id = 1010, name = "Voice Mode", group = "Voice", default = 0)]
     pub voice_mode: EnumParam<VoiceMode>,
+
+    /// The reverb's size (`src/reverb.rs`): how far every delay in its plate
+    /// is scaled, from half its length at 0, through the plate as designed
+    /// at 0.5, to twice its length at 1. It glides, so moving it bends the
+    /// tail's pitch a little instead of clicking. The faceplate's REVERB
+    /// SIZE.
+    #[param(
+        id = 960,
+        name = "Reverb Size",
+        group = "Reverb",
+        range = "linear(0, 1)",
+        default = 0.5,
+        smooth = "linear(200)"
+    )]
+    pub reverb_size: FloatParam,
+
+    /// The reverb's decay: how long its tail takes to fall 60 dB at low
+    /// frequencies, whatever the size. The highs die sooner.
+    #[param(
+        id = 961,
+        name = "Reverb Decay",
+        group = "Reverb",
+        range = "log(0.3, 12)",
+        default = 2.0,
+        unit = "s",
+        smooth = "linear(50)"
+    )]
+    pub reverb_decay: FloatParam,
+
+    /// A high shelf on the reverb at 1.5 kHz: −1 takes 12 dB off above it, 0
+    /// is flat and 1 adds 12 dB.
+    #[param(
+        id = 962,
+        name = "Reverb Tone",
+        group = "Reverb",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub reverb_tone: FloatParam,
+
+    /// How much reverb is heard: the dry sound stays at full level up to
+    /// 0.5 while the reverb rises to full, then falls to silence at 1, all
+    /// reverb. 0 to begin with: even switched on, the dry sound then passes
+    /// through to the bit.
+    #[param(
+        id = 963,
+        name = "Reverb Mix",
+        group = "Reverb",
+        range = "linear(0, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub reverb_mix: FloatParam,
+
+    /// The reverb's power switch: the faceplate's REVERB power LED. Off to
+    /// begin with, so the reverb is not run at all and a new instance, and
+    /// every project saved before there was a reverb, plays exactly as it
+    /// did. Switching it fades the reverb in or out over 10 ms; switched on
+    /// again, it starts from silence.
+    #[param(id = 964, name = "Reverb On", group = "Reverb", default = false)]
+    pub reverb_on: BoolParam,
+
+    /// How long until each of the delay's repeats (`src/delay.rs`). It
+    /// glides, and the repeats are read between samples, so moving it bends
+    /// their pitch like a tape echo instead of clicking.
+    #[param(
+        id = 970,
+        name = "Delay Time",
+        group = "Delay",
+        range = "log(10, 1000)",
+        default = 375.0,
+        unit = "ms",
+        smooth = "linear(100)"
+    )]
+    pub delay_time: FloatParam,
+
+    /// How much of each repeat comes round again: 0 is one repeat. It stops
+    /// short of 1, so the repeats always die away.
+    #[param(
+        id = 971,
+        name = "Delay Feedback",
+        group = "Delay",
+        range = "linear(0, 0.95)",
+        default = 0.35,
+        smooth = "linear(10)"
+    )]
+    pub delay_feedback: FloatParam,
+
+    /// A filter on every repeat, inside the feedback, so each is filtered
+    /// again: below 0 a low pass, down to 1 kHz at −1, darkens the repeats;
+    /// above 0 a high pass, up to 1 kHz at 1, thins them; 0 leaves them
+    /// unfiltered.
+    #[param(
+        id = 972,
+        name = "Delay Tone",
+        group = "Delay",
+        range = "linear(-1, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub delay_tone: FloatParam,
+
+    /// How much of the repeats is heard, by the reverb's Mix law. 0 to begin
+    /// with: even switched on, the dry sound then passes through to the bit.
+    #[param(
+        id = 973,
+        name = "Delay Mix",
+        group = "Delay",
+        range = "linear(0, 1)",
+        default = 0.0,
+        smooth = "linear(10)"
+    )]
+    pub delay_mix: FloatParam,
+
+    /// The delay's power switch: the faceplate's DELAY power LED. Off to
+    /// begin with, as the reverb's is. The delay plays before the reverb, so
+    /// the reverb takes in its repeats.
+    #[param(id = 974, name = "Delay On", group = "Delay", default = false)]
+    pub delay_on: BoolParam,
 
     /// The master level.
     #[param(
@@ -1049,6 +1193,31 @@ pub struct StratumParams {
     #[skip]
     restored: [Mutex<Option<u64>>; sample::SLOTS],
 
+    /// The tables imported into Osc A and Osc B, from the loader thread to
+    /// the audio thread (`src/table_import.rs`). Not a parameter: hosts
+    /// never see it. The plugin state keeps the tables in `table_a` and
+    /// `table_b`.
+    #[skip]
+    pub tables: TableBank,
+
+    /// The frames of the table imported into Osc A, as the plugin state
+    /// keeps them, in the text form a sample is kept in
+    /// (`src/saved_sample.rs`), or empty for none. Not a parameter: AURA
+    /// saves it with the project, under this key. [`Self::load_table_bytes`]
+    /// writes it, and [`Self::restore_samples`] reads it back.
+    #[persist = "table_a"]
+    table_a: Mutex<String>,
+
+    /// Osc B's imported table as the plugin state keeps it: as `table_a` is
+    /// Osc A's.
+    #[persist = "table_b"]
+    table_b: Mutex<String>,
+
+    /// For each slot, the key (`saved_sample::key`) of the saved table the
+    /// bank was last brought in line with, so none is built twice.
+    #[skip]
+    restored_tables: [Mutex<Option<u64>>; sample::SLOTS],
+
     /// Whether [`Self::restore_samples_in_background`]'s thread is running.
     #[skip]
     restoring: AtomicBool,
@@ -1084,6 +1253,12 @@ impl StratumParams {
     /// Osc B.
     fn saved_sample(&self, slot: usize) -> &Mutex<String> {
         if slot == 0 { &self.sample_a } else { &self.sample_b }
+    }
+
+    /// Slot `slot`'s imported table as the plugin state keeps it: 0 for
+    /// Osc A, 1 for Osc B.
+    fn saved_table(&self, slot: usize) -> &Mutex<String> {
+        if slot == 0 { &self.table_a } else { &self.table_b }
     }
 
     /// Reads the WAV file at `path` into oscillator slot `slot` (0 for Osc A,
@@ -1130,12 +1305,68 @@ impl StratumParams {
         Ok(loaded)
     }
 
-    /// Brings each slot's sample in line with the plugin state: decodes the
-    /// sample a loaded state saved and swaps it in as a load does, or empties
-    /// a slot the state saved with none. A slot whose saved sample is damaged
-    /// or too long keeps what it had, and the state keeps the text as it
-    /// came. A slot that a state never mentioned, as in one saved before
-    /// samples were kept, keeps what it had too.
+    /// Imports the WAV file at `path` as oscillator slot `slot`'s wavetable
+    /// (0 for Osc A, 1 for Osc B) on a thread of its own, as
+    /// [`Self::load_table_bytes`] does. The returned handle gives what was
+    /// imported, or why nothing was.
+    ///
+    /// # Errors
+    ///
+    /// The system's error if the loader thread could not be started.
+    pub fn load_table(
+        params: &Arc<Self>,
+        slot: usize,
+        path: impl Into<PathBuf>,
+    ) -> io::Result<JoinHandle<Result<Import, ImportError>>> {
+        let params = Arc::clone(params);
+        let path = path.into();
+        std::thread::Builder::new().name("stratum-table-load".into()).spawn(move || -> Result<Import, ImportError> {
+            let bytes = sample::read_file(&path).map_err(|e| match e {
+                LoadError::Io(e) => ImportError::Io(e),
+                LoadError::Wav(e) => ImportError::Wav(e),
+            })?;
+            params.load_table_bytes(slot, &bytes, &path)
+        })
+    }
+
+    /// Makes the WAV file held in `bytes`, which came from `path`, slot
+    /// `slot`'s imported wavetable: split into frames of 2,048 samples, at
+    /// most 256 of them (`src/table_import.rs`). Keeps it in the plugin
+    /// state, so a saved project reloads with it. The slot plays it while its
+    /// Table Source is Imported; a note playing it crossfades to it, as to
+    /// any change of table. Not for the audio thread: it builds the table's
+    /// band-limited copies, which takes a while for a long one.
+    ///
+    /// # Errors
+    ///
+    /// An [`ImportError::Wav`] if `bytes` is not a WAV file this plugin reads,
+    /// or [`ImportError::TooShort`] if it holds less than one frame. The slot
+    /// and the plugin state keep what they had.
+    pub fn load_table_bytes(&self, slot: usize, bytes: &[u8], path: &Path) -> Result<Import, ImportError> {
+        let slot = slot.min(sample::SLOTS - 1);
+        let (frames, mut import) = table_import::frames_of(bytes)?;
+        let name = table_import::file_name(path);
+        let samples = import.samples_in_file;
+        let table = self.tables.build(&frames, name).ok_or(ImportError::TooShort { samples })?;
+        import.id = table.id();
+        let text = saved_sample::encode(&frames, import.sample_rate, path);
+        let key = saved_sample::key(&text);
+        // Held while the bank changes, so the bank and the state change
+        // together.
+        let mut saved = lock(self.saved_table(slot));
+        self.tables.publish(slot, table);
+        *saved = text;
+        *lock(&self.restored_tables[slot]) = key;
+        Ok(import)
+    }
+
+    /// Brings each slot's sample and imported table in line with the plugin
+    /// state: decodes the sample or table a loaded state saved and swaps it
+    /// in as a load does, or empties a slot the state saved with none. A
+    /// slot whose saved sample or table is damaged or too long keeps what it
+    /// had, and the state keeps the text as it came. A slot that a state
+    /// never mentioned, as in one saved before samples or tables were kept,
+    /// keeps what it had too.
     ///
     /// AURA restores the saved samples into `sample_a` and `sample_b` but
     /// tells the plugin nothing after a state loads, so this runs where a
@@ -1162,26 +1393,53 @@ impl StratumParams {
             }
             *restored = key;
         }
+        for slot in 0..sample::SLOTS {
+            let saved = lock(self.saved_table(slot));
+            let key = saved_sample::key(&saved);
+            let mut restored = lock(&self.restored_tables[slot]);
+            if *restored == key {
+                continue;
+            }
+            match saved_sample::decode(&saved) {
+                // A table that is not 1 to 256 whole frames is damaged: left
+                // unread, as below.
+                Ok(Some(found)) => {
+                    if let Some(table) = self.tables.build(&found.samples, found.name) {
+                        self.tables.publish(slot, table);
+                    }
+                }
+                Ok(None) => self.tables.clear(slot),
+                // Left unread, and not tried again until the state changes.
+                Err(_) => {}
+            }
+            *restored = key;
+        }
     }
 
-    /// Whether a slot's saved sample differs from the one its bank was last
-    /// brought in line with. Never waits: a slot whose locks are busy counts
-    /// as unchanged until the next call. Not for the audio thread.
+    /// Whether a slot's saved sample, or saved table, differs from the one
+    /// its bank was last brought in line with. Never waits: a slot whose
+    /// locks are busy counts as unchanged until the next call. Not for the
+    /// audio thread.
     fn samples_changed(&self) -> bool {
-        (0..sample::SLOTS).any(|slot| {
-            let (Ok(saved), Ok(restored)) = (self.saved_sample(slot).try_lock(), self.restored[slot].try_lock()) else {
+        let changed = |saved: &Mutex<String>, restored: &Mutex<Option<u64>>| {
+            let (Ok(saved), Ok(restored)) = (saved.try_lock(), restored.try_lock()) else {
                 return false;
             };
             saved_sample::key(&saved) != *restored
+        };
+        (0..sample::SLOTS).any(|slot| {
+            changed(self.saved_sample(slot), &self.restored[slot])
+                || changed(self.saved_table(slot), &self.restored_tables[slot])
         })
     }
 
     /// Runs [`Self::restore_samples`] on a thread of its own if a state
-    /// loaded since the last restore saved other samples, and none is
-    /// running already. AURA tells the plugin nothing after a state loads,
+    /// loaded since the last restore saved other samples or tables, and none
+    /// is running already. AURA tells the plugin nothing after a state loads,
     /// so the faceplate calls this each frame it draws: a state loaded while
-    /// the plugin is active brings its samples in while the faceplate is
-    /// open. The returned handle is the thread's, if one started.
+    /// the plugin is active brings its samples and tables in while the
+    /// faceplate is open. The returned handle is the thread's, if one
+    /// started.
     pub fn restore_samples_in_background(params: &Arc<Self>) -> Option<JoinHandle<()>> {
         if !params.samples_changed() || params.restoring.swap(true, Ordering::AcqRel) {
             return None;
@@ -1209,14 +1467,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The parameters' stable text keys, by ID, for presets and the AI schema.
 /// AURA has no place for them. Level has none yet.
-pub const PARAM_KEYS: [(u32, &str); 122] = [
+pub const PARAM_KEYS: [(u32, &str); 134] = [
     (100, "osc_a.wavetable"),
+    (101, "osc_a.table_source"),
     (110, "osc_a.wt_pos"),
     (112, "osc_a.warp_mode"),
     (113, "osc_a.warp_amount"),
     (120, "osc_a.level"),
     (130, "osc_a.unison"),
     (150, "osc_b.wavetable"),
+    (151, "osc_b.table_source"),
     (160, "osc_b.wt_pos"),
     (162, "osc_b.warp_mode"),
     (163, "osc_b.warp_amount"),
@@ -1332,6 +1592,16 @@ pub const PARAM_KEYS: [(u32, &str); 122] = [
     (951, "mod16.destination"),
     (952, "mod16.amount"),
     (1010, "voice.mode"),
+    (960, "reverb.size"),
+    (961, "reverb.decay"),
+    (962, "reverb.tone"),
+    (963, "reverb.mix"),
+    (964, "reverb.on"),
+    (970, "delay.time_ms"),
+    (971, "delay.feedback"),
+    (972, "delay.tone"),
+    (973, "delay.mix"),
+    (974, "delay.on"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1371,6 +1641,7 @@ impl PluginLogic for Stratum {
         let sr = sample_rate as f32;
         let mut synth = Synth::new(sr, params.amp_attack.value(), params.amp_release.value());
         synth.start_samples(&params.samples);
+        synth.start_tables(&params.tables);
         synth
     }
 
@@ -1389,6 +1660,7 @@ impl PluginLogic for Stratum {
         let channels = buffer.num_outputs();
         let ends = &mut context.notes_out;
         state.take_samples(&params.samples);
+        state.take_tables(&params.tables);
         // AURA splits the block wherever the host changes it, as for the
         // choices below.
         state.set_voice_mode(params.voice_mode.value());
@@ -1399,6 +1671,8 @@ impl PluginLogic for Stratum {
         // AURA splits the block wherever the host changes it.
         let table_a = params.osc_a_table.value().to_index();
         let table_b = params.osc_b_table.value().to_index();
+        let imported_a = params.osc_a_table_source.value() == TableSource::Imported;
+        let imported_b = params.osc_b_table_source.value() == TableSource::Imported;
         let warp_a = params.osc_a_warp_mode.value().to_index();
         let warp_b = params.osc_b_warp_mode.value().to_index();
         let unison_a = params.osc_a_unison.value_usize();
@@ -1463,6 +1737,22 @@ impl PluginLogic for Stratum {
         let at_block_end = |param: &FloatParam| read_block(param, samples);
         let block_shared =
             (!read_shared).then(|| (lfo_settings(params, &block_lfos, at_block_end), macros(params, at_block_end)));
+        // The effects' power switches, which only change between blocks, and
+        // whether each effect runs in this block: on, or still fading out.
+        // One that does not run reads none of its settings as they move:
+        // they move on a whole block in one step, as an empty mod slot's
+        // amount does.
+        let (delay_on, reverb_on) = (params.delay_on.value(), params.reverb_on.value());
+        let [delay_runs, reverb_runs] = state.effects().begin_block(delay_on, reverb_on);
+        let delay_settings = [&params.delay_time, &params.delay_feedback, &params.delay_tone, &params.delay_mix];
+        let reverb_settings = [&params.reverb_size, &params.reverb_decay, &params.reverb_tone, &params.reverb_mix];
+        for (runs, settings) in [(delay_runs, delay_settings), (reverb_runs, reverb_settings)] {
+            if !runs {
+                for param in settings {
+                    read_block(param, samples);
+                }
+            }
+        }
         // The block's peak, for the MASTER meter. Read from what is output, so
         // the meter never changes the sound.
         let mut peak = 0.0f32;
@@ -1485,6 +1775,7 @@ impl PluginLogic for Stratum {
             let sources = Sources {
                 osc_a: Osc {
                     table: table_a,
+                    imported: imported_a,
                     position: params.osc_a_position.read(),
                     warp: warp_a,
                     warp_amount: params.osc_a_warp_amount.read(),
@@ -1496,6 +1787,7 @@ impl PluginLogic for Stratum {
                 },
                 osc_b: Osc {
                     table: table_b,
+                    imported: imported_b,
                     position: params.osc_b_position.read(),
                     warp: warp_b,
                     warp_amount: params.osc_b_warp_amount.read(),
@@ -1560,7 +1852,28 @@ impl PluginLogic for Stratum {
                     Routes::EMPTY
                 },
             };
-            let [left, right] = state.tick(at, &sources, &shaping, ends);
+            let voices = state.tick(at, &sources, &shaping, ends);
+            // Then the delay and the reverb, if either runs.
+            let [left, right] = if delay_runs || reverb_runs {
+                let delay = delay_runs.then(|| DelaySettings {
+                    on: delay_on,
+                    // The parameter is in milliseconds, the delay in seconds.
+                    time: params.delay_time.read() / 1000.0,
+                    feedback: params.delay_feedback.read(),
+                    tone: params.delay_tone.read(),
+                    mix: params.delay_mix.read(),
+                });
+                let reverb = reverb_runs.then(|| ReverbSettings {
+                    on: reverb_on,
+                    size: params.reverb_size.read(),
+                    decay: params.reverb_decay.read(),
+                    tone: params.reverb_tone.read(),
+                    mix: params.reverb_mix.read(),
+                });
+                state.effects().process(voices, delay.as_ref(), reverb.as_ref())
+            } else {
+                voices
+            };
             let level = params.level.read();
             let (left, right) = (left * level, right * level);
             peak = peak.max(left.abs()).max(right.abs());
@@ -1578,7 +1891,7 @@ impl PluginLogic for Stratum {
     }
 
     fn tail_length(state: &Self::DspState) -> u32 {
-        state.release_samples()
+        state.tail_samples()
     }
 
     /// The starter set in `src/presets.rs`, which CLAP hosts list.
@@ -1959,12 +2272,14 @@ mod tests {
         let infos = params.param_infos();
         let kept = [
             (100, "Osc A Table", 0.0, 15.0, 0.0, ParamUnit::None),
+            (101, "Osc A Table Source", 0.0, 1.0, 0.0, ParamUnit::None),
             (110, "Osc A Position", 0.0, 1.0, 0.0, ParamUnit::None),
             (112, "Osc A Warp Mode", 0.0, 6.0, 0.0, ParamUnit::None),
             (113, "Osc A Warp Amount", 0.0, 1.0, 0.0, ParamUnit::None),
             (120, "Osc A Level", 0.0, 1.0, 0.8, ParamUnit::None),
             (130, "Osc A Unison", 1.0, 8.0, 1.0, ParamUnit::None),
             (150, "Osc B Table", 0.0, 15.0, 0.0, ParamUnit::None),
+            (151, "Osc B Table Source", 0.0, 1.0, 0.0, ParamUnit::None),
             (160, "Osc B Position", 0.0, 1.0, 0.0, ParamUnit::None),
             (162, "Osc B Warp Mode", 0.0, 6.0, 0.0, ParamUnit::None),
             (163, "Osc B Warp Amount", 0.0, 1.0, 0.0, ParamUnit::None),
@@ -2082,6 +2397,16 @@ mod tests {
             (951, "Mod 16 Destination", 0.0, 46.0, 0.0, ParamUnit::None),
             (952, "Mod 16 Amount", -1.0, 1.0, 0.0, ParamUnit::None),
             (1010, "Voice Mode", 0.0, 2.0, 0.0, ParamUnit::None),
+            (960, "Reverb Size", 0.0, 1.0, 0.5, ParamUnit::None),
+            (961, "Reverb Decay", 0.3, 12.0, 2.0, ParamUnit::Seconds),
+            (962, "Reverb Tone", -1.0, 1.0, 0.0, ParamUnit::None),
+            (963, "Reverb Mix", 0.0, 1.0, 0.0, ParamUnit::None),
+            (964, "Reverb On", 0.0, 1.0, 0.0, ParamUnit::None),
+            (970, "Delay Time", 10.0, 1_000.0, 375.0, ParamUnit::Milliseconds),
+            (971, "Delay Feedback", 0.0, 0.95, 0.35, ParamUnit::None),
+            (972, "Delay Tone", -1.0, 1.0, 0.0, ParamUnit::None),
+            (973, "Delay Mix", 0.0, 1.0, 0.0, ParamUnit::None),
+            (974, "Delay On", 0.0, 1.0, 0.0, ParamUnit::None),
             (1000, "Level", 0.0, 1.0, 0.8, ParamUnit::None),
         ];
         for (id, name, min, max, default, unit) in kept {
@@ -2124,6 +2449,18 @@ mod tests {
         // Osc A's table, then Osc B's.
         for id in [100, 150] {
             for (value, name) in (0..16u8).map(f64::from).zip(kept) {
+                assert_eq!(params.format_value(id, value).as_deref(), Some(name), "param {id}");
+                assert_eq!(params.parse_value(id, name), Some(value), "param {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_table_sources_keep_their_names_and_order() {
+        let params = StratumParams::default();
+        // Osc A's, then Osc B's.
+        for id in [101, 151] {
+            for (value, name) in [(0.0, "Factory"), (1.0, "Imported")] {
                 assert_eq!(params.format_value(id, value).as_deref(), Some(name), "param {id}");
                 assert_eq!(params.parse_value(id, name), Some(value), "param {id}");
             }
@@ -2238,12 +2575,14 @@ mod tests {
             PARAM_KEYS,
             [
                 (100, "osc_a.wavetable"),
+                (101, "osc_a.table_source"),
                 (110, "osc_a.wt_pos"),
                 (112, "osc_a.warp_mode"),
                 (113, "osc_a.warp_amount"),
                 (120, "osc_a.level"),
                 (130, "osc_a.unison"),
                 (150, "osc_b.wavetable"),
+                (151, "osc_b.table_source"),
                 (160, "osc_b.wt_pos"),
                 (162, "osc_b.warp_mode"),
                 (163, "osc_b.warp_amount"),
@@ -2359,6 +2698,16 @@ mod tests {
                 (951, "mod16.destination"),
                 (952, "mod16.amount"),
                 (1010, "voice.mode"),
+                (960, "reverb.size"),
+                (961, "reverb.decay"),
+                (962, "reverb.tone"),
+                (963, "reverb.mix"),
+                (964, "reverb.on"),
+                (970, "delay.time_ms"),
+                (971, "delay.feedback"),
+                (972, "delay.tone"),
+                (973, "delay.mix"),
+                (974, "delay.on"),
             ]
         );
         let ids = StratumParams::default().collect_values().0;
@@ -2380,12 +2729,14 @@ mod tests {
     fn changed_parameters_survive_a_save_and_load() {
         let changed = [
             (100, 9.0),
+            (101, 1.0),
             (110, 0.4),
             (112, 3.0),
             (113, 0.35),
             (120, 0.6),
             (130, 5.0),
             (150, 12.0),
+            (151, 1.0),
             (160, 0.7),
             (162, 5.0),
             (163, 0.9),
@@ -2501,6 +2852,16 @@ mod tests {
             (951, 46.0),
             (952, -0.875),
             (1010, 2.0),
+            (960, 0.8),
+            (961, 5.5),
+            (962, -0.4),
+            (963, 0.6),
+            (964, 1.0),
+            (970, 250.0),
+            (971, 0.7),
+            (972, 0.3),
+            (973, 0.45),
+            (974, 1.0),
             (1000, 0.3),
         ];
         let saved = StratumParams::default();
@@ -3788,10 +4149,11 @@ mod tests {
     }
 
     /// Both slots start at one unison copy, which plays the same on both
-    /// sides, to the bit: every factory preset, and every source playing with
-    /// both oscillators warped (Osc A by FM from Osc B) or both slots
-    /// granular. With the tests above, which pin the sound, this keeps every
-    /// sound from before the unison as it was, now on both sides.
+    /// sides, to the bit: every factory preset at one copy in each slot, and
+    /// every source playing with both oscillators warped (Osc A by FM from
+    /// Osc B) or both slots granular. With the tests above, which pin the
+    /// sound, this keeps every sound from before the unison as it was, now
+    /// on both sides.
     #[test]
     fn one_unison_copy_plays_the_same_on_both_sides() {
         let fresh = StratumParams::default();
@@ -3812,7 +4174,9 @@ mod tests {
         for preset in crate::presets::factory_presets() {
             let params = StratumParams::default();
             assert!(aura::apply_factory_preset(&params, preset), "{}", preset.key);
-            patches.push((preset.key, params));
+            if params.osc_a_unison.value() == 1 && params.osc_b_unison.value() == 1 {
+                patches.push((preset.key, params));
+            }
         }
         for (what, params) in patches {
             let played = render(&params, SR, 512, &notes, &[], 16_000);
@@ -4706,6 +5070,340 @@ mod tests {
         assert!(matches!(load(dir.join("missing.wav")), Err(LoadError::Io(_))));
         assert!(matches!(params.load_sample_bytes(1, b"not a wav", "bad.wav".into()), Err(LoadError::Wav(_))));
         assert_eq!(*lock(&params.sample_b), kept);
+        std::fs::remove_dir_all(&dir).expect("cleaned up");
+    }
+
+    // ── Imported tables ────────────────────────────────────────────
+
+    /// [`full_level`], with `slot` (0 for Osc A, 1 for Osc B) alone at full
+    /// level, set to play a table imported into it from a WAV file of one
+    /// frame for each of `harmonics`, each a full-scale sine at that
+    /// harmonic of the frame.
+    fn imported_into(slot: usize, harmonics: &[usize]) -> StratumParams {
+        let params = full_level();
+        if slot == 1 {
+            params.osc_a_level.set_value(0.0);
+            params.osc_b_level.set_value(1.0);
+        }
+        let file = table_import::make::harmonics_wav(harmonics, 1.0);
+        params.load_table_bytes(slot, &file, Path::new("/tables/test.wav")).expect("a table");
+        [&params.osc_a_table_source, &params.osc_b_table_source][slot].set_value(TableSource::Imported);
+        params
+    }
+
+    /// [`imported_into`] Osc A.
+    fn imported(harmonics: &[usize]) -> StratumParams {
+        imported_into(0, harmonics)
+    }
+
+    /// A slot set to its imported table plays it: a one-frame table of the
+    /// third harmonic sounds an octave and a fifth above the note, at the
+    /// source's full level, with nothing at the note's own pitch.
+    #[test]
+    fn an_imported_table_plays_where_its_slot_is_set_to() {
+        for slot in 0..2 {
+            let played = render(&imported_into(slot, &[3]), SR, 512, &chord([57]), &[], 24_000);
+            assert_finite(&played.out, &format!("slot {slot}"));
+            let steady = &played.out[0][9_600..];
+            let level = tone_level(steady, 3.0 * hz(57), SR);
+            assert!(is_full_source(level), "slot {slot}: level {level} at the third harmonic");
+            let fundamental = tone_level(steady, hz(57), SR);
+            assert!(fundamental < 0.01 * FULL_SOURCE, "slot {slot}: level {fundamental} at the note's pitch");
+        }
+    }
+
+    /// A table imported into a slot set to its factory table changes
+    /// nothing, and a slot set to its imported table while none is imported
+    /// plays its factory table: both exactly as before there were imports.
+    #[test]
+    fn without_an_imported_table_playing_every_sound_is_unchanged() {
+        let notes = chord([45, 64]);
+        let plain = playing(TableChoice::VowelWalk, 0.4);
+        let played = render(&plain, SR, 512, &notes, &[], 9_600);
+        assert!(peak(&played.out) > 0.0);
+        let unused = playing(TableChoice::VowelWalk, 0.4);
+        let file = table_import::make::harmonics_wav(&[3, 5], 1.0);
+        unused.load_table_bytes(0, &file, Path::new("unused.wav")).expect("a table");
+        let none_imported = playing(TableChoice::VowelWalk, 0.4);
+        none_imported.osc_a_table_source.set_value(TableSource::Imported);
+        none_imported.osc_b_table_source.set_value(TableSource::Imported);
+        for (what, params) in [("imported, unused", &unused), ("none imported", &none_imported)] {
+            assert!(render(params, SR, 512, &notes, &[], 9_600).out == played.out, "{what}");
+        }
+    }
+
+    /// Position moves through an imported table's frames as through a
+    /// factory table's: from the first frame, here the note's pitch, to the
+    /// last, its second harmonic.
+    #[test]
+    fn position_moves_through_the_imported_frames() {
+        for (position, harmonic) in [(0.0, 1.0), (1.0, 2.0)] {
+            let params = imported(&[1, 2]);
+            params.osc_a_position.set_value(position);
+            let played = render(&params, SR, 512, &chord([57]), &[], 24_000);
+            let level = tone_level(&played.out[0][9_600..], harmonic * hz(57), SR);
+            assert!(is_full_source(level), "position {position}: level {level}");
+        }
+    }
+
+    /// Frozen grains from Osc A's table read its imported table while it
+    /// plays one, as they read a factory table.
+    #[test]
+    fn grains_from_the_table_read_the_imported_one() {
+        let params = grains_alone(SLOTS[0], TableChoice::SineToSquare, 0.0);
+        let file = table_import::make::harmonics_wav(&[3], 1.0);
+        params.load_table_bytes(0, &file, Path::new("third.wav")).expect("a table");
+        params.osc_a_table_source.set_value(TableSource::Imported);
+        let played = render(&params, SR, 512, &chord([57]), &[], 14_400);
+        assert_finite(&played.out, "grains");
+        let steady = &played.out[0][4_800..];
+        let third = tone_level(steady, 3.0 * hz(57), SR) / FULL_SOURCE;
+        let fundamental = tone_level(steady, hz(57), SR) / FULL_SOURCE;
+        assert!((third - 1.0).abs() < 0.02 && fundamental < 0.02, "third {third}, fundamental {fundamental}");
+    }
+
+    /// Spectral makes its cycles from the imported table's spectra: at no
+    /// stretch, the table's own cycle.
+    #[test]
+    fn spectral_reads_the_imported_table() {
+        let params = imported(&[3]);
+        params.osc_a_warp_mode.set_value(WarpMode::Spectral);
+        let played = render(&params, SR, 512, &chord([57]), &[], 24_000);
+        let level = tone_level(&played.out[0][9_600..], 3.0 * hz(57), SR);
+        assert!(is_full_source(level), "level {level} at the third harmonic");
+    }
+
+    /// Importing tables under a held note never clicks: each new table fades
+    /// in as a change of table does. Imports one after another, some faster
+    /// than a crossfade takes, never step further than half as much again
+    /// as either table held still, and the note plays on through them.
+    #[test]
+    fn importing_a_table_while_a_note_plays_does_not_click() {
+        let files = [&[3][..], &[1, 5][..]].map(|harmonics| table_import::make::harmonics_wav(harmonics, 1.0));
+        let held = |file: &[u8]| {
+            let params = full_level();
+            params.load_table_bytes(0, file, Path::new("held.wav")).expect("a table");
+            params.osc_a_table_source.set_value(TableSource::Imported);
+            params
+        };
+        let still =
+            files.each_ref().map(|file| max_step(&render(&held(file), SR, 512, &chord([45]), &[], 9_600).out[0]));
+        let limit = 1.5 * still[0].max(still[1]);
+        for (block, every) in [(1_009, 3_000), (64, 3_000), (64, 300)] {
+            let params = held(&files[0]);
+            let (mut imports, mut next) = (0, every);
+            let played = render_changing(&params, SR, block, &chord([45]), &[], 48_000, |start| {
+                if start >= next {
+                    imports += 1;
+                    next += every;
+                    params.load_table_bytes(0, &files[imports % 2], Path::new("next.wav")).expect("a table");
+                }
+            });
+            let what = format!("blocks of {block}, an import every {every} samples");
+            assert!(imports > 10, "{what}: only {imports} imports");
+            assert_finite(&played.out, &what);
+            let step = max_step(&played.out[0]);
+            assert!(step < limit, "{what}: stepped by {step}, limit {limit}");
+            let late = peak(&[played.out[0][24_000..].to_vec()]);
+            assert!(late > 0.5 * FULL_SOURCE, "{what}: peak {late} late on");
+        }
+    }
+
+    /// The audio thread takes a newly imported table at its next block, and
+    /// hands the one before back once it has faded out. It never frees a
+    /// table: the one handed back lives on until the next import frees it,
+    /// on the importing thread.
+    #[test]
+    fn a_replaced_table_is_freed_off_the_audio_thread() {
+        let params = imported(&[3]);
+        params.set_sample_rate(SR);
+        params.snap_smoothers();
+        let first = Arc::downgrade(&params.tables.current(0).expect("a table"));
+        let mut state = Stratum::init(&params, SR);
+        Stratum::reset(&mut state, &params, &AudioConfig::new(SR, 512).with_channels(0, 2));
+        let mut on = NoteBuffer::new();
+        on.push(NoteEvent::on(0, 1, 57, 1.0));
+        let play = |state: &mut Synth, notes: &NoteBuffer, blocks: usize| {
+            for _ in 0..blocks {
+                let (out, _) = process_block(state, &params, SR, notes, &UmpBuffer::new(), 512);
+                assert_finite(&out, "a block");
+                assert!(peak(&out) > 0.0, "a silent block");
+            }
+        };
+        play(&mut state, &on, 1);
+        let next = |harmonic: usize| table_import::make::harmonics_wav(&[harmonic], 1.0);
+        params.load_table_bytes(0, &next(1), Path::new("second.wav")).expect("a table");
+        assert!(first.upgrade().is_some(), "the first table went while it played");
+        // Ten blocks: over five times a crossfade's length.
+        play(&mut state, &NoteBuffer::new(), 10);
+        assert!(first.upgrade().is_some(), "the audio thread freed the first table");
+        params.load_table_bytes(0, &next(2), Path::new("third.wav")).expect("a table");
+        assert!(first.upgrade().is_none(), "the next import did not free the first table");
+        play(&mut state, &NoteBuffer::new(), 2);
+    }
+
+    // ── Imported tables in the plugin state ────────────────────────
+
+    /// A saved project reloads with the tables imported into its slots,
+    /// exactly, and plays them as it did: the state, then activation, as a
+    /// host loads it.
+    #[test]
+    fn a_saved_project_reloads_with_its_imported_tables() {
+        let saved = imported(&[3]);
+        let frames = table_import::make::harmonic_frames(&[2, 4], 0.5);
+        let two_frames = wav(Store::I24, 44_100, &mono(&frames));
+        saved.load_table_bytes(1, &two_frames, Path::new("/tables/two frames.wav")).expect("a table");
+        let state = encode_state(&saved);
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &state));
+        assert_eq!(loaded.osc_a_table_source.value(), TableSource::Imported);
+        assert!(loaded.tables.current(0).is_none(), "restored before activation");
+        let _engine = Stratum::init(&loaded, SR);
+        for slot in 0..2 {
+            let was = saved.tables.current(slot).expect("a table");
+            let is = loaded.tables.current(slot).unwrap_or_else(|| panic!("slot {slot}: no table"));
+            assert!(is.table().is_some() && is.table() == was.table(), "slot {slot}");
+            assert_eq!(*lock(loaded.saved_table(slot)), *lock(saved.saved_table(slot)), "slot {slot}");
+        }
+        assert_eq!(loaded.tables.current(1).expect("a table").name(), "two frames.wav");
+        let played = render(&loaded, SR, 512, &chord([57]), &[], 24_000);
+        let level = tone_level(&played.out[0][9_600..], 3.0 * hz(57), SR);
+        assert!(is_full_source(level), "level {level} at the third harmonic");
+    }
+
+    /// Projects saved before tables could be imported load with both slots
+    /// on their factory tables, and none imported.
+    #[test]
+    fn a_project_saved_before_imports_loads_on_the_factory_tables() {
+        // Osc A on Comb Saw, at a level of 0.6, in AURA's oldest format.
+        let mut oldest = 2u32.to_le_bytes().to_vec();
+        for (id, value) in [(100u32, 10.0f64), (120, 0.6)] {
+            oldest.extend(id.to_le_bytes());
+            oldest.extend(value.to_le_bytes());
+        }
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &oldest));
+        assert_eq!(loaded.osc_a_table.value(), TableChoice::CombSaw);
+        let sources = [loaded.osc_a_table_source.value(), loaded.osc_b_table_source.value()];
+        assert_eq!(sources, [TableSource::Factory; 2]);
+        let _engine = Stratum::init(&loaded, SR);
+        assert!(loaded.tables.current(0).is_none() && loaded.tables.current(1).is_none());
+        assert!(lock(&loaded.table_a).is_empty() && lock(&loaded.table_b).is_empty());
+    }
+
+    /// A state whose saved table is damaged, or holds a part frame, still
+    /// loads, and the slot plays its factory table, exactly.
+    #[test]
+    fn a_damaged_saved_table_leaves_the_factory_table_playing() {
+        let good = imported(&[3]);
+        let text = lock(&good.table_a).clone();
+        let (header, data) = text.rsplit_once('\n').expect("a header");
+        let damaged = [
+            text[..text.len() / 2].to_owned(),
+            format!("{header}\n{}", data.replacen('A', "B", 1)),
+            "nonsense".to_owned(),
+            saved_sample::encode(&[0.5; 100], 48_000, Path::new("part.wav")),
+        ];
+        let factory = render(&full_level(), SR, 512, &chord([57]), &[], 4_800);
+        for (i, text) in damaged.into_iter().enumerate() {
+            let saved = full_level();
+            saved.osc_a_table_source.set_value(TableSource::Imported);
+            *lock(&saved.table_a) = text;
+            let loaded = StratumParams::default();
+            assert!(decode_state(&loaded, &encode_state(&saved)), "state {i}");
+            let played = render(&loaded, SR, 512, &chord([57]), &[], 4_800);
+            assert!(loaded.tables.current(0).is_none(), "state {i}: a table");
+            assert!(played.out == factory.out, "state {i}: not the factory table");
+        }
+    }
+
+    /// A state with no table imported into a slot, loaded while the slot
+    /// plays one, as a preset file is, takes it away: the slot fades to its
+    /// factory table, without a click, and the state keeps no table.
+    #[test]
+    fn a_state_without_a_table_takes_the_slots_away() {
+        let without = full_level();
+        without.osc_a_table_source.set_value(TableSource::Imported);
+        let steady = |params: &StratumParams| max_step(&render(params, SR, 512, &chord([57]), &[], 9_600).out[0]);
+        let limit = 1.5 * steady(&imported(&[3])).max(steady(&without));
+        let params = imported(&[3]);
+        let played = render_changing(&params, SR, 512, &chord([57]), &[], 30_720, |start| {
+            if start == 10_240 {
+                assert!(decode_state(&params, &encode_state(&without)));
+                assert!(params.samples_changed(), "the loaded state's table went unseen");
+                params.restore_samples();
+                assert!(!params.samples_changed(), "still a change after the restore");
+                assert!(params.tables.current(0).is_none(), "still a table");
+            }
+        });
+        let out = &played.out[0];
+        assert_finite(&played.out, "a state loaded");
+        let before = tone_level(&out[4_800..10_240], 3.0 * hz(57), SR);
+        assert!(is_full_source(before), "level {before} at the third harmonic before");
+        let after = &out[20_480..];
+        let level = tone_level(after, hz(57), SR);
+        assert!(is_full_source(level), "level {level} at the note's pitch after");
+        let old = tone_level(after, 3.0 * hz(57), SR);
+        assert!(old < 0.01 * FULL_SOURCE, "level {old} at the third harmonic after");
+        let step = max_step(out);
+        assert!(step < limit, "stepped by {step}, limit {limit}");
+        assert!(lock(&params.table_a).is_empty(), "the state keeps a table");
+    }
+
+    /// Both slots holding the longest table a slot keeps, 256 frames: the
+    /// state, under 6 MB, saves and loads through AURA, and each table comes
+    /// back whole.
+    #[test]
+    fn the_longest_tables_save_and_load() {
+        use crate::table_import::MAX_TABLE_SAMPLES;
+        use crate::wav::make::{chunk, format, riff};
+        #[allow(clippy::cast_possible_truncation)]
+        let data: Vec<u8> = (0..MAX_TABLE_SAMPLES + 100).flat_map(|i| ((i * 7_919) as u16).to_le_bytes()).collect();
+        let long = riff(&[format(Store::I16, 1, 48_000, false), chunk(b"data", &data)]);
+        let saved = StratumParams::default();
+        for slot in 0..2 {
+            let import = saved.load_table_bytes(slot, &long, Path::new("long.wav")).expect("a table");
+            assert_eq!((import.frames, import.samples_in_file), (256, MAX_TABLE_SAMPLES + 100));
+        }
+        let state = encode_state(&saved);
+        assert!((5_500_000..6_000_000).contains(&state.len()), "{} bytes", state.len());
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &state));
+        loaded.restore_samples();
+        for slot in 0..2 {
+            let (was, is) = (saved.tables.current(slot), loaded.tables.current(slot));
+            let (was, is) = (was.expect("a table"), is.expect("a restored table"));
+            assert!(is.table().is_some() && is.table() == was.table(), "slot {slot}");
+        }
+    }
+
+    /// A table file imports on a thread of its own into the plugin state
+    /// too. A file that cannot be read, is not a WAV file, or holds less
+    /// than one frame changes nothing.
+    #[test]
+    fn a_table_file_imports_into_the_state() {
+        let dir = std::env::temp_dir().join(format!("stratum-table-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        let path = dir.join("table.wav");
+        std::fs::write(&path, table_import::make::harmonics_wav(&[1, 2, 3], 0.5)).expect("a written file");
+        let params = Arc::new(StratumParams::default());
+        let import = |path: PathBuf| {
+            StratumParams::load_table(&params, 1, path).expect("a thread").join().expect("the import finished")
+        };
+        let done = import(path.clone()).expect("a table");
+        assert_eq!((done.frames, done.samples_in_file, done.sample_rate, done.channels), (3, 3 * 2_048, 48_000, 1));
+        let current = params.tables.current(1).expect("a table");
+        assert_eq!((current.id(), current.name()), (done.id, "table.wav"));
+        assert!(lock(&params.table_a).is_empty());
+        let kept = lock(&params.table_b).clone();
+        assert!(kept.starts_with("stratum-sample 1\n48000\n6144\n"), "{}", &kept[..40]);
+        assert!(matches!(import(dir.join("missing.wav")), Err(ImportError::Io(_))));
+        assert!(matches!(params.load_table_bytes(1, b"not a wav", Path::new("bad.wav")), Err(ImportError::Wav(_))));
+        let short = wav(Store::I16, 48_000, &mono(&[0.5; 100]));
+        let too_short = params.load_table_bytes(1, &short, Path::new("short.wav"));
+        assert!(matches!(too_short, Err(ImportError::TooShort { samples: 100 })), "{too_short:?}");
+        assert_eq!(*lock(&params.table_b), kept);
+        assert_eq!(params.tables.current(1).map(|table| table.id()), Some(done.id));
         std::fs::remove_dir_all(&dir).expect("cleaned up");
     }
 
@@ -6016,12 +6714,365 @@ mod tests {
         assert!(same_to_the_bit(&plain, &routed(true)), "LFO 1 and Macro 1 routed as they move play differently");
     }
 
+    /// The grain clouds play whole patches as they did before their pools
+    /// were laid out field by field, to the bit: both slots granular, one
+    /// from its table and the other from a loaded sample, and the other way
+    /// round; with every window, long and short grains, sparse and dense,
+    /// sprayed, sprayed across the frames, transposed, scattered and frozen;
+    /// in unison, in each voice mode; and with the windows, freeze, sizes,
+    /// pitch, a slot's source and mode, a table and unison changing as they
+    /// play.
+    #[test]
+    fn grains_play_whole_patches_to_the_bit_as_before() {
+        let mut white = Noise::seeded(9);
+        let noise: Vec<f32> = (0..9_000).map(|_| white.sample()).collect();
+        let noise = wav(Store::F32, 44_100, &mono(&noise));
+        let notes = [
+            NoteEvent::on(0, 1, 45, 1.0),
+            NoteEvent::on(300, 2, 64, 0.7),
+            NoteEvent::off(5_000, 1, 45, 0.0),
+            NoteEvent::on(6_000, 3, 52, 0.9),
+            NoteEvent::off(9_000, 2, 64, 0.0),
+        ];
+        // Window, size, density, position, spray, frame spray, pitch,
+        // scatter and freeze.
+        let looks = [
+            [0.0, 500.0, 200.0, 0.5, 0.5, 0.5, 0.0, 50.0, 0.0],
+            [1.0, 40.0, 120.0, 0.2, 1.0, 0.0, 12.0, 0.0, 0.0],
+            [2.0, 150.0, 30.0, 0.9, 0.0, 1.0, -7.0, 600.0, 1.0],
+            [3.0, 5.0, 200.0, 0.0, 0.3, 0.7, 24.0, 1_200.0, 0.0],
+        ];
+        let ids = [280, 210, 220, 230, 240, 250, 260, 270, 290];
+        let modes = [VoiceMode::Poly, VoiceMode::Mono, VoiceMode::Legato, VoiceMode::Poly];
+        let tables = [TableChoice::VowelWalk, TableChoice::NarrowingPulse];
+        for n in 0..looks.len() {
+            for a_from_sample in [false, true] {
+                let params = every_source(tables[n % 2], 0.5);
+                for slot in 0..2 {
+                    params.samples.load_bytes(slot, &noise, "noise.wav".into()).expect("a sample");
+                }
+                for (k, (_, _, offset)) in SLOTS.into_iter().enumerate() {
+                    for (id, value) in ids.into_iter().zip(looks[(n + k) % looks.len()]) {
+                        params.set_plain(id + offset, value);
+                    }
+                    params.set_plain(200 + offset, 1.0);
+                    let from_sample = a_from_sample == (k == 0);
+                    params.set_plain(201 + offset, if from_sample { 1.0 } else { 0.0 });
+                }
+                params.osc_a_unison.set_value([1, 4, 8, 2][n]);
+                params.osc_b_unison.set_value([3, 1, 6, 8][n]);
+                params.voice_mode.set_value(modes[n]);
+                let what = format!("look {n}, {:?}, Osc A from a sample: {a_from_sample}", modes[n]);
+                let now = render(&params, SR, 512, &notes, &[], 10_000);
+                let before = crate::granular::play_as_before(|| render(&params, SR, 512, &notes, &[], 10_000));
+                assert!(peak(&now.out) > 0.0, "{what} is silent");
+                assert!(same_to_the_bit(&now, &before), "{what}: the grains play differently");
+            }
+        }
+
+        let changing = || {
+            let params = every_source(TableChoice::VowelWalk, 0.5);
+            params.samples.load_bytes(1, &noise, "noise.wav".into()).expect("a sample");
+            let settings = [(200, 1.0), (210, 300.0), (220, 150.0), (240, 0.4), (250, 0.6), (270, 80.0)];
+            for (id, value) in settings {
+                for (_, _, offset) in SLOTS {
+                    params.set_plain(id + offset, value);
+                }
+            }
+            params.voice_mode.set_value(VoiceMode::Legato);
+            render_changing(&params, SR, 333, &notes, &[], 12_000, |at| {
+                for (k, (_, _, offset)) in SLOTS.into_iter().enumerate() {
+                    params.set_plain(280 + offset, [0.0, 1.0, 2.0, 3.0][(at / 1_000 + k) % 4]);
+                }
+                params.set_plain(290, if (at / 1_500) % 2 == 1 { 1.0 } else { 0.0 });
+                params.set_plain(210, [500.0, 60.0, 5.0][(at / 1_700) % 3]);
+                params.set_plain(265, [0.0, 7.0, -12.0][(at / 1_900) % 3]);
+                params.set_plain(206, if (at / 2_000) % 2 == 1 { 1.0 } else { 0.0 });
+                params.set_plain(200, if (at / 2_500) % 3 == 2 { 0.0 } else { 1.0 });
+                let table = if (at / 3_000) % 2 == 1 { TableChoice::NarrowingPulse } else { TableChoice::VowelWalk };
+                params.osc_a_table.set_value(table);
+                params.osc_b_unison.set_value(if (at / 3_500) % 2 == 1 { 5 } else { 1 });
+            })
+        };
+        let now = changing();
+        assert!(peak(&now.out) > 0.0);
+        let before = crate::granular::play_as_before(changing);
+        assert!(same_to_the_bit(&now, &before), "changing as they play, the grains play differently");
+    }
+
+    // ── Effects ────────────────────────────────────────────────────
+
+    /// Every source through filter 1, for the effects to play on.
+    fn effects_patch() -> StratumParams {
+        let params = every_source(TableChoice::VowelWalk, 0.4);
+        params.filt1_cutoff.set_value(3_000.0);
+        params.filt1_resonance.set_value(0.3);
+        params
+    }
+
+    /// Notes coming and going, for the effects to play on.
+    fn effects_notes() -> [NoteEvent; 3] {
+        [NoteEvent::on(1_024, 1, 45, 1.0), NoteEvent::on(3_000, 2, 76, 0.8), NoteEvent::off(9_000, 1, 45, 0.0)]
+    }
+
+    /// [`effects_patch`] with both effects set well away from their
+    /// defaults, but off.
+    fn effects_set_but_off() -> StratumParams {
+        let params = effects_patch();
+        params.reverb_size.set_value(0.9);
+        params.reverb_decay.set_value(8.0);
+        params.reverb_tone.set_value(-0.6);
+        params.reverb_mix.set_value(0.7);
+        params.delay_time.set_value(120.0);
+        params.delay_feedback.set_value(0.8);
+        params.delay_tone.set_value(0.5);
+        params.delay_mix.set_value(0.6);
+        params
+    }
+
+    /// Both effects start off, with Mix at 0. Off, whatever they are set
+    /// to, they change nothing; on at Mix 0, they run and the voices still
+    /// come through to the bit; switched on and off again before the notes,
+    /// they change nothing. With the tests above, which pin the sound, every
+    /// earlier sound stays as it was.
+    #[test]
+    fn the_effects_start_off_and_off_or_at_mix_0_change_nothing() {
+        let fresh = StratumParams::default();
+        assert!(!fresh.reverb_on.value() && !fresh.delay_on.value());
+        assert_eq!((fresh.reverb_mix.value(), fresh.delay_mix.value()), (0.0, 0.0));
+        let notes = effects_notes();
+        let plain = render(&effects_patch(), SR, 512, &notes, &[], 16_000);
+        assert!(peak(&plain.out) > 0.0);
+
+        let off = effects_set_but_off();
+        assert!(same_to_the_bit(&render(&off, SR, 512, &notes, &[], 16_000), &plain), "set, but off");
+
+        let at_mix_0 = effects_set_but_off();
+        at_mix_0.reverb_on.set_value(true);
+        at_mix_0.delay_on.set_value(true);
+        at_mix_0.reverb_mix.set_value(0.0);
+        at_mix_0.delay_mix.set_value(0.0);
+        assert!(same_to_the_bit(&render(&at_mix_0, SR, 512, &notes, &[], 16_000), &plain), "on, at Mix 0");
+
+        let switched = effects_set_but_off();
+        switched.reverb_on.set_value(true);
+        switched.delay_on.set_value(true);
+        let played = render_changing(&switched, SR, 512, &notes, &[], 16_000, |at| {
+            if at == 512 {
+                switched.reverb_on.set_value(false);
+                switched.delay_on.set_value(false);
+            }
+        });
+        assert!(played.out == plain.out, "on, then off before the notes");
+        assert!(played.ends == plain.ends, "the ends moved");
+    }
+
+    /// A project saved before the effects holds none of their parameters.
+    /// It loads with both off and at their defaults, and plays as its own
+    /// settings do.
+    #[test]
+    fn a_project_saved_before_the_effects_loads_with_them_off() {
+        let saved: [(u32, f64); 5] = [(100, 9.0), (110, 0.4), (170, 0.5), (300, 1_234.0), (1000, 0.3)];
+        // AURA's oldest state format: how many, then each ID and value.
+        let mut state = 5u32.to_le_bytes().to_vec();
+        for (id, value) in saved {
+            state.extend(id.to_le_bytes());
+            state.extend(value.to_le_bytes());
+        }
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &state));
+        let defaults = [(960, 0.5), (961, 2.0), (962, 0.0), (963, 0.0), (964, 0.0)]
+            .into_iter()
+            .chain([(970, 375.0), (971, 0.35), (972, 0.0), (973, 0.0), (974, 0.0)]);
+        for (id, default) in defaults {
+            assert_eq!(loaded.get_plain(id), Some(default), "param {id}");
+        }
+        assert!(!loaded.reverb_on.value() && !loaded.delay_on.value());
+
+        let by_hand = StratumParams::default();
+        for (id, value) in saved {
+            by_hand.set_plain(id, value);
+        }
+        let notes = [NoteEvent::on(0, 1, 57, 1.0), NoteEvent::off(9_000, 1, 57, 0.0)];
+        let played = render(&loaded, SR, 512, &notes, &[], 16_000);
+        assert!(peak(&played.out) > 0.0);
+        assert!(same_to_the_bit(&render(&by_hand, SR, 512, &notes, &[], 16_000), &played));
+    }
+
+    /// The delay at Mix 1 (all repeats) and Tone 0 plays the voices again,
+    /// Time later, and each repeat again Feedback times as loud, Time after
+    /// the one before. Before the first repeat there is silence.
+    #[test]
+    fn the_delay_plays_the_voices_again_time_later() {
+        let notes = [NoteEvent::on(0, 1, 57, 1.0), NoteEvent::off(2_000, 1, 57, 0.0)];
+        let dry = render(&full_level(), SR, 512, &notes, &[], 16_000);
+        assert!(peak(&dry.out) > 0.5 * FULL_SOURCE);
+        for feedback in [0.0, 0.5] {
+            let params = full_level();
+            params.delay_on.set_value(true);
+            params.delay_mix.set_value(1.0);
+            params.delay_feedback.set_value(feedback);
+            // 6,000 samples at 48 kHz: more than the note and its release.
+            params.delay_time.set_value(125.0);
+            let wet = render(&params, SR, 512, &notes, &[], 16_000);
+            #[allow(clippy::cast_possible_truncation)]
+            let second = feedback as f32;
+            for (side, (wet, dry)) in wet.out.iter().zip(&dry.out).enumerate() {
+                assert!(wet[..6_000].iter().all(|&s| s == 0.0), "side {side}: something before the first repeat");
+                for (n, &d) in dry[..6_000].iter().enumerate() {
+                    let (first, again) = (wet[6_000 + n], wet.get(12_000 + n).copied().unwrap_or(second * d));
+                    assert!((first - d).abs() < 1e-5, "feedback {feedback}, side {side}: {first} for {d} at {n}");
+                    assert!((again - second * d).abs() < 1e-5, "feedback {feedback}, side {side}: {again} at {n}");
+                }
+            }
+        }
+    }
+
+    /// The reverb rings on after the note: still sounding long after the
+    /// note and its release have ended, and much more at a longer Decay.
+    #[test]
+    fn the_reverb_rings_on_after_the_note() {
+        let notes = [NoteEvent::on(0, 1, 57, 1.0), NoteEvent::off(4_800, 1, 57, 0.0)];
+        let dry = render(&full_level(), SR, 512, &notes, &[], 48_000);
+        assert_eq!(rms(&dry.out[0][30_000..]), 0.0, "the voice alone rings on");
+        let late = |decay: f64| {
+            let params = full_level();
+            params.reverb_on.set_value(true);
+            params.reverb_mix.set_value(0.5);
+            params.reverb_decay.set_value(decay);
+            let played = render(&params, SR, 512, &notes, &[], 48_000);
+            assert_finite(&played.out, &format!("decay {decay}"));
+            // From half a second after the note's release has ended.
+            [rms(&played.out[0][30_000..]), rms(&played.out[1][30_000..])]
+        };
+        let (short, long) = (late(0.5), late(6.0));
+        for (side, (long, short)) in long.into_iter().zip(short).enumerate() {
+            assert!(short > 0.0, "side {side}: the shortest reverb has ended already");
+            assert!(long > 10.0 * short, "side {side}: {long} at Decay 6 s, {short} at 0.5 s");
+        }
+        // A mono note comes out of the reverb different on each side.
+        let params = full_level();
+        params.reverb_on.set_value(true);
+        params.reverb_mix.set_value(1.0);
+        let played = render(&params, SR, 512, &notes, &[], 24_000);
+        assert!(played.out[0] != played.out[1], "the reverb is the same on both sides");
+    }
+
+    /// The host is told the effects' tail on top of the release: the
+    /// delay's repeats, then the reverb's ring, while either runs, and the
+    /// release alone once both are off.
+    #[test]
+    fn the_tail_takes_in_the_effects() {
+        let params = full_level();
+        params.amp_release.set_value(1.5);
+        params.reverb_on.set_value(true);
+        params.reverb_decay.set_value(2.0);
+        params.delay_on.set_value(true);
+        params.delay_time.set_value(500.0);
+        params.delay_feedback.set_value(0.0);
+        params.set_sample_rate(SR);
+        params.snap_smoothers();
+        let mut state = Stratum::init(&params, SR);
+        process_block(&mut state, &params, SR, &NoteBuffer::new(), &UmpBuffer::new(), 64);
+        // 1.5 s of release, then one repeat 0.5 s on, then four RT60s of
+        // reverb and a second's margin.
+        assert_eq!(Stratum::tail_length(&state), 72_000 + 24_000 + 432_000, "with both on");
+        params.delay_on.set_value(false);
+        params.reverb_on.set_value(false);
+        for _ in 0..20 {
+            process_block(&mut state, &params, SR, &NoteBuffer::new(), &UmpBuffer::new(), 64);
+        }
+        assert_eq!(Stratum::tail_length(&state), 72_000, "with both off");
+    }
+
+    /// Switching either effect on or off under a held note, at Mix 1, and
+    /// on again from silence, fades it in and out, what goes in as well as
+    /// what comes out: no click. Each step stays within half as much again
+    /// as the largest the same note makes with the effect held on or held
+    /// off throughout. Without the fades, the dry note would drop out or
+    /// come back in one step, and the delay's first repeat would start in
+    /// one, each up to a full source, many times that.
+    #[test]
+    fn switching_the_effects_on_and_off_does_not_click() {
+        let notes = chord([45]);
+        for which in ["delay", "reverb", "both"] {
+            let patch = |on: bool| {
+                let params = full_level();
+                params.delay_mix.set_value(1.0);
+                params.delay_time.set_value(80.0);
+                params.delay_feedback.set_value(0.6);
+                params.reverb_mix.set_value(1.0);
+                params.delay_on.set_value(on && which != "reverb");
+                params.reverb_on.set_value(on && which != "delay");
+                params
+            };
+            let largest = |played: &Rendered| played.out.iter().map(|side| max_step(side)).fold(0.0f32, f32::max);
+            let held = [true, false].map(|on| largest(&render(&patch(on), SR, 512, &notes, &[], 48_000)));
+            let limit = 1.5 * held[0].max(held[1]);
+            let params = patch(false);
+            let switch = |on: bool| {
+                params.delay_on.set_value(on && which != "reverb");
+                params.reverb_on.set_value(on && which != "delay");
+            };
+            let played = render_changing(&params, SR, 512, &notes, &[], 48_000, |at| match at {
+                9_728 | 38_400 => switch(true),
+                28_672 => switch(false),
+                _ => {}
+            });
+            assert_finite(&played.out, which);
+            let step = largest(&played);
+            assert!(step < limit, "{which}: a step of {step}, past {limit}");
+        }
+    }
+
+    /// The effects play the same whatever the block size, at every sample
+    /// rate, with their switches and settings changing as they play.
+    #[test]
+    fn the_effects_sound_the_same_at_every_block_size() {
+        let mut notes = effects_notes().to_vec();
+        notes.push(NoteEvent::on(10_000, 3, 52, 0.9));
+        for sr in SAMPLE_RATES {
+            let render_at = |block: usize| {
+                let params = effects_patch();
+                params.reverb_on.set_value(true);
+                params.reverb_mix.set_value(0.5);
+                params.reverb_size.set_value(0.3);
+                params.reverb_decay.set_value(1.5);
+                params.reverb_tone.set_value(0.4);
+                params.delay_on.set_value(true);
+                params.delay_mix.set_value(0.4);
+                params.delay_time.set_value(80.0);
+                params.delay_feedback.set_value(0.6);
+                params.delay_tone.set_value(-0.5);
+                // At a block start every block size shares: the delay off,
+                // the reverb's size and the delay's time moving.
+                render_changing(&params, sr, block, &notes, &[], 16_384, |at| {
+                    if at == 8_192 {
+                        params.delay_on.set_value(false);
+                        params.reverb_size.set_value(0.8);
+                        params.delay_time.set_value(300.0);
+                        params.reverb_tone.set_value(-0.4);
+                    }
+                })
+            };
+            let first = render_at(1);
+            assert_finite(&first.out, &format!("sr={sr}"));
+            assert!(peak(&first.out) > 0.0);
+            for block in [64, 512, 4_096] {
+                let other = render_at(block);
+                assert!(first.out == other.out, "sr={sr}: block {block} sounds different from block 1");
+                assert!(first.ends == other.ends, "sr={sr}: block {block} ends notes differently");
+            }
+        }
+    }
+
     // ── Real-time safety ───────────────────────────────────────────
 
     /// Neither `process` (starting, stealing, releasing and choking notes,
     /// CLAP and MIDI, more than the pool holds, while every parameter changes,
     /// the filter's type, filter 2's on and routing, both slots' modes, both
-    /// warp modes, both unison counts and every mod slot among them,
+    /// warp modes, both unison counts and every mod slot among them, the
+    /// delay and the reverb switched on and off with their settings moving,
     /// and taking in newly loaded samples) nor `reset` allocates. The event
     /// lists have room reserved, as AURA's CLAP wrapper does.
     #[test]
@@ -6086,6 +7137,13 @@ mod tests {
             params.filt2_on.set_value(i % 3 != 0);
             params.filt2_routing.set_index(u32::from(i / 3) % 2);
             params.filt2_cutoff.set_value(if i % 2 == 0 { 12_000.0 } else { 200.0 });
+            // The delay and the reverb each on, off, and on again from
+            // silence, in turns of their own, their times and sizes moving
+            // from one end to the other.
+            params.delay_on.set_value(i % 3 != 1);
+            params.reverb_on.set_value(i % 4 != 2);
+            params.delay_time.set_value(if i % 2 == 0 { 15.0 } else { 990.0 });
+            params.reverb_decay.set_value(if i % 2 == 0 { 0.3 } else { 12.0 });
             // One slot granular in each block, the other a wavetable, and the
             // grains' settings from one end of their ranges to the other.
             params.gran_a_mode.set_index(u32::from(i) % 2);
@@ -6103,6 +7161,17 @@ mod tests {
             }
             params.gran_a_source.set_index(u32::from(i / 2) % 2);
             params.gran_b_source.set_index(u32::from(i / 2 + 1) % 2);
+            // A table imported into one slot or the other every fourth
+            // block, for the next block to take and fade to, and the slots
+            // playing their imported tables or their factory ones in turn.
+            if i % 4 == 1 {
+                let slot = usize::from(i / 4 % 2);
+                let frames = [1, 2 + usize::from(i), 5];
+                let file = table_import::make::harmonics_wav(&frames, 0.8);
+                params.load_table_bytes(slot, &file, Path::new("loop.wav")).expect("a table");
+            }
+            params.osc_a_table_source.set_index(u32::from(i / 2) % 2);
+            params.osc_b_table_source.set_index(u32::from(i / 2 + 1) % 2);
             // Every mod slot routing a source in turn to a destination in
             // turn, every source and destination among them, and each slot
             // now and then empty.
@@ -6157,6 +7226,12 @@ mod tests {
                 &params.macro_2,
                 &params.macro_3,
                 &params.macro_4,
+                &params.reverb_size,
+                &params.reverb_tone,
+                &params.reverb_mix,
+                &params.delay_feedback,
+                &params.delay_tone,
+                &params.delay_mix,
                 &params.level,
             ] {
                 param.set_value(if i % 2 == 0 { 0.2 } else { 0.9 });
@@ -6194,6 +7269,12 @@ mod tests {
     /// and filters each side. A patch that heavy may take more CPU; CI
     /// measured 22 to 31 %.
     const UNISON_CPU_BUDGET: CpuBudget = CpuBudget { budget: 40.0, fails_past: 60.0 };
+    /// The budget for a heavy, fully routed mod-matrix patch: the wavetable
+    /// patch with all 16 mod slots routed, most from sources that move every
+    /// sample, so each voice works out its own positions, warps and filter
+    /// coefficients. A patch that heavy may take more CPU, as Paul approved;
+    /// CI measured 16 to 26 %.
+    const MOD_MATRIX_CPU_BUDGET: CpuBudget = CpuBudget { budget: 40.0, fails_past: 60.0 };
     /// The budget for both slots granular at their most grains and at eight
     /// unison copies. Grains ignore the unison, so it costs about what plain
     /// granular does: in the same Dec 2026 CI runs it measured 72 to 98 %,
@@ -6391,9 +7472,9 @@ mod tests {
     /// filter 1's cutoff, resonance and drive, levels, envelopes and an
     /// LFO's rate, so reads its tables at places and warps of its own each
     /// sample and works out its own moved values and filter coefficients
-    /// every [`crate::mod_matrix::MOD_CONTROL_SAMPLES`] samples. Like the
-    /// other wavetable timing tests, it adds one feature, the matrix, to
-    /// that patch, and is timed against the wavetable budget, [`CPU_BUDGET`].
+    /// every [`crate::mod_matrix::MOD_CONTROL_SAMPLES`] samples. A patch
+    /// that heavy is timed against its own worst-case budget,
+    /// [`MOD_MATRIX_CPU_BUDGET`].
     #[test]
     fn sixteen_voices_with_every_mod_slot_routed_fit_the_cpu_budget() {
         let params = every_source(TableChoice::VowelWalk, 0.5);
@@ -6432,7 +7513,11 @@ mod tests {
             route(&params, slot + 1, source, destination, amount);
         }
         let percent = cpu_percent(&params, 0);
-        report_cpu("16 voices of every source through filter 1, all 16 mod slots routed", percent, &CPU_BUDGET);
+        report_cpu(
+            "16 voices of every source through filter 1, all 16 mod slots routed",
+            percent,
+            &MOD_MATRIX_CPU_BUDGET,
+        );
     }
 
     /// The same with both slots granular at their most grains: density at
@@ -6504,6 +7589,36 @@ mod tests {
         );
     }
 
+    /// The factory presets after the first fifteen, which show off the
+    /// warps, the unison, filter 2, the voice modes and the mod matrix: each,
+    /// sixteen voices of it held, timed against the budget its patch falls
+    /// under, [`UNISON_CPU_BUDGET`] if it plays either slot in unison,
+    /// otherwise [`MOD_MATRIX_CPU_BUDGET`] if it routes any mod slot, and
+    /// otherwise the wavetable budget, [`CPU_BUDGET`]. They play both slots
+    /// as wavetables. In Mono and Legato only the newest note sounds.
+    #[test]
+    fn the_later_factory_presets_fit_the_cpu_budget() {
+        for patch in &crate::presets::PATCHES[crate::presets::EARLIER_PRESETS..] {
+            let params = StratumParams::default();
+            let preset =
+                crate::presets::factory_presets().iter().find(|preset| preset.key == patch.key).expect("listed");
+            assert!(aura::apply_factory_preset(&params, preset), "{}", patch.key);
+            let unison = params.osc_a_unison.value() > 1 || params.osc_b_unison.value() > 1;
+            let routed = params.mod_slots().iter().any(|(source, destination, _)| {
+                crate::mod_matrix::route(source.value().to_index(), destination.value().to_index()).is_some()
+            });
+            let budget = if unison {
+                &UNISON_CPU_BUDGET
+            } else if routed {
+                &MOD_MATRIX_CPU_BUDGET
+            } else {
+                &CPU_BUDGET
+            };
+            let percent = cpu_percent(&params, 0);
+            report_cpu(&format!("16 voices of the {} factory preset", patch.name), percent, budget);
+        }
+    }
+
     /// The same as [`sixteen_granular_voices_fit_the_cpu_budget`] with both
     /// slots at eight unison copies, which grains ignore: timed against its
     /// own budget, [`GRANULAR_UNISON_CPU_BUDGET`], a regression guard for
@@ -6531,6 +7646,56 @@ mod tests {
             percent,
             &GRANULAR_UNISON_CPU_BUDGET,
         );
+    }
+    /// The same as [`sixteen_voices_fit_the_cpu_budget`] with the delay and
+    /// the reverb both on, at middling settings: timed against the
+    /// wavetable budget, [`CPU_BUDGET`]. The effects run once on the mix,
+    /// not in each voice.
+    #[test]
+    fn sixteen_voices_through_reverb_and_delay_fit_the_cpu_budget() {
+        let params = every_source(TableChoice::VowelWalk, 0.5);
+        params.filt1_cutoff.set_value(2_000.0);
+        params.filt1_resonance.set_value(0.5);
+        params.filt1_drive.set_value(0.5);
+        with_effects_on(&params);
+        let percent = cpu_percent(&params, 0);
+        report_cpu("16 voices of every source through filter 1, then the delay and the reverb", percent, &CPU_BUDGET);
+    }
+
+    /// The same as [`sixteen_voices_in_unison_fit_the_cpu_budget`] with the
+    /// delay and the reverb both on: timed against the unison budget,
+    /// [`UNISON_CPU_BUDGET`].
+    #[test]
+    fn sixteen_voices_in_unison_through_reverb_and_delay_fit_the_cpu_budget() {
+        let params = every_source(TableChoice::VowelWalk, 0.5);
+        params.filt1_cutoff.set_value(2_000.0);
+        params.filt1_resonance.set_value(0.5);
+        params.filt1_drive.set_value(0.5);
+        params.osc_a_unison.set_value(8);
+        params.osc_b_unison.set_value(8);
+        with_effects_on(&params);
+        let percent = cpu_percent(&params, 0);
+        report_cpu(
+            "16 voices of every source through filter 1, both oscillators at 8 unison copies, then the delay and \
+             the reverb",
+            percent,
+            &UNISON_CPU_BUDGET,
+        );
+    }
+
+    /// Both effects on, at middling settings, their tones away from flat so
+    /// both of the delay's filters run.
+    fn with_effects_on(params: &StratumParams) {
+        params.delay_on.set_value(true);
+        params.delay_time.set_value(300.0);
+        params.delay_feedback.set_value(0.5);
+        params.delay_tone.set_value(-0.3);
+        params.delay_mix.set_value(0.3);
+        params.reverb_on.set_value(true);
+        params.reverb_size.set_value(0.7);
+        params.reverb_decay.set_value(4.0);
+        params.reverb_tone.set_value(0.2);
+        params.reverb_mix.set_value(0.4);
     }
 }
 
