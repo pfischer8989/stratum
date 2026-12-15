@@ -426,7 +426,7 @@ impl Routes {
     pub fn new(slots: &[Slot; MOD_SLOTS]) -> Self {
         let mut routes = Self::EMPTY;
         for slot in slots {
-            let amount = slot.amount.max(-1.0).min(1.0);
+            let amount = slot.amount.clamp(-1.0, 1.0);
             // None, and a choice past the last, are no destination.
             let destination = slot.destination.checked_sub(1).filter(|&d| d < DESTINATIONS);
             let (Some(source), Some(destination)) = (source(slot.source), destination) else {
