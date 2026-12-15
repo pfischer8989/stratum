@@ -219,16 +219,6 @@ impl ModDestination {
         let i = self as usize;
         if i == 0 { 0 } else { bit(i - 1) }
     }
-
-    /// Whether every voice shares it, so only the shared sources move it:
-    /// the LFOs' rates and depths.
-    #[must_use]
-    pub fn is_shared(self) -> bool {
-        matches!(
-            self,
-            Self::Lfo1Rate | Self::Lfo1Depth | Self::Lfo2Rate | Self::Lfo2Depth | Self::Lfo3Rate | Self::Lfo3Depth
-        )
-    }
 }
 
 /// How a parameter's value lies along its range, from 0 at its bottom to 1
@@ -406,7 +396,8 @@ const fn bit(index: usize) -> u128 {
     1 << index
 }
 
-/// Every shared destination's bit: see [`ModDestination::is_shared`].
+/// Every shared destination's bit: those every voice shares, so only the
+/// shared sources move them: the LFOs' rates and depths.
 const SHARED: u128 = {
     use ModDestination as D;
     let mut mask = 0;
@@ -769,7 +760,10 @@ mod tests {
         assert!(each(0).next().is_none());
         assert!(each(bit(0) | bit(5) | bit(45)).eq([0_usize, 5, 45]));
         // The shared destinations are the LFOs' rates and depths.
-        assert!(each(SHARED).all(|d| ModDestination::at(d).is_shared()));
-        assert_eq!(each(SHARED).count(), 6);
+        let names: Vec<String> = each(SHARED).map(|d| ModDestination::at(d).name().to_string()).collect();
+        assert_eq!(
+            names,
+            ["LFO 1 Rate", "LFO 1 Depth", "LFO 2 Rate", "LFO 2 Depth", "LFO 3 Rate", "LFO 3 Depth"]
+        );
     }
 }
