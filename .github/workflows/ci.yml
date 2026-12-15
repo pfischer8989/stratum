@@ -156,8 +156,7 @@ jobs:
         # This runs it alone in a release build, prints the share of one core
         # 16 voices take, and fails on a gross overrun of the stated budgets
         # (src/lib.rs: `CPU_BUDGET` for wavetables, `UNISON_CPU_BUDGET` for
-        # 8-copy unison, `MOD_MATRIX_CPU_BUDGET` for every mod slot routed,
-        # `GRANULAR_CPU_BUDGET` for granular and
+        # 8-copy unison, `GRANULAR_CPU_BUDGET` for granular and
         # `GRANULAR_UNISON_CPU_BUDGET` for granular at 8 unison copies).
         run: cargo test --release --locked --features clap cpu_budget
 

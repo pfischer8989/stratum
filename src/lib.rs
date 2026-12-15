@@ -6011,12 +6011,6 @@ mod tests {
     /// and filters each side. A patch that heavy may take more CPU; CI
     /// measured 22 to 31 %.
     const UNISON_CPU_BUDGET: CpuBudget = CpuBudget { budget: 40.0, fails_past: 60.0 };
-    /// The budget for every mod slot routed, most from sources that move
-    /// every sample, through both filters with both slots warped: each voice
-    /// works out its own filter coefficients, warps and table places each
-    /// sample. A patch that heavy may take more CPU; CI measured 32.5 %,
-    /// against 15.8 % for the same patch with no slot routed.
-    const MOD_MATRIX_CPU_BUDGET: CpuBudget = CpuBudget { budget: 40.0, fails_past: 60.0 };
     /// The budget for both slots granular at their most grains and at eight
     /// unison copies. Grains ignore the unison, so it costs about what plain
     /// granular does: in the same Dec 2026 CI runs it measured 72 to 98 %,
@@ -6213,8 +6207,8 @@ mod tests {
     /// most from sources that move every sample: each voice moves both
     /// positions, both warp amounts, both filters' cutoffs and more, so
     /// reads its tables at places of its own and works out its own filter
-    /// coefficients and warps each sample. Timed against its own budget,
-    /// [`MOD_MATRIX_CPU_BUDGET`].
+    /// coefficients and warps each sample. Timed against the wavetable
+    /// budget, [`CPU_BUDGET`].
     #[test]
     fn sixteen_voices_with_every_mod_slot_routed_fit_the_cpu_budget() {
         let params = every_source(TableChoice::VowelWalk, 0.5);
@@ -6265,7 +6259,7 @@ mod tests {
             "16 voices of every source through filter 1 and filter 2 in series, both oscillators warped, all 16 mod \
              slots routed",
             percent,
-            &MOD_MATRIX_CPU_BUDGET,
+            &CPU_BUDGET,
         );
     }
 
