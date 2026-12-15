@@ -447,7 +447,7 @@ pub struct StratumParams {
 
     /// Off to begin with: filter 2 is out of the signal path, so a new
     /// instance, and every project saved before there was a filter 2, plays
-    /// exactly as it did. The faceplate has no control for filter 2 yet.
+    /// exactly as it did. The faceplate's FILTER 2 power LED switches it.
     #[param(id = 380, name = "Filter 2 On", group = "Filter 2", default = false)]
     pub filt2_on: BoolParam,
 
@@ -774,8 +774,8 @@ pub struct StratumParams {
 
     /// Mod slot 1's source (`src/mod_matrix.rs`): None to begin with, so
     /// the slot routes nothing, and a new instance, and every project saved
-    /// before there was a matrix, plays as it did. The faceplate has no
-    /// control for the matrix yet.
+    /// before there was a matrix, plays as it did. The faceplate's MOD
+    /// MATRIX sets it.
     #[param(id = 800, name = "Mod 1 Source", group = "Mod Matrix", default = 0)]
     pub mod1_source: EnumParam<ModSource>,
 
@@ -1027,7 +1027,8 @@ pub struct StratumParams {
     /// changing only the pitch while a note is held. Letting go of the
     /// newest note goes back to the newest note still held. Poly to begin
     /// with, so a new instance, and every project saved before there was a
-    /// choice, plays as it did. The faceplate has no control for it yet.
+    /// choice, plays as it did. The faceplate's MASTER section's POLY, MONO
+    /// and LEGATO keys set it.
     #[param(id = 1010, name = "Voice Mode", group = "Voice", default = 0)]
     pub voice_mode: EnumParam<VoiceMode>,
 
@@ -1035,7 +1036,7 @@ pub struct StratumParams {
     /// is scaled, from half its length at 0, through the plate as designed
     /// at 0.5, to twice its length at 1. It glides, so moving it bends the
     /// tail's pitch a little instead of clicking. The faceplate's REVERB
-    /// SIZE, not wired yet.
+    /// SIZE.
     #[param(
         id = 960,
         name = "Reverb Size",

@@ -4,11 +4,20 @@
 //!
 //! A knob drag reaches the host as a normal parameter gesture: begin when the
 //! knob is grabbed, a value for each move, end when it is let go. A click on a
-//! key (a filter type, an oscillator's mode, a grain source), a table stepper
-//! key, an oscillator's warp mode name (which steps it on to the next mode) or
-//! FREEZE is one whole gesture. Host automation, presets and state
-//! loads move the controls: each frame the editor copies every wired
+//! key (a filter type or routing, an oscillator's mode, a grain source, a
+//! voice mode), a table stepper key, an oscillator's warp mode name (which
+//! steps it on to the next mode), the LFO screen (which steps its shape), a
+//! power LED or FREEZE is one whole gesture. Host automation, presets and
+//! state loads move the controls: each frame the editor copies every wired
 //! parameter's value from the host to its control.
+//!
+//! The ENV and LFO sections each show one of three at a time, the envelope or
+//! the LFO their keys pick: the knobs drive and show that one's parameters.
+//! The MOD MATRIX edits its 16 slots through `ModMatrix` (`ui/widgets.slint`):
+//! a step of a slot's source or destination is one whole gesture, and a drag
+//! of its amount a gesture as a knob's is. A source's key dragged onto a knob
+//! a slot can move routes the source there in the first free slot
+//! ([`drop_source`]).
 //!
 //! The GRAIN section edits one slot at a time, the one its OSC A and OSC B
 //! keys pick: its knobs, keys and FREEZE drive that slot's parameters and
@@ -22,8 +31,9 @@
 //! (`src/displays.rs`), only when the table or position changed; the grain
 //! screen from the source the GRAIN section's slot reads and the grains the
 //! audio thread hands over (`src/grain_view.rs`); and the MASTER meter from
-//! the output peak the audio thread hands over (`src/meter.rs`). Filter 1's
-//! screen draws its own response in `ui/main.slint`.
+//! the output peak the audio thread hands over (`src/meter.rs`). The filter
+//! screens draw their own responses, and the LFO screen its shape, in
+//! `ui/main.slint`.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -33,13 +43,15 @@ use std::time::{Duration, Instant};
 use aura::params::Params as _;
 use aura::prelude::*;
 use aura_editor::AuraSlintEditor;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::displays;
 use crate::factory_tables::{factory_tables, TableChoice};
 use crate::file_chooser::{self, Chosen, Open};
 use crate::grain_view::{GrainPicture, Shown};
 use crate::meter::Ballistics;
+use crate::mod_matrix::{ModSource, MOD_SLOTS, TARGETS};
+use crate::modulation::LfoShape;
 use crate::sample::{LoadError, Sample};
 use crate::warp::WarpMode;
 use crate::{StratumParams as Params, StratumParamsParamId as P};
@@ -99,7 +111,231 @@ fn param(control: Control) -> Option<P> {
         Control::GrainBWindow => P::GranBWindow,
         Control::GrainAFreeze => P::GranAFreeze,
         Control::GrainBFreeze => P::GranBFreeze,
+        Control::Filter2Routing => P::Filt2Routing,
+        Control::Filter2Cutoff => P::Filt2Cutoff,
+        Control::Filter2Resonance => P::Filt2Resonance,
+        Control::Filter2Drive => P::Filt2Drive,
+        Control::Filter2On => P::Filt2On,
+        Control::Env2Attack => P::Env2Attack,
+        Control::Env2Decay => P::Env2Decay,
+        Control::Env2Sustain => P::Env2Sustain,
+        Control::Env2Release => P::Env2Release,
+        Control::Env3Attack => P::Env3Attack,
+        Control::Env3Decay => P::Env3Decay,
+        Control::Env3Sustain => P::Env3Sustain,
+        Control::Env3Release => P::Env3Release,
+        Control::Lfo1Rate => P::Lfo1Rate,
+        Control::Lfo1Depth => P::Lfo1Depth,
+        Control::Lfo1Phase => P::Lfo1Phase,
+        Control::Lfo1Shape => P::Lfo1Shape,
+        Control::Lfo2Rate => P::Lfo2Rate,
+        Control::Lfo2Depth => P::Lfo2Depth,
+        Control::Lfo2Phase => P::Lfo2Phase,
+        Control::Lfo2Shape => P::Lfo2Shape,
+        Control::Lfo3Rate => P::Lfo3Rate,
+        Control::Lfo3Depth => P::Lfo3Depth,
+        Control::Lfo3Phase => P::Lfo3Phase,
+        Control::Lfo3Shape => P::Lfo3Shape,
+        Control::Macro1 => P::Macro1,
+        Control::Macro2 => P::Macro2,
+        Control::Macro3 => P::Macro3,
+        Control::Macro4 => P::Macro4,
+        Control::ReverbSize => P::ReverbSize,
+        Control::ReverbDecay => P::ReverbDecay,
+        Control::ReverbTone => P::ReverbTone,
+        Control::ReverbMix => P::ReverbMix,
+        Control::ReverbOn => P::ReverbOn,
+        Control::DelayTime => P::DelayTime,
+        Control::DelayFeedback => P::DelayFeedback,
+        Control::DelayTone => P::DelayTone,
+        Control::DelayMix => P::DelayMix,
+        Control::DelayOn => P::DelayOn,
+        Control::VoiceMode => P::VoiceMode,
     })
+}
+
+/// Which of three a section's keys picked: 1 or 2, else 0.
+fn picked(key: i32) -> usize {
+    usize::try_from(key).ok().filter(|&key| key < 3).unwrap_or(0)
+}
+
+/// The ENV section's envelopes, in the order its keys 1 to 3 pick them:
+/// each one's Attack, Decay, Sustain and Release. ENV 1 is the amp envelope.
+const ENVELOPES: [[P; 4]; 3] = [
+    [P::AmpAttack, P::AmpDecay, P::AmpSustain, P::AmpRelease],
+    [P::Env2Attack, P::Env2Decay, P::Env2Sustain, P::Env2Release],
+    [P::Env3Attack, P::Env3Decay, P::Env3Sustain, P::Env3Release],
+];
+
+/// The LFO section's LFOs, in the order its keys 1 to 3 pick them: each
+/// one's Rate, Depth, Phase and Shape.
+const LFOS: [[P; 4]; 3] = [
+    [P::Lfo1Rate, P::Lfo1Depth, P::Lfo1Phase, P::Lfo1Shape],
+    [P::Lfo2Rate, P::Lfo2Depth, P::Lfo2Phase, P::Lfo2Shape],
+    [P::Lfo3Rate, P::Lfo3Depth, P::Lfo3Phase, P::Lfo3Shape],
+];
+
+// ── The mod matrix ───────────────────────────────────────────────
+
+/// A mod slot's Source, Destination and Amount, as `ModMatrix` in
+/// `ui/widgets.slint` numbers them.
+const SOURCE: i32 = 0;
+const DESTINATION: i32 = 1;
+const AMOUNT: i32 = 2;
+
+/// The parameter that is field `field` (`SOURCE`, `DESTINATION` or
+/// `AMOUNT`) of mod slot `slot`, from 0: slot 1's are 800, 801 and 802, and
+/// each slot's are ten on from the one before.
+fn mod_param(slot: i32, field: i32) -> Option<P> {
+    let slot = u32::try_from(slot).ok().filter(|&slot| usize::try_from(slot).is_ok_and(|slot| slot < MOD_SLOTS))?;
+    let field = u32::try_from(field).ok().filter(|&field| field <= 2)?;
+    P::from_id(800 + 10 * slot + field)
+}
+
+/// The modulation sources as the Source parameters list them, each with the
+/// name the faceplate gives it: on its key above the matrix, and in a slot.
+const SOURCE_NAMES: [(&str, &str); 16] = [
+    ("None", ""),
+    ("Env 1", "ENV 1"),
+    ("Env 2", "ENV 2"),
+    ("Env 3", "ENV 3"),
+    ("LFO 1", "LFO 1"),
+    ("LFO 2", "LFO 2"),
+    ("LFO 3", "LFO 3"),
+    ("Random", "RAND"),
+    ("Velocity", "VEL"),
+    ("Key", "KEY"),
+    ("Mod Wheel", "WHEEL"),
+    ("Aftertouch", "TOUCH"),
+    ("Macro 1", "M1"),
+    ("Macro 2", "M2"),
+    ("Macro 3", "M3"),
+    ("Macro 4", "M4"),
+];
+
+/// The destinations as the Destination parameters list them, each with the
+/// name a slot gives it: short enough for its 11 characters.
+const DESTINATION_NAMES: [(&str, &str); 47] = [
+    ("None", ""),
+    ("Osc A Position", "A POSITION"),
+    ("Osc A Warp Amount", "A WARP"),
+    ("Osc A Level", "A LEVEL"),
+    ("Osc B Position", "B POSITION"),
+    ("Osc B Warp Amount", "B WARP"),
+    ("Osc B Level", "B LEVEL"),
+    ("Osc A Grain Size", "A SIZE"),
+    ("Osc A Grain Density", "A DENSITY"),
+    ("Osc A Grain Position", "A GRAIN POS"),
+    ("Osc A Grain Spray", "A SPRAY"),
+    ("Osc A Frame Spray", "A FRM SPRAY"),
+    ("Osc A Grain Pitch", "A PITCH"),
+    ("Osc A Pitch Scatter", "A SCATTER"),
+    ("Osc B Grain Size", "B SIZE"),
+    ("Osc B Grain Density", "B DENSITY"),
+    ("Osc B Grain Position", "B GRAIN POS"),
+    ("Osc B Grain Spray", "B SPRAY"),
+    ("Osc B Frame Spray", "B FRM SPRAY"),
+    ("Osc B Grain Pitch", "B PITCH"),
+    ("Osc B Pitch Scatter", "B SCATTER"),
+    ("Filter 1 Cutoff", "F1 CUTOFF"),
+    ("Filter 1 Resonance", "F1 RES"),
+    ("Filter 1 Drive", "F1 DRIVE"),
+    ("Filter 2 Cutoff", "F2 CUTOFF"),
+    ("Filter 2 Resonance", "F2 RES"),
+    ("Filter 2 Drive", "F2 DRIVE"),
+    ("Sub Level", "SUB LEVEL"),
+    ("Noise Level", "NOISE LEVEL"),
+    ("Amp Attack", "AMP ATTACK"),
+    ("Amp Decay", "AMP DECAY"),
+    ("Amp Sustain", "AMP SUSTAIN"),
+    ("Amp Release", "AMP RELEASE"),
+    ("Env 2 Attack", "E2 ATTACK"),
+    ("Env 2 Decay", "E2 DECAY"),
+    ("Env 2 Sustain", "E2 SUSTAIN"),
+    ("Env 2 Release", "E2 RELEASE"),
+    ("Env 3 Attack", "E3 ATTACK"),
+    ("Env 3 Decay", "E3 DECAY"),
+    ("Env 3 Sustain", "E3 SUSTAIN"),
+    ("Env 3 Release", "E3 RELEASE"),
+    ("LFO 1 Rate", "L1 RATE"),
+    ("LFO 1 Depth", "L1 DEPTH"),
+    ("LFO 2 Rate", "L2 RATE"),
+    ("LFO 2 Depth", "L2 DEPTH"),
+    ("LFO 3 Rate", "L3 RATE"),
+    ("LFO 3 Depth", "L3 DEPTH"),
+];
+
+/// The faceplate's names for the sources, by Source choice index.
+fn mod_source_names() -> Vec<String> {
+    SOURCE_NAMES.iter().map(|&(_, shown)| shown.to_owned()).collect()
+}
+
+/// The faceplate's names for the destinations, by Destination choice index.
+fn mod_destination_names() -> Vec<String> {
+    DESTINATION_NAMES.iter().map(|&(_, shown)| shown.to_owned()).collect()
+}
+
+/// Mod slot `slot` (from 0) as the matrix shows it, from `plain`, each
+/// parameter's value.
+#[allow(clippy::cast_possible_truncation)]
+fn mod_row(plain: impl Fn(P) -> f64, slot: usize) -> ModRow {
+    let slot = i32::try_from(slot).unwrap_or(i32::MAX);
+    let value = |field| mod_param(slot, field).map_or(0.0, &plain);
+    ModRow {
+        source: value(SOURCE).round() as i32,
+        destination: value(DESTINATION).round() as i32,
+        amount: value(AMOUNT) as f32,
+    }
+}
+
+/// The Destination choice index of the parameter `control` drives, if a mod
+/// slot can move it.
+fn destination_of(control: Control) -> Option<i32> {
+    let id = param(control)?.id();
+    let index = TARGETS.iter().position(|target| target.id == id)?;
+    i32::try_from(index + 1).ok()
+}
+
+/// The amount a route made by dragging a source onto a knob starts at.
+const DROPPED_AMOUNT: f64 = 0.5;
+
+/// A source's key let go over a knob: routes `source` (a Source choice
+/// index) to the parameter `control` drives, at [`DROPPED_AMOUNT`], in the
+/// first slot with no source, unless a slot routes it there already. Each of
+/// the slot's three parameters is set as one whole gesture. The slot used,
+/// if any.
+fn drop_source(host: &Host, source: i32, control: Control) -> Option<usize> {
+    let destination = destination_of(control)?;
+    let sources = i32::try_from(ModSource::variant_count()).ok()?;
+    if !(1..sources).contains(&source) {
+        return None;
+    }
+    let rows: Vec<ModRow> = (0..MOD_SLOTS).map(|slot| mod_row(|p| host.plain(p), slot)).collect();
+    if rows.iter().any(|row| row.source == source && row.destination == destination) {
+        return None;
+    }
+    let slot = rows.iter().position(|row| row.source == 0)?;
+    let index = i32::try_from(slot).ok()?;
+    host.choose_param(mod_param(index, SOURCE)?, source);
+    host.choose_param(mod_param(index, DESTINATION)?, destination);
+    let amount = mod_param(index, AMOUNT)?;
+    host.begin_param(amount);
+    host.set_param(amount, (DROPPED_AMOUNT + 1.0) / 2.0);
+    host.end_param(amount);
+    Some(slot)
+}
+
+/// Copy the mod slots from the host to the matrix, each only if it changed.
+fn sync_mod_slots(ctx: &PluginContext, shown: &ModelRc<ModRow>) {
+    for slot in 0..MOD_SLOTS {
+        let row = mod_row(|p| ctx.params.get_plain(p.id()).unwrap_or(0.0), slot);
+        let same = shown.row_data(slot).is_some_and(|now| {
+            now.source == row.source && now.destination == row.destination && (now.amount - row.amount).abs() <= 1.0e-4
+        });
+        if !same && slot < shown.row_count() {
+            shown.set_row_data(slot, row);
+        }
+    }
 }
 
 /// One oscillator slot's parameters, as the GRAIN section shows them.
@@ -161,6 +397,14 @@ fn grain_slot(key: i32) -> usize {
     usize::from(key == 1)
 }
 
+/// What the GRAIN, ENV and LFO sections' keys picked, as their keys' indexes.
+#[derive(Default)]
+struct Picks {
+    grain: AtomicI32,
+    envelope: AtomicI32,
+    lfo: AtomicI32,
+}
+
 /// Passes the faceplate's edits (`Gestures` in `ui/widgets.slint`) to the
 /// host. Without a host bridge, as in a test, a value goes straight to the
 /// parameters and there are no gestures.
@@ -171,14 +415,25 @@ struct Host {
 
 impl Host {
     fn begin(&self, control: Control) {
-        if let (Some(p), Some(bridge)) = (param(control), &self.ctx.bridge) {
+        if let Some(p) = param(control) {
+            self.begin_param(p);
+        }
+    }
+
+    fn begin_param(&self, p: P) {
+        if let Some(bridge) = &self.ctx.bridge {
             bridge.begin_edit(p.id());
         }
     }
 
     /// `position` is the knob's position, 0 to 1: the normalized value.
     fn set(&self, control: Control, position: f64) {
-        let Some(p) = param(control) else { return };
+        if let Some(p) = param(control) {
+            self.set_param(p, position);
+        }
+    }
+
+    fn set_param(&self, p: P, position: f64) {
         let normalized = position.clamp(0.0, 1.0);
         match &self.ctx.bridge {
             Some(bridge) => bridge.set_param(p.id(), normalized),
@@ -187,21 +442,32 @@ impl Host {
     }
 
     fn end(&self, control: Control) {
-        if let (Some(p), Some(bridge)) = (param(control), &self.ctx.bridge) {
+        if let Some(p) = param(control) {
+            self.end_param(p);
+        }
+    }
+
+    fn end_param(&self, p: P) {
+        if let Some(bridge) = &self.ctx.bridge {
             bridge.end_edit(p.id());
         }
     }
 
     /// A key picked by a click, or a table stepped to: the choice at `index`
-    /// in the parameter's list, as one whole gesture. FREEZE is a choice
-    /// too: 0 for off, 1 for on.
+    /// in the parameter's list, as one whole gesture. FREEZE and the power
+    /// LEDs are choices too: 0 for off, 1 for on.
     fn choose(&self, control: Control, index: i32) {
-        let Some(p) = param(control) else { return };
+        if let Some(p) = param(control) {
+            self.choose_param(p, index);
+        }
+    }
+
+    fn choose_param(&self, p: P, index: i32) {
         let infos = self.ctx.params.param_infos();
         let Some(info) = infos.iter().find(|info| info.id == p.id()) else { return };
-        self.begin(control);
-        self.set(control, info.range.normalize(f64::from(index)));
-        self.end(control);
+        self.begin_param(p);
+        self.set_param(p, info.range.normalize(f64::from(index)));
+        self.end_param(p);
     }
 
     /// The parameter's value, as the host has it, or 0 if there is none.
@@ -663,10 +929,10 @@ pub fn create_editor(params: Arc<Params>) -> Option<Box<dyn Editor>> {
     // Only the editor's own thread draws; the lock is never contended.
     let screens = Arc::new(Mutex::new(Screens::default()));
     let new_window = Arc::clone(&screens);
-    // The GRAIN section's slot, kept while the editor is closed. A new
-    // instance starts on Osc A.
-    let grain_slot_kept = Arc::new(AtomicI32::new(0));
-    let grain_slot_shown = Arc::clone(&grain_slot_kept);
+    // What the GRAIN, ENV and LFO sections' keys picked, kept while the
+    // editor is closed. A new instance starts on Osc A, ENV 1 and LFO 1.
+    let picks_kept = Arc::new(Picks::default());
+    let picks_shown = Arc::clone(&picks_kept);
     let loads = Arc::new(Mutex::new(Loads::default()));
     let frame_loads = Arc::clone(&loads);
     let closer = CloseChooser(Arc::new(Open::default()));
@@ -682,7 +948,13 @@ pub fn create_editor(params: Arc<Params>) -> Option<Box<dyn Editor>> {
                 let ui = AppWindow::new().expect("slint component");
                 ui.set_table_names(strings(table_names()));
                 ui.set_warp_names(strings(warp_names()));
-                ui.set_grain_slot(grain_slot_kept.load(Ordering::Relaxed));
+                ui.set_mod_source_names(strings(mod_source_names()));
+                ui.set_mod_destination_names(strings(mod_destination_names()));
+                ui.set_mod_slots(ModelRc::new(VecModel::from(vec![ModRow::default(); MOD_SLOTS])));
+                ui.set_lfo_shape_count(i32::try_from(LfoShape::variant_count()).unwrap_or(1));
+                ui.set_grain_slot(picks_kept.grain.load(Ordering::Relaxed));
+                ui.set_envelope(picks_kept.envelope.load(Ordering::Relaxed));
+                ui.set_lfo(picks_kept.lfo.load(Ordering::Relaxed));
                 // A new window shows the stand-ins until it is drawn.
                 *new_window.lock().unwrap_or_else(PoisonError::into_inner) = Screens::default();
 
@@ -700,7 +972,47 @@ pub fn create_editor(params: Arc<Params>) -> Option<Box<dyn Editor>> {
                     let host = host.clone();
                     move |control| host.end(control)
                 });
-                gestures.on_chosen(move |control, index| host.choose(control, index));
+                gestures.on_chosen({
+                    let host = host.clone();
+                    move |control, index| host.choose(control, index)
+                });
+                let matrix = ui.global::<ModMatrix>();
+                matrix.on_chosen({
+                    let host = host.clone();
+                    move |slot, field, index| {
+                        if let Some(p) = mod_param(slot, field).filter(|_| field != AMOUNT) {
+                            host.choose_param(p, index);
+                        }
+                    }
+                });
+                matrix.on_began({
+                    let host = host.clone();
+                    move |slot| {
+                        if let Some(p) = mod_param(slot, AMOUNT) {
+                            host.begin_param(p);
+                        }
+                    }
+                });
+                matrix.on_moved({
+                    let host = host.clone();
+                    move |slot, position| {
+                        if let Some(p) = mod_param(slot, AMOUNT) {
+                            host.set_param(p, f64::from(position));
+                        }
+                    }
+                });
+                matrix.on_ended({
+                    let host = host.clone();
+                    move |slot| {
+                        if let Some(p) = mod_param(slot, AMOUNT) {
+                            host.end_param(p);
+                        }
+                    }
+                });
+                matrix.on_accepts(|control| destination_of(control).is_some());
+                matrix.on_dropped(move |source, control| {
+                    drop_source(&host, source, control);
+                });
                 ui.global::<SampleLoad>().on_load({
                     let (params, loads, chooser) = (Arc::clone(&loader_params), Arc::clone(&loads), closer.chooser());
                     move |slot| start_load(&params, &loads, &chooser, grain_slot(slot))
@@ -733,15 +1045,49 @@ pub fn create_editor(params: Arc<Params>) -> Option<Box<dyn Editor>> {
                     ui.set_filter_1_resonance(v);
                 });
                 sync_knob(ctx, P::Filt1Drive, ui.get_filter_1_drive(), |v| ui.set_filter_1_drive(v));
-                sync_knob(ctx, P::AmpAttack, ui.get_amp_attack(), |v| ui.set_amp_attack(v));
-                sync_knob(ctx, P::AmpDecay, ui.get_amp_decay(), |v| ui.set_amp_decay(v));
-                sync_knob(ctx, P::AmpSustain, ui.get_amp_sustain(), |v| ui.set_amp_sustain(v));
-                sync_knob(ctx, P::AmpRelease, ui.get_amp_release(), |v| ui.set_amp_release(v));
+                sync_choice(ctx, P::Filt2Routing, ui.get_filter_2_routing(), |v| ui.set_filter_2_routing(v));
+                sync_knob(ctx, P::Filt2Cutoff, ui.get_filter_2_cutoff(), |v| ui.set_filter_2_cutoff(v));
+                sync_knob(ctx, P::Filt2Resonance, ui.get_filter_2_resonance(), |v| {
+                    ui.set_filter_2_resonance(v);
+                });
+                sync_knob(ctx, P::Filt2Drive, ui.get_filter_2_drive(), |v| ui.set_filter_2_drive(v));
+                sync_switch(ctx, P::Filt2On, ui.get_filter_2_on(), |v| ui.set_filter_2_on(v));
+                sync_knob(ctx, P::Macro1, ui.get_macro_1(), |v| ui.set_macro_1(v));
+                sync_knob(ctx, P::Macro2, ui.get_macro_2(), |v| ui.set_macro_2(v));
+                sync_knob(ctx, P::Macro3, ui.get_macro_3(), |v| ui.set_macro_3(v));
+                sync_knob(ctx, P::Macro4, ui.get_macro_4(), |v| ui.set_macro_4(v));
+                sync_knob(ctx, P::ReverbSize, ui.get_reverb_size(), |v| ui.set_reverb_size(v));
+                sync_knob(ctx, P::ReverbDecay, ui.get_reverb_decay(), |v| ui.set_reverb_decay(v));
+                sync_knob(ctx, P::ReverbTone, ui.get_reverb_tone(), |v| ui.set_reverb_tone(v));
+                sync_knob(ctx, P::ReverbMix, ui.get_reverb_mix(), |v| ui.set_reverb_mix(v));
+                sync_switch(ctx, P::ReverbOn, ui.get_reverb_on(), |v| ui.set_reverb_on(v));
+                sync_knob(ctx, P::DelayTime, ui.get_delay_time(), |v| ui.set_delay_time(v));
+                sync_knob(ctx, P::DelayFeedback, ui.get_delay_feedback(), |v| ui.set_delay_feedback(v));
+                sync_knob(ctx, P::DelayTone, ui.get_delay_tone(), |v| ui.set_delay_tone(v));
+                sync_knob(ctx, P::DelayMix, ui.get_delay_mix(), |v| ui.set_delay_mix(v));
+                sync_switch(ctx, P::DelayOn, ui.get_delay_on(), |v| ui.set_delay_on(v));
+                sync_choice(ctx, P::VoiceMode, ui.get_voice_mode(), |v| ui.set_voice_mode(v));
                 sync_knob(ctx, P::Level, ui.get_level(), |v| ui.set_level(v));
+                sync_mod_slots(ctx, &ui.get_mod_slots());
+
+                // The ENV and LFO sections show the envelope and the LFO
+                // their keys picked.
+                picks_shown.envelope.store(ui.get_envelope(), Ordering::Relaxed);
+                let [attack, decay, sustain, release] = ENVELOPES[picked(ui.get_envelope())];
+                sync_knob(ctx, attack, ui.get_env_attack(), |v| ui.set_env_attack(v));
+                sync_knob(ctx, decay, ui.get_env_decay(), |v| ui.set_env_decay(v));
+                sync_knob(ctx, sustain, ui.get_env_sustain(), |v| ui.set_env_sustain(v));
+                sync_knob(ctx, release, ui.get_env_release(), |v| ui.set_env_release(v));
+                picks_shown.lfo.store(ui.get_lfo(), Ordering::Relaxed);
+                let [rate, depth, phase, shape] = LFOS[picked(ui.get_lfo())];
+                sync_knob(ctx, rate, ui.get_lfo_rate(), |v| ui.set_lfo_rate(v));
+                sync_knob(ctx, depth, ui.get_lfo_depth(), |v| ui.set_lfo_depth(v));
+                sync_knob(ctx, phase, ui.get_lfo_phase(), |v| ui.set_lfo_phase(v));
+                sync_choice(ctx, shape, ui.get_lfo_shape(), |v| ui.set_lfo_shape(v));
 
                 // The GRAIN section shows the slot its keys picked.
                 let slot = grain_slot(ui.get_grain_slot());
-                grain_slot_shown.store(ui.get_grain_slot(), Ordering::Relaxed);
+                picks_shown.grain.store(ui.get_grain_slot(), Ordering::Relaxed);
                 let keys = SLOTS[slot];
                 sync_choice(ctx, keys.source, ui.get_grain_source(), |v| ui.set_grain_source(v));
                 sync_knob(ctx, keys.size, ui.get_grain_size(), |v| ui.set_grain_size(v));
@@ -964,19 +1310,21 @@ mod wiring_tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        fit, grain_base, grain_bells, grain_note, grain_slot, load_chosen, param, read_loaded_samples, redraw,
-        sample_name, sync_choice, sync_knob, warp_names, Control, Drawn, Host, Load, Loads, Params, Redraw, Showing,
-        P, SLOTS,
+        destination_of, drop_source, fit, grain_base, grain_bells, grain_note, grain_slot, load_chosen, mod_param,
+        mod_row, param, picked, read_loaded_samples, redraw, sample_name, sync_choice, sync_knob, sync_switch,
+        warp_names, Control, Drawn, Host, Load, Loads, Params, Redraw, Showing, AMOUNT, DESTINATION,
+        DESTINATION_NAMES, DROPPED_AMOUNT, ENVELOPES, LFOS, P, SLOTS, SOURCE, SOURCE_NAMES,
     };
     use crate::displays;
     use crate::factory_tables::factory_tables;
+    use crate::mod_matrix::{ModDestination, ModSource, MOD_SLOTS};
     use crate::file_chooser::Chosen;
     use crate::grain_view::Shown;
     use crate::wav::make::{mono, wav, Store};
     use aura::prelude::*;
 
     /// Every control `ui/widgets.slint` names, but `unwired`.
-    const CONTROLS: [Control; 41] = [
+    const CONTROLS: [Control; 81] = [
         Control::OscATable,
         Control::OscAPosition,
         Control::OscALevel,
@@ -1018,7 +1366,55 @@ mod wiring_tests {
         Control::GrainBWindow,
         Control::GrainAFreeze,
         Control::GrainBFreeze,
+        Control::Filter2Routing,
+        Control::Filter2Cutoff,
+        Control::Filter2Resonance,
+        Control::Filter2Drive,
+        Control::Filter2On,
+        Control::Env2Attack,
+        Control::Env2Decay,
+        Control::Env2Sustain,
+        Control::Env2Release,
+        Control::Env3Attack,
+        Control::Env3Decay,
+        Control::Env3Sustain,
+        Control::Env3Release,
+        Control::Lfo1Rate,
+        Control::Lfo1Depth,
+        Control::Lfo1Phase,
+        Control::Lfo1Shape,
+        Control::Lfo2Rate,
+        Control::Lfo2Depth,
+        Control::Lfo2Phase,
+        Control::Lfo2Shape,
+        Control::Lfo3Rate,
+        Control::Lfo3Depth,
+        Control::Lfo3Phase,
+        Control::Lfo3Shape,
+        Control::Macro1,
+        Control::Macro2,
+        Control::Macro3,
+        Control::Macro4,
+        Control::ReverbSize,
+        Control::ReverbDecay,
+        Control::ReverbTone,
+        Control::ReverbMix,
+        Control::ReverbOn,
+        Control::DelayTime,
+        Control::DelayFeedback,
+        Control::DelayTone,
+        Control::DelayMix,
+        Control::DelayOn,
+        Control::VoiceMode,
     ];
+
+    /// Each mod slot's Source, Destination and Amount, which the matrix
+    /// drives through `ModMatrix` rather than a control of their own.
+    fn mod_slot_ids() -> Vec<u32> {
+        (0..16)
+            .flat_map(|slot| [SOURCE, DESTINATION, AMOUNT].map(|field| mod_param(slot, field).expect("a slot's parameter").id()))
+            .collect()
+    }
 
     /// What the editor told the host.
     #[derive(Debug, PartialEq)]
@@ -1071,6 +1467,7 @@ mod wiring_tests {
         let mut wired: Vec<u32> = CONTROLS
             .iter()
             .map(|&c| param(c).expect("a named control has a parameter").id())
+            .chain(mod_slot_ids())
             .collect();
         wired.sort_unstable();
         let count = wired.len();
@@ -1079,32 +1476,268 @@ mod wiring_tests {
         assert!(param(Control::Unwired).is_none());
 
         // Every parameter has a control on the faceplate, bar each slot's
-        // Frame Spray and Pitch Scatter: the GRAIN section has no knob for
-        // them yet, and where one goes is Paul's call. Its screen shows how
-        // far frame spray scatters grains. Nor do the Voice Mode, filter 2's
-        // Cutoff, Resonance, Drive, Routing and On, and the modulation
-        // sources' settings (ENV 2 and ENV 3, the LFOs and the macros), the
-        // mod matrix's 16 slots and the REVERB and DELAY sections yet, which
-        // the Phase 3 faceplate change wires, nor each slot's Table Source,
-        // which chooses an imported table, with the import itself.
+        // Frame Spray and Pitch Scatter: the GRAIN section has no room for
+        // their knobs without changing its layout, and where they go is
+        // Paul's call. Its screen shows how far frame spray scatters grains.
+        // Nor does each slot's Table Source, which chooses an imported table,
+        // and the import itself.
         let mut unwired: Vec<u32> =
             Params::default().param_infos().iter().map(|info| info.id).filter(|id| !wired.contains(id)).collect();
         unwired.sort_unstable();
-        let envelopes = [540, 550, 560, 570, 580, 590, 600, 610];
-        let lfos = [620, 621, 622, 623, 630, 631, 632, 633, 640, 641, 642, 643];
-        let macros = [700, 701, 702, 703];
-        // Each slot's Source, Destination and Amount.
-        let mod_slots = (800..=950).step_by(10).flat_map(|slot| [slot, slot + 1, slot + 2]);
-        let expected: Vec<u32> = [101, 151, 250, 255, 270, 275, 340, 350, 360, 370, 380]
-            .into_iter()
-            .chain(envelopes)
-            .chain(lfos)
-            .chain(macros)
-            .chain(mod_slots)
-            .chain([960, 961, 962, 963, 964, 970, 971, 972, 973, 974])
-            .chain([1010])
-            .collect();
-        assert_eq!(unwired, expected, "the parameters no control drives");
+        assert_eq!(unwired, [101, 151, 250, 255, 270, 275], "the parameters no control drives");
+    }
+
+    /// The ENV and LFO sections' keys pick ENV 1 (the amp envelope), 2 or 3
+    /// and LFO 1, 2 or 3, and the knobs drive the one picked.
+    #[test]
+    fn the_env_and_lfo_keys_pick_what_the_knobs_drive() {
+        assert_eq!([0, 1, 2, -1, 3, 7].map(picked), [0, 1, 2, 0, 0, 0]);
+        assert_eq!(
+            ENVELOPES.map(|env| env.map(|p| p.id())),
+            [[500, 510, 520, 530], [540, 550, 560, 570], [580, 590, 600, 610]]
+        );
+        assert_eq!(
+            LFOS.map(|lfo| lfo.map(|p| p.id())),
+            [[620, 621, 622, 623], [630, 631, 632, 633], [640, 641, 642, 643]]
+        );
+        // The knobs of ENV 2 and 3 and of each LFO have controls of their own.
+        let envelopes = [
+            [Control::AmpAttack, Control::AmpDecay, Control::AmpSustain, Control::AmpRelease],
+            [Control::Env2Attack, Control::Env2Decay, Control::Env2Sustain, Control::Env2Release],
+            [Control::Env3Attack, Control::Env3Decay, Control::Env3Sustain, Control::Env3Release],
+        ];
+        let lfos = [
+            [Control::Lfo1Rate, Control::Lfo1Depth, Control::Lfo1Phase, Control::Lfo1Shape],
+            [Control::Lfo2Rate, Control::Lfo2Depth, Control::Lfo2Phase, Control::Lfo2Shape],
+            [Control::Lfo3Rate, Control::Lfo3Depth, Control::Lfo3Phase, Control::Lfo3Shape],
+        ];
+        for (controls, params) in envelopes.iter().zip(ENVELOPES).chain(lfos.iter().zip(LFOS)) {
+            for (&control, p) in controls.iter().zip(params) {
+                assert_eq!(param(control).map(|p| p.id()), Some(p.id()), "{control:?}");
+            }
+        }
+    }
+
+    /// Filter 2's keys, knobs and power LED, the macros, the effects' knobs
+    /// and power LEDs and the voice mode keys, each with its parameter.
+    #[test]
+    fn the_phase_3_controls_drive_their_parameters() {
+        let pairs = [
+            (Control::Filter2Cutoff, 340),
+            (Control::Filter2Resonance, 350),
+            (Control::Filter2Drive, 360),
+            (Control::Filter2Routing, 370),
+            (Control::Filter2On, 380),
+            (Control::Macro1, 700),
+            (Control::Macro2, 701),
+            (Control::Macro3, 702),
+            (Control::Macro4, 703),
+            (Control::ReverbSize, 960),
+            (Control::ReverbDecay, 961),
+            (Control::ReverbTone, 962),
+            (Control::ReverbMix, 963),
+            (Control::ReverbOn, 964),
+            (Control::DelayTime, 970),
+            (Control::DelayFeedback, 971),
+            (Control::DelayTone, 972),
+            (Control::DelayMix, 973),
+            (Control::DelayOn, 974),
+            (Control::VoiceMode, 1010),
+        ];
+        for (control, id) in pairs {
+            assert_eq!(param(control).map(|p| p.id()), Some(id), "{control:?}");
+        }
+    }
+
+    /// A click on a power LED, a routing key or a voice mode key is one
+    /// whole gesture: 1 for on and 0 for off.
+    #[test]
+    fn a_power_led_or_a_routing_or_voice_key_is_one_whole_gesture() {
+        let (host, recorder) = hosted();
+        host.choose(Control::ReverbOn, 1);
+        host.choose(Control::Filter2On, 0);
+        host.choose(Control::Filter2Routing, 1);
+        host.choose(Control::VoiceMode, 2);
+        assert_eq!(
+            recorder.take(),
+            [
+                Sent::Begin(964),
+                Sent::Value(964, 1.0),
+                Sent::End(964),
+                Sent::Begin(380),
+                Sent::Value(380, 0.0),
+                Sent::End(380),
+                Sent::Begin(370),
+                Sent::Value(370, 1.0),
+                Sent::End(370),
+                Sent::Begin(1010),
+                Sent::Value(1010, 1.0),
+                Sent::End(1010),
+            ]
+        );
+    }
+
+    /// Host automation, a preset or a state load moves the power LEDs: each
+    /// frame copies the parameter to them.
+    #[test]
+    fn the_power_parameters_light_their_leds() {
+        let params = Arc::new(Params::default());
+        let ctx = PluginContext::new(params.clone());
+        for p in [P::Filt2On, P::ReverbOn, P::DelayOn] {
+            // Off on a new instance.
+            sync_switch(&ctx, p, false, |_| panic!("{p:?} is on"));
+            params.set_plain(p.id(), 1.0);
+            let mut shown = None;
+            sync_switch(&ctx, p, false, |v| shown = Some(v));
+            assert_eq!(shown, Some(true), "{p:?}");
+        }
+    }
+
+    // ── The mod matrix ───────────────────────────────────────────
+
+    /// Slot n's Source, Destination and Amount are 800, 801 and 802, ten on
+    /// for each slot after the first.
+    #[test]
+    fn each_mod_slot_has_its_three_parameters() {
+        assert_eq!(MOD_SLOTS, 16);
+        for slot in 0..16 {
+            let base = 800 + 10 * u32::try_from(slot).expect("a slot");
+            let ids = [SOURCE, DESTINATION, AMOUNT].map(|field| mod_param(slot, field).map(|p| p.id()));
+            assert_eq!(ids, [Some(base), Some(base + 1), Some(base + 2)], "slot {slot}");
+        }
+        for (slot, field) in [(-1, SOURCE), (16, SOURCE), (0, -1), (0, 3), (15, 3)] {
+            assert!(mod_param(slot, field).is_none(), "slot {slot}, field {field}");
+        }
+    }
+
+    /// The matrix names each source and destination in the parameters'
+    /// order, each name short enough for its place in a slot.
+    #[test]
+    fn the_matrix_names_the_sources_and_destinations_in_order() {
+        let sources: Vec<&str> = SOURCE_NAMES.iter().map(|&(name, _)| name).collect();
+        assert_eq!(sources, ModSource::variant_names());
+        let destinations: Vec<&str> = DESTINATION_NAMES.iter().map(|&(name, _)| name).collect();
+        assert_eq!(destinations, ModDestination::variant_names());
+        for (names, room) in [(&SOURCE_NAMES[..], 7), (&DESTINATION_NAMES[..], 11)] {
+            let shown: Vec<&str> = names.iter().map(|&(_, shown)| shown).collect();
+            assert_eq!(shown[0], "", "none shows no name");
+            for name in &shown[1..] {
+                assert!(!name.is_empty() && name.chars().count() <= room, "{name:?}");
+                assert_eq!(*name, name.to_uppercase(), "{name:?}");
+            }
+            let mut unique = shown.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), shown.len(), "two share a name");
+        }
+    }
+
+    /// A slot's source or destination stepped, or its amount dragged,
+    /// reaches the host as gestures on the slot's parameters.
+    #[test]
+    fn a_mod_slot_edit_reaches_the_host_as_gestures() {
+        let (host, recorder) = hosted();
+        host.choose_param(mod_param(3, SOURCE).expect("slot 4's source"), 5);
+        host.choose_param(mod_param(15, DESTINATION).expect("slot 16's destination"), 46);
+        let amount = mod_param(0, AMOUNT).expect("slot 1's amount");
+        host.begin_param(amount);
+        host.set_param(amount, 0.25);
+        host.set_param(amount, 0.5);
+        host.end_param(amount);
+        assert_eq!(
+            recorder.take(),
+            [
+                Sent::Begin(830),
+                Sent::Value(830, 5.0 / 15.0),
+                Sent::End(830),
+                Sent::Begin(951),
+                Sent::Value(951, 1.0),
+                Sent::End(951),
+                Sent::Begin(802),
+                Sent::Value(802, 0.25),
+                Sent::Value(802, 0.5),
+                Sent::End(802),
+            ]
+        );
+    }
+
+    /// The matrix shows each slot as the host has it.
+    #[test]
+    fn the_matrix_shows_the_slots_as_the_host_has_them() {
+        let params = Params::default();
+        let plain = |p: P| params.get_plain(p.id()).expect("a parameter");
+        for slot in 0..16 {
+            let row = mod_row(plain, slot);
+            assert_eq!((row.source, row.destination, row.amount), (0, 0, 0.0), "slot {slot} on a new instance");
+        }
+        params.set_plain(870, 10.0);
+        params.set_plain(871, 24.0);
+        params.set_plain(872, -0.35);
+        let row = mod_row(|p: P| params.get_plain(p.id()).expect("a parameter"), 7);
+        assert_eq!((row.source, row.destination), (10, 24));
+        assert!((row.amount + 0.35).abs() < 1e-6, "{}", row.amount);
+    }
+
+    /// A source dragged onto a knob a slot can move routes it there, in the
+    /// first slot with no source; onto any other knob, nothing.
+    #[test]
+    fn a_source_dropped_on_a_knob_routes_it_there() {
+        let params = Arc::new(Params::default());
+        let host = Host { ctx: PluginContext::new(params.clone()) };
+        let plain = |id: u32| params.get_plain(id).expect("a parameter");
+
+        // The knobs a slot can move, and some it cannot.
+        assert_eq!(destination_of(Control::OscAPosition), Some(1));
+        assert_eq!(destination_of(Control::Filter2Cutoff), Some(24));
+        assert_eq!(destination_of(Control::Lfo3Depth), Some(46));
+        for control in [Control::Level, Control::OscAUnison, Control::Macro1, Control::ReverbMix, Control::Unwired] {
+            assert_eq!(destination_of(control), None, "{control:?}");
+        }
+
+        // LFO 2 (5) onto Filter 2's CUTOFF: slot 1.
+        assert_eq!(drop_source(&host, 5, Control::Filter2Cutoff), Some(0));
+        assert_eq!([plain(800), plain(801)], [5.0, 24.0]);
+        assert!((plain(802) - DROPPED_AMOUNT).abs() < 1e-6, "{}", plain(802));
+        // Again: it is routed there already.
+        assert_eq!(drop_source(&host, 5, Control::Filter2Cutoff), None);
+        // A slot with no source is free, even with a destination left in it.
+        params.set_plain(811, 3.0);
+        params.set_plain(820, 1.0);
+        params.set_plain(821, 2.0);
+        assert_eq!(drop_source(&host, 12, Control::GrainBSpray), Some(1));
+        assert_eq!([plain(810), plain(811)], [12.0, 17.0]);
+        assert_eq!(drop_source(&host, 1, Control::Env2Decay), Some(3));
+        // Not onto a knob no slot can move, and no source past the last.
+        assert_eq!(drop_source(&host, 5, Control::Level), None);
+        assert_eq!(drop_source(&host, 0, Control::OscAPosition), None);
+        assert_eq!(drop_source(&host, 16, Control::OscAPosition), None);
+
+        // With every slot used, nothing more is routed.
+        for slot in 0..16 {
+            params.set_plain(800 + 10 * slot, 2.0);
+        }
+        assert_eq!(drop_source(&host, 3, Control::OscBLevel), None);
+    }
+
+    /// With a host, a dropped source's route is three whole gestures.
+    #[test]
+    fn a_dropped_source_reaches_the_host_as_gestures() {
+        let (host, recorder) = hosted();
+        assert_eq!(drop_source(&host, 8, Control::Filter1Cutoff), Some(0));
+        assert_eq!(
+            recorder.take(),
+            [
+                Sent::Begin(800),
+                Sent::Value(800, 8.0 / 15.0),
+                Sent::End(800),
+                Sent::Begin(801),
+                Sent::Value(801, 21.0 / 46.0),
+                Sent::End(801),
+                Sent::Begin(802),
+                Sent::Value(802, (DROPPED_AMOUNT + 1.0) / 2.0),
+                Sent::End(802),
+            ]
+        );
     }
 
     /// The GRAIN section's keys, knobs and FREEZE drive the slot its OSC A
@@ -1156,8 +1789,21 @@ mod wiring_tests {
             let hz = range(P::Filt1Cutoff).denormalize(position);
             let shown = 20.0 * 1000f64.powf(position);
             assert!((hz - shown).abs() < 1e-9 * shown, "cutoff at {position}: {hz} Hz, shown {shown}");
-            // ATK, DEC and REL: pow(10000, value) ms.
-            for p in [P::AmpAttack, P::AmpDecay, P::AmpRelease] {
+            // Filter 2's CUTOFF, as filter 1's.
+            let hz = range(P::Filt2Cutoff).denormalize(position);
+            assert!((hz - shown).abs() < 1e-9 * shown, "filter 2 cutoff at {position}: {hz} Hz, shown {shown}");
+            // ATK, DEC and REL, for each envelope: pow(10000, value) ms.
+            for p in [
+                P::AmpAttack,
+                P::AmpDecay,
+                P::AmpRelease,
+                P::Env2Attack,
+                P::Env2Decay,
+                P::Env2Release,
+                P::Env3Attack,
+                P::Env3Decay,
+                P::Env3Release,
+            ] {
                 let seconds = range(p).denormalize(position);
                 let shown = 10000f64.powf(position) / 1000.0;
                 assert!((seconds - shown).abs() < 1e-9 * shown, "{p:?} at {position}: {seconds} s, shown {shown}");
@@ -1180,9 +1826,50 @@ mod wiring_tests {
                 P::GranBSpray,
                 P::OscAWarpAmount,
                 P::OscBWarpAmount,
+                P::Filt2Resonance,
+                P::Filt2Drive,
+                P::Env2Sustain,
+                P::Env3Sustain,
+                P::Lfo1Depth,
+                P::Lfo2Depth,
+                P::Lfo3Depth,
+                P::Macro1,
+                P::Macro2,
+                P::Macro3,
+                P::Macro4,
+                P::ReverbSize,
+                P::ReverbMix,
+                P::DelayMix,
             ] {
                 assert!((range(p).denormalize(position) - position).abs() < 1e-12, "{p:?} at {position}");
             }
+            // The tones and the mod slots' amounts: value * 200 - 100 %.
+            let amounts = (0..16).map(|slot| mod_param(slot, AMOUNT).expect("an amount"));
+            for p in [P::ReverbTone, P::DelayTone].into_iter().chain(amounts) {
+                let shown = position * 2.0 - 1.0;
+                assert!((range(p).denormalize(position) - shown).abs() < 1e-12, "{p:?} at {position}");
+            }
+            // RATE: 0.01 * pow(5000, value) Hz.
+            for p in [P::Lfo1Rate, P::Lfo2Rate, P::Lfo3Rate] {
+                let hz = range(p).denormalize(position);
+                let shown = 0.01 * 5000f64.powf(position);
+                assert!((hz - shown).abs() < 1e-9 * shown, "{p:?} at {position}: {hz} Hz, shown {shown}");
+            }
+            // PHASE: value * 360 degrees.
+            for p in [P::Lfo1Phase, P::Lfo2Phase, P::Lfo3Phase] {
+                assert!((range(p).denormalize(position) - position * 360.0).abs() < 1e-9, "{p:?} at {position}");
+            }
+            // The reverb's DECAY: 0.3 * pow(40, value) s.
+            let seconds = range(P::ReverbDecay).denormalize(position);
+            let shown = 0.3 * 40f64.powf(position);
+            assert!((seconds - shown).abs() < 1e-9 * shown, "reverb decay at {position}: {seconds} s, shown {shown}");
+            // The delay's TIME: 10 * pow(100, value) ms; its FEEDBACK,
+            // value * 95 %.
+            let ms = range(P::DelayTime).denormalize(position);
+            let shown = 10.0 * 100f64.powf(position);
+            assert!((ms - shown).abs() < 1e-9 * shown, "delay time at {position}: {ms} ms, shown {shown}");
+            let feedback = range(P::DelayFeedback).denormalize(position);
+            assert!((feedback - position * 0.95).abs() < 1e-12, "delay feedback at {position}");
             // UNISON: 1 + round(value * 7) voices.
             for p in [P::OscAUnison, P::OscBUnison] {
                 let voices = range(p).denormalize(position);
@@ -1216,6 +1903,14 @@ mod wiring_tests {
         for (name, shown) in names.iter().zip(["HANN", "GAUSS", "TUKEY", "PERC"]) {
             assert!(name.to_uppercase().starts_with(shown), "{name} is shown as {shown}");
         }
+        // The LFO screen draws the shapes in the LFO Shape parameters'
+        // order, and the voice mode keys are the Voice Mode's choices.
+        assert_eq!(
+            crate::modulation::LfoShape::variant_names(),
+            ["Sine", "Triangle", "Saw Up", "Saw Down", "Square", "Sample and Hold"]
+        );
+        assert_eq!(crate::synth::VoiceMode::variant_names(), ["Poly", "Mono", "Legato"]);
+        assert_eq!(crate::filter::FilterRouting::variant_names(), ["Series", "Parallel"]);
     }
 
     /// Osc A's and Osc B's WARP knob, the warp mode name above it and its
@@ -1684,10 +2379,11 @@ mod faceplate_states {
     use aura::params::Params as _;
     use aura::prelude::{NoteEvent, ParamEnum};
 
-    use super::{grain_shown, Grain, Load, P, SLOTS};
+    use super::{grain_shown, mod_row, Grain, Load, ModRow, ENVELOPES, LFOS, P, SLOTS};
     use crate::displays;
     use crate::factory_tables::{factory_tables, TableChoice};
     use crate::meter::ladder_position;
+    use crate::mod_matrix::{ModDestination, ModSource, MOD_SLOTS};
     use crate::test_support::render;
     use crate::wav::make::{mono, wav, Store};
     use crate::StratumParams;
@@ -1698,6 +2394,7 @@ mod faceplate_states {
         Texts(Vec<String>),
         Switch(bool),
         Grains(Vec<Grain>),
+        Rows(Vec<ModRow>),
     }
 
     fn quoted(text: &str) -> String {
@@ -1728,6 +2425,18 @@ mod faceplate_states {
                         })
                         .collect();
                     format!("[{}]", grains.join(", "))
+                }
+                Value::Rows(rows) => {
+                    let rows: Vec<String> = rows
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{{ \"source\": {}, \"destination\": {}, \"amount\": {} }}",
+                                r.source, r.destination, r.amount
+                            )
+                        })
+                        .collect();
+                    format!("[{}]", rows.join(", "))
                 }
             };
             let comma = if i + 1 == values.len() { "" } else { "," };
@@ -1777,6 +2486,59 @@ mod faceplate_states {
             ("osc-b-warp", knob(P::OscBWarpAmount)),
             ("osc-b-unison", knob(P::OscBUnison)),
         ]));
+        values
+    }
+
+    /// Filter 2, the ENV section showing envelope `envelope` and the LFO
+    /// section LFO `lfo` (each from 0), the macros, the effects, the voice
+    /// mode and the mod matrix, as `params` set them, as the editor shows
+    /// them.
+    fn modulation_and_effects(params: &StratumParams, envelope: usize, lfo: usize) -> Vec<(String, Value)> {
+        #[allow(clippy::cast_possible_truncation)]
+        let plain = |p: P| params.get_plain(p.id()).expect("a parameter") as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let knob = |p: P| params.get_normalized(p.id()).expect("a parameter") as f32;
+        let [attack, decay, sustain, release] = ENVELOPES[envelope];
+        let [rate, depth, phase, shape] = LFOS[lfo];
+        #[allow(clippy::cast_precision_loss)]
+        let mut values = numbers(&[
+            ("filter-2-routing", plain(P::Filt2Routing)),
+            ("filter-2-cutoff", knob(P::Filt2Cutoff)),
+            ("filter-2-resonance", knob(P::Filt2Resonance)),
+            ("filter-2-drive", knob(P::Filt2Drive)),
+            ("envelope", envelope as f32),
+            ("env-attack", knob(attack)),
+            ("env-decay", knob(decay)),
+            ("env-sustain", knob(sustain)),
+            ("env-release", knob(release)),
+            ("lfo", lfo as f32),
+            ("lfo-rate", knob(rate)),
+            ("lfo-depth", knob(depth)),
+            ("lfo-phase", knob(phase)),
+            ("lfo-shape", plain(shape)),
+            ("macro-1", knob(P::Macro1)),
+            ("macro-2", knob(P::Macro2)),
+            ("macro-3", knob(P::Macro3)),
+            ("macro-4", knob(P::Macro4)),
+            ("reverb-size", knob(P::ReverbSize)),
+            ("reverb-decay", knob(P::ReverbDecay)),
+            ("reverb-tone", knob(P::ReverbTone)),
+            ("reverb-mix", knob(P::ReverbMix)),
+            ("delay-time", knob(P::DelayTime)),
+            ("delay-feedback", knob(P::DelayFeedback)),
+            ("delay-tone", knob(P::DelayTone)),
+            ("delay-mix", knob(P::DelayMix)),
+            ("voice-mode", plain(P::VoiceMode)),
+        ]);
+        let rows = (0..MOD_SLOTS).map(|slot| mod_row(|p| params.get_plain(p.id()).unwrap_or(0.0), slot)).collect();
+        values.extend([
+            ("filter-2-on".to_owned(), Value::Switch(plain(P::Filt2On) >= 0.5)),
+            ("reverb-on".to_owned(), Value::Switch(plain(P::ReverbOn) >= 0.5)),
+            ("delay-on".to_owned(), Value::Switch(plain(P::DelayOn) >= 0.5)),
+            ("mod-source-names".to_owned(), Value::Texts(super::mod_source_names())),
+            ("mod-destination-names".to_owned(), Value::Texts(super::mod_destination_names())),
+            ("mod-slots".to_owned(), Value::Rows(rows)),
+        ]);
         values
     }
 
@@ -1858,11 +2620,6 @@ mod faceplate_states {
         wav(Store::I16, 48_000, &mono(&samples))
     }
 
-    /// The amp envelope at a new instance's values, as knob positions: 5 ms,
-    /// 200 ms, full sustain and 20 ms on their 1 ms to 10 s log ranges.
-    const AMP_DEFAULTS: [(&str, f32); 4] =
-        [("amp-attack", 0.1747), ("amp-decay", 0.5753), ("amp-sustain", 1.0), ("amp-release", 0.3253)];
-
     fn states() -> Vec<(&'static str, Vec<(String, Value)>)> {
         // A new instance: every parameter at its default, silent.
         let mut new_instance = vec![("table-names".to_owned(), Value::Texts(super::table_names()))];
@@ -1879,7 +2636,7 @@ mod faceplate_states {
             ("filter-1-drive", 0.0),
             ("level", 0.8),
         ]));
-        new_instance.extend(numbers(&AMP_DEFAULTS));
+        new_instance.extend(modulation_and_effects(&StratumParams::default(), 0, 0));
         new_instance.extend(meter(-100.0, -100.0));
         new_instance.extend(numbers(&[("osc-a-mode", 0.0), ("osc-b-mode", 0.0)]));
         new_instance.extend(warp_and_unison(&StratumParams::default()));
@@ -1914,7 +2671,7 @@ mod faceplate_states {
             ("filter-1-drive", 0.3),
             ("level", 0.8),
         ]));
-        tables.extend(numbers(&AMP_DEFAULTS));
+        tables.extend(modulation_and_effects(&StratumParams::default(), 0, 0));
         tables.extend(meter(-9.0, -4.0));
         tables.extend(numbers(&[("osc-a-mode", 0.0), ("osc-b-mode", 0.0)]));
         tables.extend(warp_and_unison(&warped));
@@ -1936,7 +2693,7 @@ mod faceplate_states {
             ("filter-1-drive", 0.6),
             ("level", 0.9),
         ]));
-        filter.extend(numbers(&AMP_DEFAULTS));
+        filter.extend(modulation_and_effects(&StratumParams::default(), 0, 0));
         filter.extend(meter(-3.0, -1.0));
         filter.extend(numbers(&[("osc-a-mode", 0.0), ("osc-b-mode", 0.0)]));
         filter.extend(warp_and_unison(&StratumParams::default()));
@@ -1966,7 +2723,7 @@ mod faceplate_states {
             ("filter-1-drive", 0.0),
             ("level", 0.8),
         ]));
-        granular.extend(numbers(&AMP_DEFAULTS));
+        granular.extend(modulation_and_effects(&params, 0, 0));
         granular.extend(meter(-30.0, -28.0));
         granular.extend(warp_and_unison(&params));
         granular.extend(grain_section(&params, 0, &chord(&[48, 55, 64]), 24_000));
@@ -1995,10 +2752,79 @@ mod faceplate_states {
             ("filter-1-drive", 0.0),
             ("level", 0.8),
         ]));
-        sample.extend(numbers(&AMP_DEFAULTS));
+        sample.extend(modulation_and_effects(&params, 0, 0));
         sample.extend(meter(-24.0, -20.0));
         sample.extend(warp_and_unison(&params));
         sample.extend(grain_section(&params, 1, &chord(&[60, 67]), 24_000));
+
+        // Modulation and effects: ENV 2 shown, LFO 2 shown as a falling saw,
+        // the macros up, five routes in the matrix, filter 2 on in parallel,
+        // the reverb and the delay on, and the voice mode on LEGATO.
+        let modulated = with_tables(TableChoice::ResonantSaw, TableChoice::GlassHarmonics);
+        for (p, value) in [
+            (P::OscBLevel, 0.5),
+            (P::Filt2On, 1.0),
+            (P::Filt2Routing, 1.0),
+            (P::Filt2Cutoff, 2_400.0),
+            (P::Filt2Resonance, 0.65),
+            (P::Filt2Drive, 0.4),
+            (P::Env2Attack, 0.04),
+            (P::Env2Decay, 0.9),
+            (P::Env2Sustain, 0.3),
+            (P::Env2Release, 1.5),
+            (P::Lfo2Rate, 4.0),
+            (P::Lfo2Depth, 0.8),
+            (P::Lfo2Phase, 90.0),
+            (P::Lfo2Shape, 3.0),
+            (P::Macro1, 0.7),
+            (P::Macro2, 0.25),
+            (P::ReverbOn, 1.0),
+            (P::ReverbSize, 0.7),
+            (P::ReverbDecay, 4.0),
+            (P::ReverbTone, -0.3),
+            (P::ReverbMix, 0.35),
+            (P::DelayOn, 1.0),
+            (P::DelayTime, 250.0),
+            (P::DelayFeedback, 0.5),
+            (P::DelayTone, 0.2),
+            (P::DelayMix, 0.25),
+            (P::VoiceMode, 2.0),
+        ] {
+            modulated.set_plain(p.id(), value);
+        }
+        let index = |i: usize| f64::from(u32::try_from(i).expect("a choice"));
+        for (slot, source, destination, amount) in [
+            (0, ModSource::Lfo2, ModDestination::Filter2Cutoff, 0.45),
+            (1, ModSource::Env2, ModDestination::OscAWarpAmount, 0.6),
+            (2, ModSource::Macro1, ModDestination::OscBPosition, -0.4),
+            (3, ModSource::Velocity, ModDestination::Filter1Cutoff, 0.3),
+            (4, ModSource::Wheel, ModDestination::Lfo2Depth, 0.8),
+        ] {
+            let base = 800 + 10 * slot;
+            modulated.set_plain(base, index(source.to_index()));
+            modulated.set_plain(base + 1, index(destination.to_index()));
+            modulated.set_plain(base + 2, amount);
+        }
+        let mut modulation = vec![("table-names".to_owned(), Value::Texts(super::table_names()))];
+        modulation.extend(oscillator("a", TableChoice::ResonantSaw, 0.25));
+        modulation.extend(oscillator("b", TableChoice::GlassHarmonics, 0.6));
+        modulation.extend(numbers(&[
+            ("osc-a-level", 0.8),
+            ("osc-b-level", 0.5),
+            ("sub-level", 0.0),
+            ("noise-level", 0.0),
+            ("filter-1-type", 0.0),
+            ("filter-1-cutoff", 0.8),
+            ("filter-1-resonance", 0.2),
+            ("filter-1-drive", 0.0),
+            ("level", 0.8),
+            ("osc-a-mode", 0.0),
+            ("osc-b-mode", 0.0),
+        ]));
+        modulation.extend(meter(-12.0, -8.0));
+        modulation.extend(warp_and_unison(&modulated));
+        modulation.extend(modulation_and_effects(&modulated, 1, 1));
+        modulation.extend(grain_section(&modulated, 0, &[], 256));
 
         vec![
             ("live-new-instance", new_instance),
@@ -2006,6 +2832,7 @@ mod faceplate_states {
             ("live-filter", filter),
             ("live-granular", granular),
             ("live-sample-frozen", sample),
+            ("live-modulation", modulation),
         ]
     }
 

@@ -91,6 +91,52 @@ export enum Control {
     grain-b-window,
     grain-a-freeze,
     grain-b-freeze,
+    // Filter 2: its routing keys, knobs and power LED.
+    filter-2-routing,
+    filter-2-cutoff,
+    filter-2-resonance,
+    filter-2-drive,
+    filter-2-on,
+    // ENV 2 and ENV 3, for the ENV section's keys 2 and 3.
+    env-2-attack,
+    env-2-decay,
+    env-2-sustain,
+    env-2-release,
+    env-3-attack,
+    env-3-decay,
+    env-3-sustain,
+    env-3-release,
+    // The LFOs, for the LFO section's keys 1 to 3: its knobs, and its shape,
+    // which a click on its screen steps.
+    lfo-1-rate,
+    lfo-1-depth,
+    lfo-1-phase,
+    lfo-1-shape,
+    lfo-2-rate,
+    lfo-2-depth,
+    lfo-2-phase,
+    lfo-2-shape,
+    lfo-3-rate,
+    lfo-3-depth,
+    lfo-3-phase,
+    lfo-3-shape,
+    macro-1,
+    macro-2,
+    macro-3,
+    macro-4,
+    // The effects' knobs and power LEDs.
+    reverb-size,
+    reverb-decay,
+    reverb-tone,
+    reverb-mix,
+    reverb-on,
+    delay-time,
+    delay-feedback,
+    delay-tone,
+    delay-mix,
+    delay-on,
+    // The MASTER section's POLY, MONO and LEGATO keys.
+    voice-mode,
 }
 
 // What a wired control does to its parameter. src/editor.rs passes it on to
@@ -108,6 +154,36 @@ export global Gestures {
 // and loads it into the slot, 0 for Osc A and 1 for Osc B.
 export global SampleLoad {
     callback load(int);
+}
+
+// The MOD MATRIX's 16 slots, numbered from 0, and dragging a modulation
+// source onto a knob. src/editor.rs passes the edits on to the host as
+// parameter gestures on the slot's Source, Destination and Amount.
+export global ModMatrix {
+    // A slot's Source (field 0) or Destination (field 1) set to the choice
+    // at `index`, as one whole gesture.
+    callback chosen(int /* slot */, int /* field */, int /* index */);
+    // A slot's Amount dragged: begun, each move's amount as a position 0
+    // to 1 over its -100 to +100 range, and ended.
+    callback began(int);
+    callback moved(int, float);
+    callback ended(int);
+
+    // While a source key is dragged: the source (its Source choice index)
+    // and where the pointer is in the window, in the window's pixels. The
+    // faceplate is scaled by `zoom` in the window.
+    in-out property <bool> dragging: false;
+    in-out property <int> source: 0;
+    in-out property <length> pointer-x;
+    in-out property <length> pointer-y;
+    in-out property <float> zoom: 1;
+    // The knob the pointer is over, if a slot can move its parameter.
+    in-out property <Control> target: Control.unwired;
+    // Whether a slot can move the parameter `Control` drives.
+    pure callback accepts(Control) -> bool;
+    // The source let go over the knob: src/editor.rs routes the source to
+    // the knob's parameter in the first free slot.
+    callback dropped(int /* source */, Control);
 }
 
 // Engraved light grey lettering: the dark cut shows one pixel above it.
@@ -273,6 +349,22 @@ export component Dial inherits Rectangle {
     pure function px(a: angle, r: float) -> float { 50 + r * cos(a) }
     pure function py(a: angle, r: float) -> float { 50 + r * sin(a) }
 
+    // A modulation source is being dragged over this knob, and a mod slot
+    // can move its parameter: letting go routes the source to it.
+    property <bool> drop-target: ModMatrix.dragging && root.param != Control.unwired
+        && ModMatrix.pointer-x >= root.absolute-position.x
+        && ModMatrix.pointer-x < root.absolute-position.x + root.width * ModMatrix.zoom
+        && ModMatrix.pointer-y >= root.absolute-position.y
+        && ModMatrix.pointer-y < root.absolute-position.y + root.height * ModMatrix.zoom
+        && ModMatrix.accepts(root.param);
+    changed drop-target => {
+        if self.drop-target {
+            ModMatrix.target = root.param;
+        } else if ModMatrix.target == root.param {
+            ModMatrix.target = Control.unwired;
+        }
+    }
+
     // The unlit channel the arc sits in.
     for track in [{ ink: #000000, w: 5px }, { ink: StratumTheme.led-off, w: 2px }]: Path {
         x: -track.w / 2;
@@ -373,6 +465,19 @@ export component Dial inherits Rectangle {
         stroke-line-cap: round;
         MoveTo { x: root.px(root.turn, 15); y: root.py(root.turn, 15); }
         LineTo { x: root.px(root.turn, 31); y: root.py(root.turn, 31); }
+    }
+
+    // Lit round the knob while a dragged source would be dropped on it.
+    if root.drop-target: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: self.width / 2;
+        border-width: 1.5px;
+        border-color: StratumTheme.led;
+        drop-shadow-blur: 8px;
+        drop-shadow-color: StratumTheme.led;
     }
 
     touch := TouchArea {
@@ -629,16 +734,32 @@ export component Stepper inherits Rectangle {
 
 // One section's title row: an optional power LED and the engraved name, over
 // the line engraved in the enclosure texture. The LED is lit unless `lit` is
-// false.
+// false. With a `power-param`, the LED is the section's power switch: a click
+// on it turns the section on or off, as one whole gesture on the parameter,
+// 1 for on and 0 for off.
 export component Section inherits Rectangle {
     in property <string> title: "";
     in property <bool> led: false;
-    in property <bool> lit: true;
+    in-out property <bool> lit: true;
+    in property <Control> power-param: Control.unwired;
 
     if root.led: Led {
         x: 14px;
         y: 9px;
         on: root.lit;
+    }
+
+    // The switch draws nothing of its own.
+    if root.led && root.power-param != Control.unwired: TouchArea {
+        x: 8px;
+        y: 3px;
+        width: 20px;
+        height: 20px;
+        mouse-cursor: pointer;
+        clicked => {
+            root.lit = !root.lit;
+            Gestures.chosen(root.power-param, root.lit ? 1 : 0);
+        }
     }
 
     Engraved {

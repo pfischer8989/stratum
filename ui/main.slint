@@ -4,25 +4,34 @@
 // The controls that have a parameter drive it (the properties on AppWindow
 // below): Osc A and Osc B Table, Mode, Position, Warp (the knob and the mode
 // name above it), Unison and Level, SUB and NOISE, the GRAIN section's keys,
-// knobs and FREEZE, filter 1's type keys, Cutoff, Res
-// and Drive, ENV 1's knobs (the amp envelope) and the master Level. The
-// editor glue in src/editor.rs keeps them in step with the host. It also
-// draws the oscillator screens from the factory tables, the grain screen from
-// the grains playing, and drives the MASTER meter from the output; filter 1's
-// screen draws its own response. Every other knob, key and screen is a
-// placeholder for a later phase: it moves, but it is wired to nothing and
-// forgotten when the editor closes. The placeholder screens, and the
-// oscillator and grain screens until the editor draws them, show the stand-in
-// pictures in placeholder.slint.
+// knobs and FREEZE, filter 1's type keys, Cutoff, Res and Drive, filter 2's
+// routing keys, knobs and power LED, the ENV section's keys and knobs (ENV 1,
+// the amp envelope, ENV 2 and ENV 3), the LFO section's keys, knobs and
+// screen, the macros, the mod matrix's slots and source keys, the reverb's
+// and the delay's knobs and power LEDs, the master Level and the voice mode
+// keys. The editor glue in src/editor.rs keeps them in step with the host. It
+// also draws the oscillator screens from the factory tables, the grain
+// screen from the grains playing, and drives the MASTER meter from the
+// output; the filter screens draw their own responses and the LFO screen its
+// shape. The oscillator and grain screens show the stand-in pictures in
+// placeholder.slint until the editor draws them.
 import {
-    BigKey, Control, Dial, Emblem, Engraved, Gestures, Keys, Knob, Ladder, Led, LedText, MakerMark, PushKey,
-    Readout, SampleLoad, Screen, Section, Stepper, StratumTheme, WideKnob, Wordmark
+    BigKey, Control, Dial, Emblem, Engraved, Gestures, Keys, Knob, Ladder, Led, LedText, MakerMark, ModMatrix,
+    PushKey, Readout, SampleLoad, Screen, Section, Stepper, StratumTheme, WideKnob, Wordmark
 } from "widgets.slint";
 import { Grain, Placeholder } from "placeholder.slint";
 
 // For src/editor.rs.
-export { Control, Gestures, SampleLoad } from "widgets.slint";
+export { Control, Gestures, ModMatrix, SampleLoad } from "widgets.slint";
 export { Grain } from "placeholder.slint";
+
+// One mod matrix slot: its Source and Destination as choice indexes (0 for
+// none) and its Amount, -1 to 1.
+export struct ModRow {
+    source: int,
+    destination: int,
+    amount: float,
+}
 
 import "NotoSans-Regular.ttf";
 import "NotoSans-Bold.ttf";
@@ -468,12 +477,14 @@ component Granular inherits Section {
 // Filter 1 or 2: the response curve and three knobs.
 //
 // The screen draws the filter's response from 20 Hz at the left to 20 kHz at
-// the right, 0 dB a little above the middle: the state-variable filter's
-// (src/filter.rs) low pass, high pass, band pass or notch at the cutoff, with
-// the resonance's Q, 0.71 at none to 20 at full. The points crowd round the
-// cutoff, so a sharp resonant peak or notch is drawn whole. Drive saturates
-// the filter's input, which leaves the response as it is: the trace glows
-// hotter with it instead.
+// the right, 0 dB a little above the middle. Filter 1's is the state-variable
+// filter's (src/filter.rs) low pass, high pass, band pass or notch at the
+// cutoff, with the resonance's Q, 0.71 at none to 20 at full. Filter 2's is
+// the ladder's four-pole low pass, its feedback 0 at no resonance to 3.8 at
+// full, which lifts the cutoff and takes the lows down as it rises. The
+// points crowd round the cutoff, so a sharp resonant peak or notch is drawn
+// whole. Drive saturates the filter's input, which leaves the response as it
+// is: the trace glows hotter with it instead.
 component Filter inherits Section {
     in property <[string]> kinds;
     in property <length> key: 26px;
@@ -481,8 +492,8 @@ component Filter inherits Section {
     in-out property <float> cutoff: 0.6;
     in-out property <float> resonance: 0.3;
     in-out property <float> drive: 0.1;
-    // Which response the screen draws, as filter 1's type keys pick them:
-    // low pass, high pass, band pass or notch.
+    // Which response the screen draws: as filter 1's type keys pick them,
+    // low pass, high pass, band pass or notch; or 4, the ladder.
     in property <int> response: root.kind;
     // The parameters the type keys and the knobs drive.
     in property <Control> kind-param: Control.unwired;
@@ -492,6 +503,8 @@ component Filter inherits Section {
     property <float> hz: 20 * pow(1000, root.cutoff);
     // The damping, 1 / Q.
     property <float> damping: 1 / (0.70710678 * pow(20 / 0.70710678, clamp(root.resonance, 0, 1)));
+    // The ladder's feedback.
+    property <float> feedback: 3.8 * clamp(root.resonance, 0, 1);
     // Where the cutoff is across the screen.
     property <float> knee: 66 * clamp(root.cutoff, 0, 1);
 
@@ -499,10 +512,20 @@ component Filter inherits Section {
     pure function at(offset: float) -> float {
         clamp(root.knee + offset, 0, 66)
     }
+    // The ladder's response is 1 / ((1 + jw)^4 + feedback): its real and
+    // imaginary parts.
+    pure function ladder-re(w: float) -> float {
+        (1 - w * w) * (1 - w * w) - 4 * w * w + root.feedback
+    }
+    pure function ladder-im(w: float) -> float {
+        4 * w * (1 - w * w)
+    }
     // The response's gain at `w`, the frequency over the cutoff.
     pure function gain(w: float) -> float {
-        (root.response == 1 ? w * w : root.response == 2 ? root.damping * w : root.response == 3 ? abs(1 - w * w) : 1)
-            / sqrt((1 - w * w) * (1 - w * w) + root.damping * root.damping * w * w)
+        root.response == 4
+            ? 1 / sqrt(root.ladder-re(w) * root.ladder-re(w) + root.ladder-im(w) * root.ladder-im(w))
+            : (root.response == 1 ? w * w : root.response == 2 ? root.damping * w : root.response == 3 ? abs(1 - w * w) : 1)
+                / sqrt((1 - w * w) * (1 - w * w) + root.damping * root.damping * w * w)
     }
     // The height of the curve at `x` across the screen: 0 dB at 28, 0.75 a dB.
     pure function height-at(x: float) -> float {
@@ -589,9 +612,12 @@ component Filter inherits Section {
     Knob { x: 196px; y: 28px; label: "DRIVE"; value <=> root.drive; param: root.drive-param; }
 }
 
-// The three envelopes, one shown at a time. ENV 1 is the amp envelope, which
-// the knobs drive; ENV 2 and 3 come in a later phase, so their keys stay unlit.
+// The three envelopes, one shown at a time: the keys pick which, and the
+// knobs drive it and show its values. ENV 1 is the amp envelope; ENV 2 and 3
+// are modulation sources for the mod matrix.
 component Envelopes inherits Section {
+    // 0 for ENV 1, 1 for ENV 2, 2 for ENV 3.
+    in-out property <int> envelope: 0;
     in-out property <float> attack: 0.22;
     in-out property <float> decay: 0.45;
     in-out property <float> sustain: 0.6;
@@ -614,7 +640,7 @@ component Envelopes inherits Section {
         y: 5px;
         key: 26px;
         names: ["1", "2", "3"];
-        locked: true;
+        current <=> root.envelope;
     }
 
     Screen {
@@ -654,23 +680,82 @@ component Envelopes inherits Section {
         }
     }
 
-    Knob { x: 85px; y: 28px; width: 41px; dial: 38px; label: "ATK"; value <=> root.attack; param: Control.amp-attack; value-text: root.time(self.value); }
-    Knob { x: 126px; y: 28px; width: 41px; dial: 38px; label: "DEC"; value <=> root.decay; param: Control.amp-decay; value-text: root.time(self.value); }
-    Knob { x: 167px; y: 28px; width: 41px; dial: 38px; label: "SUS"; value <=> root.sustain; param: Control.amp-sustain; }
-    Knob { x: 208px; y: 28px; width: 41px; dial: 38px; label: "REL"; value <=> root.release; param: Control.amp-release; value-text: root.time(self.value); }
+    Knob {
+        x: 85px; y: 28px; width: 41px; dial: 38px;
+        label: "ATK";
+        value <=> root.attack;
+        param: root.envelope == 1 ? Control.env-2-attack : root.envelope == 2 ? Control.env-3-attack : Control.amp-attack;
+        value-text: root.time(self.value);
+    }
+    Knob {
+        x: 126px; y: 28px; width: 41px; dial: 38px;
+        label: "DEC";
+        value <=> root.decay;
+        param: root.envelope == 1 ? Control.env-2-decay : root.envelope == 2 ? Control.env-3-decay : Control.amp-decay;
+        value-text: root.time(self.value);
+    }
+    Knob {
+        x: 167px; y: 28px; width: 41px; dial: 38px;
+        label: "SUS";
+        value <=> root.sustain;
+        param: root.envelope == 1 ? Control.env-2-sustain : root.envelope == 2 ? Control.env-3-sustain : Control.amp-sustain;
+    }
+    Knob {
+        x: 208px; y: 28px; width: 41px; dial: 38px;
+        label: "REL";
+        value <=> root.release;
+        param: root.envelope == 1 ? Control.env-2-release : root.envelope == 2 ? Control.env-3-release : Control.amp-release;
+        value-text: root.time(self.value);
+    }
 }
 
-// The three LFOs, one shown at a time.
+// The three LFOs, one shown at a time: the keys pick which, and the knobs
+// drive it and show its values. The screen draws two cycles of its shape, as
+// deep as its depth and moved along by its phase. A click on the screen steps
+// it on to the next shape, round past the last, and a right click back to the
+// one before, each as one whole gesture.
 component Lfos inherits Section {
+    // 0 for LFO 1, 1 for LFO 2, 2 for LFO 3.
+    in-out property <int> lfo: 0;
+    in-out property <float> rate: 0.42;
+    in-out property <float> depth: 0.5;
+    in-out property <float> phase: 0;
+    // Sine, triangle, saw up, saw down, square or sample and hold, as the
+    // LFO Shape parameters list them.
+    in-out property <int> shape: 0;
+    in property <int> shapes: 6;
+    // RATE: 0.01 Hz to 50 Hz on a log scale.
+    property <float> hz: 0.01 * pow(5000, clamp(root.rate, 0, 1));
+
+    // The shape at `t` cycles along, -1 to 1. Sample and hold is drawn as
+    // four held values a cycle, a pattern that stands for its random ones.
+    pure function wave(t: float) -> float {
+        root.shape == 1 ? 1 - 4 * abs(mod(t + 0.25, 1) - 0.5)
+            : root.shape == 2 ? 2 * mod(t, 1) - 1
+            : root.shape == 3 ? 1 - 2 * mod(t, 1)
+            : root.shape == 4 ? (mod(t, 1) < 0.5 ? 1 : -1)
+            : root.shape == 5 ? [0.2, 0.9, -0.4, 0.5, -0.9, -0.1, 0.7, -0.6][mod(floor(t * 4), 8)]
+            : sin(t * 360deg)
+    }
+    // The trace's height at point `p` of 60 across the screen.
+    pure function y-at(p: float) -> float {
+        30 - 19.2 * clamp(root.depth, 0, 1) * root.wave(2 * p / 60 + clamp(root.phase, 0, 1))
+    }
+    function step-shape(by: int) {
+        root.shape = mod(root.shape + by + root.shapes, root.shapes);
+        Gestures.chosen(root.lfo == 1 ? Control.lfo-2-shape : root.lfo == 2 ? Control.lfo-3-shape : Control.lfo-1-shape, root.shape);
+    }
+
     width: 258px;
     height: 102px;
     title: "LFO";
 
-    select := Keys {
+    Keys {
         x: parent.width - self.width - 13px;
         y: 5px;
         key: 26px;
         names: ["1", "2", "3"];
+        current <=> root.lfo;
     }
 
     Screen {
@@ -680,35 +765,161 @@ component Lfos inherits Section {
         height: 60px;
         columns: 4;
         rows: 2;
-        Trace {
-            width: 66px;
-            height: 60px;
-            commands: Placeholder.lfo-shapes[select.current];
+
+        for stroke in [
+            { ink: StratumTheme.led-bloom, w: 6px },
+            { ink: StratumTheme.led, w: 1.8px },
+            { ink: StratumTheme.led-hot, w: 0.7px }
+        ]: Path {
+            x: -stroke.w / 2;
+            y: -stroke.w / 2;
+            width: parent.width + stroke.w;
+            height: parent.height + stroke.w;
+            viewbox-x: 0; viewbox-y: 0;
+            viewbox-width: 66; viewbox-height: 60;
+            stroke: stroke.ink;
+            stroke-width: stroke.w;
+            stroke-line-join: round;
+            MoveTo { x: 5; y: root.y-at(0); }
+            LineTo { x: 5.9333; y: root.y-at(1); }
+            LineTo { x: 6.8667; y: root.y-at(2); }
+            LineTo { x: 7.8; y: root.y-at(3); }
+            LineTo { x: 8.7333; y: root.y-at(4); }
+            LineTo { x: 9.6667; y: root.y-at(5); }
+            LineTo { x: 10.6; y: root.y-at(6); }
+            LineTo { x: 11.5333; y: root.y-at(7); }
+            LineTo { x: 12.4667; y: root.y-at(8); }
+            LineTo { x: 13.4; y: root.y-at(9); }
+            LineTo { x: 14.3333; y: root.y-at(10); }
+            LineTo { x: 15.2667; y: root.y-at(11); }
+            LineTo { x: 16.2; y: root.y-at(12); }
+            LineTo { x: 17.1333; y: root.y-at(13); }
+            LineTo { x: 18.0667; y: root.y-at(14); }
+            LineTo { x: 19; y: root.y-at(15); }
+            LineTo { x: 19.9333; y: root.y-at(16); }
+            LineTo { x: 20.8667; y: root.y-at(17); }
+            LineTo { x: 21.8; y: root.y-at(18); }
+            LineTo { x: 22.7333; y: root.y-at(19); }
+            LineTo { x: 23.6667; y: root.y-at(20); }
+            LineTo { x: 24.6; y: root.y-at(21); }
+            LineTo { x: 25.5333; y: root.y-at(22); }
+            LineTo { x: 26.4667; y: root.y-at(23); }
+            LineTo { x: 27.4; y: root.y-at(24); }
+            LineTo { x: 28.3333; y: root.y-at(25); }
+            LineTo { x: 29.2667; y: root.y-at(26); }
+            LineTo { x: 30.2; y: root.y-at(27); }
+            LineTo { x: 31.1333; y: root.y-at(28); }
+            LineTo { x: 32.0667; y: root.y-at(29); }
+            LineTo { x: 33; y: root.y-at(30); }
+            LineTo { x: 33.9333; y: root.y-at(31); }
+            LineTo { x: 34.8667; y: root.y-at(32); }
+            LineTo { x: 35.8; y: root.y-at(33); }
+            LineTo { x: 36.7333; y: root.y-at(34); }
+            LineTo { x: 37.6667; y: root.y-at(35); }
+            LineTo { x: 38.6; y: root.y-at(36); }
+            LineTo { x: 39.5333; y: root.y-at(37); }
+            LineTo { x: 40.4667; y: root.y-at(38); }
+            LineTo { x: 41.4; y: root.y-at(39); }
+            LineTo { x: 42.3333; y: root.y-at(40); }
+            LineTo { x: 43.2667; y: root.y-at(41); }
+            LineTo { x: 44.2; y: root.y-at(42); }
+            LineTo { x: 45.1333; y: root.y-at(43); }
+            LineTo { x: 46.0667; y: root.y-at(44); }
+            LineTo { x: 47; y: root.y-at(45); }
+            LineTo { x: 47.9333; y: root.y-at(46); }
+            LineTo { x: 48.8667; y: root.y-at(47); }
+            LineTo { x: 49.8; y: root.y-at(48); }
+            LineTo { x: 50.7333; y: root.y-at(49); }
+            LineTo { x: 51.6667; y: root.y-at(50); }
+            LineTo { x: 52.6; y: root.y-at(51); }
+            LineTo { x: 53.5333; y: root.y-at(52); }
+            LineTo { x: 54.4667; y: root.y-at(53); }
+            LineTo { x: 55.4; y: root.y-at(54); }
+            LineTo { x: 56.3333; y: root.y-at(55); }
+            LineTo { x: 57.2667; y: root.y-at(56); }
+            LineTo { x: 58.2; y: root.y-at(57); }
+            LineTo { x: 59.1333; y: root.y-at(58); }
+            LineTo { x: 60.0667; y: root.y-at(59); }
+            LineTo { x: 61; y: root.y-at(60); }
+        }
+
+        // The screen is the shape's selector. It draws nothing of its own.
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.step-shape(1); }
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
+                    root.step-shape(-1);
+                }
+            }
         }
     }
 
     Knob {
         x: 88px; y: 28px;
         label: "RATE";
-        value: 0.42;
-        value-text: round(5 * pow(400, self.value)) / 100 + "Hz";
+        value <=> root.rate;
+        param: root.lfo == 1 ? Control.lfo-2-rate : root.lfo == 2 ? Control.lfo-3-rate : Control.lfo-1-rate;
+        value-text: (root.hz < 1 ? round(root.hz * 100) / 100 : root.hz < 10 ? round(root.hz * 10) / 10 : round(root.hz)) + "Hz";
     }
-    Knob { x: 142px; y: 28px; label: "DEPTH"; value: 0.5; }
-    Knob { x: 196px; y: 28px; label: "PHASE"; value: 0; value-text: round(self.value * 360) + "°"; }
+    Knob {
+        x: 142px; y: 28px;
+        label: "DEPTH";
+        value <=> root.depth;
+        param: root.lfo == 1 ? Control.lfo-2-depth : root.lfo == 2 ? Control.lfo-3-depth : Control.lfo-1-depth;
+    }
+    Knob {
+        x: 196px; y: 28px;
+        label: "PHASE";
+        value <=> root.phase;
+        param: root.lfo == 1 ? Control.lfo-2-phase : root.lfo == 2 ? Control.lfo-3-phase : Control.lfo-1-phase;
+        value-text: round(self.value * 360) + "°";
+    }
 }
 
-// One slot of the mod matrix. An empty source is a free slot.
+// One slot of the mod matrix: its number, source, destination and amount.
+// A click on the source or the destination steps it on to the next choice,
+// round past the last, a right click back to the one before, and the mouse
+// wheel either way, each step one whole gesture; a source stepped round to
+// none frees the slot. A drag along the amount sets it, and a double click
+// puts it back to 0.
 component Slot inherits Rectangle {
-    in property <string> number;
-    in property <string> source;
-    in property <string> target;
+    // The slot, from 0.
+    in property <int> index;
+    // Its Source and Destination choice indexes, 0 for none, and its
+    // Amount, -1 to 1.
+    in property <int> source;
+    in property <int> destination;
     in property <float> amount;
-    property <bool> used: root.source != "";
+    // The sources' and destinations' names, by choice index.
+    in property <[string]> sources;
+    in property <[string]> destinations;
+    property <bool> used: root.source > 0;
+    // A drag of the amount: where it started and where it is.
+    property <bool> dragging: false;
+    property <float> start: 0;
+    property <float> dragged: 0;
+    property <float> shown: root.dragging ? root.dragged : clamp(root.amount, -1, 1);
 
-    LedText { x: 8px; height: 100%; text: root.number; color: root.used ? StratumTheme.led-dim : #7d2a27; }
+    // Steps the Source (field 0) or the Destination (field 1) by `by`,
+    // round past the ends.
+    function step(field: int, by: int) {
+        let count = field == 0 ? root.sources.length : root.destinations.length;
+        let now = field == 0 ? root.source : root.destination;
+        if count > 0 {
+            ModMatrix.chosen(root.index, field, mod(now + by + count, count));
+        }
+    }
+
+    LedText {
+        x: 8px;
+        height: 100%;
+        text: (root.index < 9 ? "0" : "") + (root.index + 1);
+        color: root.used ? StratumTheme.led-dim : #7d2a27;
+    }
     if !root.used: LedText { x: 30px; height: 100%; text: "— —"; color: #7d2a27; }
     if root.used: Rectangle {
-        LedText { x: 30px; height: 100%; text: root.source; }
+        LedText { x: 30px; height: 100%; text: root.sources[root.source]; }
         Path {
             x: 75px;
             y: (parent.height - 7px) / 2;
@@ -719,7 +930,12 @@ component Slot inherits Rectangle {
             fill: StratumTheme.led-dim;
             commands: "M 0 0 L 8 3.5 L 0 7 Z";
         }
-        LedText { x: 92px; height: 100%; text: root.target; }
+        LedText {
+            x: 92px;
+            height: 100%;
+            text: root.destination > 0 ? root.destinations[root.destination] : "— —";
+            color: root.destination > 0 ? StratumTheme.led-text : #7d2a27;
+        }
         // Amount, out from the centre.
         Rectangle {
             x: 160px;
@@ -728,8 +944,8 @@ component Slot inherits Rectangle {
             height: 4px;
             background: StratumTheme.led-off;
             Rectangle {
-                x: root.amount < 0 ? 28px + 28px * root.amount : 28px;
-                width: 28px * abs(root.amount);
+                x: root.shown < 0 ? 28px + 28px * root.shown : 28px;
+                width: 28px * abs(root.shown);
                 background: StratumTheme.led;
             }
             Rectangle { x: 27.5px; y: -2px; width: 1px; height: 8px; background: StratumTheme.led-hot; }
@@ -738,21 +954,120 @@ component Slot inherits Rectangle {
             x: 220px;
             width: 34px;
             height: 100%;
-            text: (root.amount > 0 ? "+" : "") + round(root.amount * 100);
+            text: (root.shown > 0 ? "+" : "") + round(root.shown * 100);
             horizontal-alignment: right;
+        }
+
+        // The destination's selector.
+        TouchArea {
+            x: 88px;
+            width: 70px;
+            mouse-cursor: pointer;
+            clicked => { root.step(1, 1); }
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
+                    root.step(1, -1);
+                }
+            }
+            scroll-event(ev) => {
+                if ev.delta-y > 0 {
+                    root.step(1, -1);
+                } else if ev.delta-y < 0 {
+                    root.step(1, 1);
+                }
+                accept
+            }
+        }
+        // The amount's slider.
+        TouchArea {
+            x: 156px;
+            width: parent.width - 156px;
+            mouse-cursor: ew-resize;
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                    root.start = root.shown;
+                    root.dragged = root.shown;
+                    root.dragging = true;
+                    ModMatrix.began(root.index);
+                } else if root.dragging && (ev.kind == PointerEventKind.cancel || (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)) {
+                    root.dragging = false;
+                    ModMatrix.ended(root.index);
+                }
+            }
+            moved => {
+                if self.pressed && root.dragging {
+                    root.dragged = clamp(root.start + (self.mouse-x - self.pressed-x) / 56px, -1, 1);
+                    ModMatrix.moved(root.index, (root.dragged + 1) / 2);
+                }
+            }
+            double-clicked => {
+                ModMatrix.began(root.index);
+                ModMatrix.moved(root.index, 0.5);
+                ModMatrix.ended(root.index);
+            }
+        }
+    }
+
+    // The source's selector, on the source's name or on the free slot's.
+    TouchArea {
+        x: 26px;
+        width: 47px;
+        mouse-cursor: pointer;
+        clicked => { root.step(0, 1); }
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
+                root.step(0, -1);
+            }
+        }
+        scroll-event(ev) => {
+            if ev.delta-y > 0 {
+                root.step(0, -1);
+            } else if ev.delta-y < 0 {
+                root.step(0, 1);
+            }
+            accept
         }
     }
 }
 
-// The mod matrix: the sources (lit when a slot uses one), and all 16 slots.
+// The mod matrix: the sources, each lit when a slot routes it somewhere, and
+// all 16 slots. A source's key can be dragged onto a knob: let go there, it
+// routes the source to the knob's parameter in the first free slot.
 component Matrix inherits Section {
-    property <[bool]> used-sources: [false, true, false, true, true, false, true, true, true, false, true, true, false, false, false];
+    // Each slot's source, destination and amount.
+    in property <[ModRow]> slots;
+    // The sources' and destinations' names, by choice index.
+    in property <[string]> sources;
+    in property <[string]> destinations;
+    // The source keys, in their order on the faceplate, each its Source
+    // choice index.
+    property <[int]> keys: [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 7, 12, 13, 14, 15];
+
+    // Whether a slot routes `source` somewhere: its key's LED.
+    pure function uses(source: int) -> bool {
+        (root.slots[0].source == source && root.slots[0].destination > 0)
+            || (root.slots[1].source == source && root.slots[1].destination > 0)
+            || (root.slots[2].source == source && root.slots[2].destination > 0)
+            || (root.slots[3].source == source && root.slots[3].destination > 0)
+            || (root.slots[4].source == source && root.slots[4].destination > 0)
+            || (root.slots[5].source == source && root.slots[5].destination > 0)
+            || (root.slots[6].source == source && root.slots[6].destination > 0)
+            || (root.slots[7].source == source && root.slots[7].destination > 0)
+            || (root.slots[8].source == source && root.slots[8].destination > 0)
+            || (root.slots[9].source == source && root.slots[9].destination > 0)
+            || (root.slots[10].source == source && root.slots[10].destination > 0)
+            || (root.slots[11].source == source && root.slots[11].destination > 0)
+            || (root.slots[12].source == source && root.slots[12].destination > 0)
+            || (root.slots[13].source == source && root.slots[13].destination > 0)
+            || (root.slots[14].source == source && root.slots[14].destination > 0)
+            || (root.slots[15].source == source && root.slots[15].destination > 0)
+    }
 
     width: 1068px;
     height: 90px;
     title: "MOD MATRIX";
 
-    for name[i] in ["ENV 1", "ENV 2", "ENV 3", "LFO 1", "LFO 2", "LFO 3", "VEL", "KEY", "WHEEL", "TOUCH", "RAND", "M1", "M2", "M3", "M4"]: Rectangle {
+    for key[i] in root.keys: Rectangle {
         x: 180px + i * 58.5px;
         y: 5px;
         width: 56px;
@@ -761,17 +1076,40 @@ component Matrix inherits Section {
         background: #000000a0;
         border-width: 1px;
         border-color: #000000;
-        Led { x: 5px; y: 4px; width: 7px; height: 7px; on: root.used-sources[i]; }
+        Led { x: 5px; y: 4px; width: 7px; height: 7px; on: root.uses(key); }
         Text {
             x: 13px;
             width: 40px;
             height: 100%;
-            text: name;
+            text: root.sources[key];
             font-size: 9px;
             font-weight: 700;
             color: StratumTheme.ink;
             horizontal-alignment: center;
             vertical-alignment: center;
+        }
+
+        // Drag the key onto a knob to route its source there.
+        TouchArea {
+            mouse-cursor: ModMatrix.dragging ? MouseCursor.grabbing : MouseCursor.grab;
+            moved => {
+                if self.pressed {
+                    ModMatrix.pointer-x = self.absolute-position.x + self.mouse-x * ModMatrix.zoom;
+                    ModMatrix.pointer-y = self.absolute-position.y + self.mouse-y * ModMatrix.zoom;
+                    if !ModMatrix.dragging && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px) {
+                        ModMatrix.source = key;
+                        ModMatrix.dragging = true;
+                    }
+                }
+            }
+            pointer-event(ev) => {
+                if ModMatrix.dragging && (ev.kind == PointerEventKind.cancel || (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)) {
+                    if ev.kind == PointerEventKind.up && ModMatrix.target != Control.unwired {
+                        ModMatrix.dropped(ModMatrix.source, ModMatrix.target);
+                    }
+                    ModMatrix.dragging = false;
+                }
+            }
         }
     }
 
@@ -782,53 +1120,50 @@ component Matrix inherits Section {
         height: 53px;
         columns: 4;
 
-        for slot[i] in [
-            { source: "LFO 1", target: "A POSITION", amount: 0.25 },
-            { source: "ENV 2", target: "F1 CUTOFF", amount: 0.4 },
-            { source: "VEL", target: "F1 CUTOFF", amount: 0.3 },
-            { source: "LFO 2", target: "SPRAY", amount: 0.18 },
-            { source: "WHEEL", target: "B WARP", amount: 0.6 },
-            { source: "KEY", target: "F2 CUTOFF", amount: -0.35 },
-            { source: "M1", target: "DENSITY", amount: 0.75 },
-            { source: "RAND", target: "B POSITION", amount: -0.12 },
-            { }, { }, { }, { }, { }, { }, { }, { }
-        ]: Slot {
+        for i in 16: Slot {
             x: mod(i, 4) * 261px;
             y: 2px + floor(i / 4) * 12.25px;
             width: 261px;
             height: 12.25px;
-            number: (i < 9 ? "0" : "") + (i + 1);
-            source: slot.source;
-            target: slot.target;
-            amount: slot.amount;
+            index: i;
+            source: root.slots[i].source;
+            destination: root.slots[i].destination;
+            amount: root.slots[i].amount;
+            sources: root.sources;
+            destinations: root.destinations;
         }
     }
 }
 
-// Reverb or delay: a power LED and four knobs.
+// Reverb or delay: a power LED, which a click switches, and four knobs.
 component Effect inherits Section {
     width: 258px;
     height: 104px;
     led: true;
 }
 
+// Four macro knobs: modulation sources for the mod matrix.
 component Macros inherits Section {
+    in-out property <float> macro-1: 0.65;
+    in-out property <float> macro-2: 0.3;
+    in-out property <float> macro-3: 0;
+    in-out property <float> macro-4: 0;
+
     width: 258px;
     height: 104px;
     title: "MACROS";
 
-    for name[i] in ["MACRO 1", "MACRO 2", "MACRO 3", "MACRO 4"]: Knob {
-        x: 13px + i * 58px;
-        y: 29px;
-        width: 58px;
-        label: name;
-        value: [0.65, 0.3, 0, 0][i];
-    }
+    Knob { x: 13px; y: 29px; width: 58px; label: "MACRO 1"; value <=> root.macro-1; param: Control.macro-1; }
+    Knob { x: 71px; y: 29px; width: 58px; label: "MACRO 2"; value <=> root.macro-2; param: Control.macro-2; }
+    Knob { x: 129px; y: 29px; width: 58px; label: "MACRO 3"; value <=> root.macro-3; param: Control.macro-3; }
+    Knob { x: 187px; y: 29px; width: 58px; label: "MACRO 4"; value <=> root.macro-4; param: Control.macro-4; }
 }
 
-// The master level, and the output meter.
+// The master level, the output meter, and the voice mode: POLY, MONO or
+// LEGATO.
 component Master inherits Section {
     in-out property <float> level;
+    in-out property <int> voice-mode: 0;
     // How far along each channel's LEDs are lit, 0 to 1, and where its
     // peak-hold LED is (0 for none).
     in property <float> meter-left: 0.66;
@@ -838,6 +1173,15 @@ component Master inherits Section {
     width: 258px;
     height: 104px;
     title: "MASTER";
+
+    Keys {
+        x: parent.width - self.width - 13px;
+        y: 5px;
+        key: 46px;
+        names: ["POLY", "MONO", "LEGATO"];
+        current <=> root.voice-mode;
+        param: Control.voice-mode;
+    }
 
     Dial {
         x: 14px;
@@ -895,10 +1239,46 @@ export component AppWindow inherits Window {
     in-out property <float> filter-1-cutoff: 0.6;
     in-out property <float> filter-1-resonance: 0.3;
     in-out property <float> filter-1-drive: 0.1;
-    in-out property <float> amp-attack: 0.22;
-    in-out property <float> amp-decay: 0.45;
-    in-out property <float> amp-sustain: 0.6;
-    in-out property <float> amp-release: 0.5;
+    // Filter 2: its routing (0 for SERIES, 1 for PARALLEL), knobs and power.
+    in-out property <int> filter-2-routing: 0;
+    in-out property <float> filter-2-cutoff: 0.82;
+    in-out property <float> filter-2-resonance: 0.12;
+    in-out property <float> filter-2-drive: 0.3;
+    in-out property <bool> filter-2-on: true;
+    // The ENV section: the envelope it shows (0 for ENV 1, the amp envelope,
+    // 1 for ENV 2, 2 for ENV 3), and that envelope's knobs.
+    in-out property <int> envelope: 0;
+    in-out property <float> env-attack: 0.22;
+    in-out property <float> env-decay: 0.45;
+    in-out property <float> env-sustain: 0.6;
+    in-out property <float> env-release: 0.5;
+    // The LFO section: the LFO it shows (0 to 2 for LFO 1 to 3), and that
+    // LFO's knobs and shape (an index into the LFO Shape parameter's list).
+    in-out property <int> lfo: 0;
+    in-out property <float> lfo-rate: 0.42;
+    in-out property <float> lfo-depth: 0.5;
+    in-out property <float> lfo-phase: 0;
+    in-out property <int> lfo-shape: 0;
+    // How many shapes an LFO has. The editor sets it from src/modulation.rs
+    // (LfoShape).
+    in property <int> lfo-shape-count: 6;
+    in-out property <float> macro-1: 0.65;
+    in-out property <float> macro-2: 0.3;
+    in-out property <float> macro-3: 0;
+    in-out property <float> macro-4: 0;
+    // The effects' knobs and power.
+    in-out property <float> reverb-size: 0.6;
+    in-out property <float> reverb-decay: 0.45;
+    in-out property <float> reverb-tone: 0.4;
+    in-out property <float> reverb-mix: 0.28;
+    in-out property <bool> reverb-on: true;
+    in-out property <float> delay-time: 0.38;
+    in-out property <float> delay-feedback: 0.35;
+    in-out property <float> delay-tone: 0.5;
+    in-out property <float> delay-mix: 0.18;
+    in-out property <bool> delay-on: true;
+    // 0 for POLY, 1 for MONO, 2 for LEGATO.
+    in-out property <int> voice-mode: 0;
     in-out property <float> level: 0.8;
     in-out property <int> osc-a-mode: 0;
     in-out property <int> osc-b-mode: 0;
@@ -960,6 +1340,36 @@ export component AppWindow inherits Window {
     // src/warp.rs (WarpMode); this list is what slint-viewer shows.
     in property <[string]> warp-names: ["OFF", "BEND", "SYNC", "FORMANT", "FM", "QUANTIZE", "SPECTRAL"];
 
+    // The mod matrix's 16 slots, in order, as the host has them. The editor
+    // sets them; these are the mockup's routes.
+    in property <[ModRow]> mod-slots: [
+        { source: 4, destination: 1, amount: 0.25 },
+        { source: 2, destination: 21, amount: 0.4 },
+        { source: 8, destination: 21, amount: 0.3 },
+        { source: 5, destination: 17, amount: 0.18 },
+        { source: 10, destination: 5, amount: 0.6 },
+        { source: 9, destination: 24, amount: -0.35 },
+        { source: 12, destination: 15, amount: 0.75 },
+        { source: 7, destination: 4, amount: -0.12 }
+    ];
+    // The modulation sources' and destinations' names as the matrix shows
+    // them, by their Source and Destination choice index; none is "". The
+    // editor sets them from src/editor.rs; these lists are what
+    // slint-viewer shows.
+    in property <[string]> mod-source-names: [
+        "", "ENV 1", "ENV 2", "ENV 3", "LFO 1", "LFO 2", "LFO 3", "RAND", "VEL", "KEY", "WHEEL", "TOUCH",
+        "M1", "M2", "M3", "M4"
+    ];
+    in property <[string]> mod-destination-names: [
+        "", "A POSITION", "A WARP", "A LEVEL", "B POSITION", "B WARP", "B LEVEL",
+        "A SIZE", "A DENSITY", "A GRAIN POS", "A SPRAY", "A FRM SPRAY", "A PITCH", "A SCATTER",
+        "B SIZE", "B DENSITY", "B GRAIN POS", "B SPRAY", "B FRM SPRAY", "B PITCH", "B SCATTER",
+        "F1 CUTOFF", "F1 RES", "F1 DRIVE", "F2 CUTOFF", "F2 RES", "F2 DRIVE", "SUB LEVEL", "NOISE LEVEL",
+        "AMP ATTACK", "AMP DECAY", "AMP SUSTAIN", "AMP RELEASE",
+        "E2 ATTACK", "E2 DECAY", "E2 SUSTAIN", "E2 RELEASE", "E3 ATTACK", "E3 DECAY", "E3 SUSTAIN", "E3 RELEASE",
+        "L1 RATE", "L1 DEPTH", "L2 RATE", "L2 DEPTH", "L3 RATE", "L3 DEPTH"
+    ];
+
     // ── Size ─────────────────────────────────────────────────
     // The host may give the editor any size from 550 x 350 to 2200 x 1400
     // (src/editor.rs). The faceplate is laid out once at its 1100 x 700 design
@@ -973,8 +1383,11 @@ export component AppWindow inherits Window {
     // for pixel and stays crisp. (The small offset keeps 1.5 from flooring to
     // 1.4375 on a rounding error.)
     property <float> zoom: max(0.5, min(2.0, floor(min(root.width / 1100px, root.height / 700px) * 16 + 0.001) / 16.0));
+    // Dragging a modulation source onto a knob works in the window's pixels.
+    init => { ModMatrix.zoom = root.zoom; }
+    changed zoom => { ModMatrix.zoom = root.zoom; }
 
-    Rectangle {
+    face := Rectangle {
         // Centred in the window on whole pixels, scaled about its top-left
         // corner.
         x: round((root.width - 1100px * root.zoom) / 2px) * 1px;
@@ -1120,45 +1533,122 @@ export component AppWindow inherits Window {
             title: "FILTER 2";
             kinds: ["SERIES", "PARALLEL"];
             key: 58px;
-            response: 0;
-            cutoff: 0.82;
-            resonance: 0.12;
-            drive: 0.3;
+            response: 4;
+            kind <=> root.filter-2-routing;
+            cutoff <=> root.filter-2-cutoff;
+            resonance <=> root.filter-2-resonance;
+            drive <=> root.filter-2-drive;
+            lit <=> root.filter-2-on;
+            kind-param: Control.filter-2-routing;
+            cutoff-param: Control.filter-2-cutoff;
+            resonance-param: Control.filter-2-resonance;
+            drive-param: Control.filter-2-drive;
+            power-param: Control.filter-2-on;
         }
         Envelopes {
             x: 556px; y: 378px;
-            attack <=> root.amp-attack;
-            decay <=> root.amp-decay;
-            sustain <=> root.amp-sustain;
-            release <=> root.amp-release;
+            envelope <=> root.envelope;
+            attack <=> root.env-attack;
+            decay <=> root.env-decay;
+            sustain <=> root.env-sustain;
+            release <=> root.env-release;
         }
-        Lfos { x: 826px; y: 378px; }
+        Lfos {
+            x: 826px; y: 378px;
+            lfo <=> root.lfo;
+            rate <=> root.lfo-rate;
+            depth <=> root.lfo-depth;
+            phase <=> root.lfo-phase;
+            shape <=> root.lfo-shape;
+            shapes: root.lfo-shape-count;
+        }
 
-        Matrix { x: 16px; y: 488px; }
+        Matrix {
+            x: 16px; y: 488px;
+            slots: root.mod-slots;
+            sources: root.mod-source-names;
+            destinations: root.mod-destination-names;
+        }
 
         Effect {
             x: 16px; y: 586px;
             title: "REVERB";
-            Knob { x: 13px; y: 29px; width: 58px; label: "SIZE"; value: 0.6; }
-            Knob { x: 71px; y: 29px; width: 58px; label: "DECAY"; value: 0.45; value-text: round(self.value * 120) / 10 + "s"; }
-            Knob { x: 129px; y: 29px; width: 58px; label: "TONE"; value: 0.4; bipolar: true; }
-            Knob { x: 187px; y: 29px; width: 58px; label: "MIX"; value: 0.28; }
+            lit <=> root.reverb-on;
+            power-param: Control.reverb-on;
+            Knob { x: 13px; y: 29px; width: 58px; label: "SIZE"; value <=> root.reverb-size; param: Control.reverb-size; }
+            Knob {
+                x: 71px; y: 29px; width: 58px;
+                label: "DECAY";
+                value <=> root.reverb-decay;
+                param: Control.reverb-decay;
+                // 0.3 s to 12 s on a log scale.
+                value-text: round(3 * pow(40, self.value)) / 10 + "s";
+            }
+            Knob { x: 129px; y: 29px; width: 58px; label: "TONE"; value <=> root.reverb-tone; param: Control.reverb-tone; bipolar: true; }
+            Knob { x: 187px; y: 29px; width: 58px; label: "MIX"; value <=> root.reverb-mix; param: Control.reverb-mix; }
         }
         Effect {
             x: 286px; y: 586px;
             title: "DELAY";
-            Knob { x: 13px; y: 29px; width: 58px; label: "TIME"; value: 0.38; value-text: round(self.value * 1000) + "ms"; }
-            Knob { x: 71px; y: 29px; width: 58px; label: "FEEDBACK"; value: 0.35; }
-            Knob { x: 129px; y: 29px; width: 58px; label: "TONE"; value: 0.5; bipolar: true; }
-            Knob { x: 187px; y: 29px; width: 58px; label: "MIX"; value: 0.18; }
+            lit <=> root.delay-on;
+            power-param: Control.delay-on;
+            Knob {
+                x: 13px; y: 29px; width: 58px;
+                label: "TIME";
+                value <=> root.delay-time;
+                param: Control.delay-time;
+                // 10 ms to 1000 ms on a log scale.
+                value-text: round(10 * pow(100, self.value)) + "ms";
+            }
+            Knob {
+                x: 71px; y: 29px; width: 58px;
+                label: "FEEDBACK";
+                value <=> root.delay-feedback;
+                param: Control.delay-feedback;
+                // 0 to 95 %.
+                value-text: round(self.value * 95) + "%";
+            }
+            Knob { x: 129px; y: 29px; width: 58px; label: "TONE"; value <=> root.delay-tone; param: Control.delay-tone; bipolar: true; }
+            Knob { x: 187px; y: 29px; width: 58px; label: "MIX"; value <=> root.delay-mix; param: Control.delay-mix; }
         }
-        Macros { x: 556px; y: 586px; }
+        Macros {
+            x: 556px; y: 586px;
+            macro-1 <=> root.macro-1;
+            macro-2 <=> root.macro-2;
+            macro-3 <=> root.macro-3;
+            macro-4 <=> root.macro-4;
+        }
         Master {
             x: 826px; y: 586px;
             level <=> root.level;
             meter-left: root.meter-left;
             meter-right: root.meter-right;
             meter-hold: root.meter-hold;
+            voice-mode <=> root.voice-mode;
+        }
+
+        // A modulation source's key being dragged: its name, by the pointer.
+        if ModMatrix.dragging: Rectangle {
+            x: (ModMatrix.pointer-x - face.absolute-position.x) / ModMatrix.zoom + 10px;
+            y: (ModMatrix.pointer-y - face.absolute-position.y) / ModMatrix.zoom + 10px;
+            width: 56px;
+            height: 15px;
+            border-radius: 7.5px;
+            background: #000000d0;
+            border-width: 1px;
+            border-color: StratumTheme.led;
+            Led { x: 5px; y: 4px; width: 7px; height: 7px; on: true; }
+            Text {
+                x: 13px;
+                width: 40px;
+                height: 100%;
+                text: root.mod-source-names[ModMatrix.source];
+                font-size: 9px;
+                font-weight: 700;
+                color: StratumTheme.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
         }
     }
 }
