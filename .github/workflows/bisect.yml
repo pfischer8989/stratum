@@ -1,0 +1,62 @@
+name: bisect
+
+on:
+  push:
+    branches: ['bisect/**']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  AURA_REPO: LX-Audiolabs/aura
+  AURA_REF: 1e7a78a1ebf50d24b0af4c91398d0c1aa4b42948
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: stratum
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: stratum
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.AURA_REPO }}
+          ref: ${{ env.AURA_REF }}
+          path: aura
+      - name: Install Linux build dependencies
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclang-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcb-icccm4-dev \
+            libxcb-dri2-0-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libgl1-mesa-dev \
+            libvulkan-dev libwayland-dev \
+            libfontconfig1-dev libfreetype-dev libudev-dev \
+            xvfb
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: stratum
+          cache-directories: aura/tools/cargo-aura/target
+          save-if: false
+      - name: hosted render (debug)
+        id: debug
+        continue-on-error: true
+        run: cargo test --locked --features clap hosted_render -- --nocapture
+      - name: hosted render (release)
+        id: release
+        continue-on-error: true
+        run: cargo test --release --locked --features clap hosted_render -- --nocapture
+      - name: verdict
+        run: |
+          echo "debug=${{ steps.debug.outcome }} release=${{ steps.release.outcome }}"
+          test "${{ steps.debug.outcome }}" = success && test "${{ steps.release.outcome }}" = success

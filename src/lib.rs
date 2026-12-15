@@ -55,6 +55,8 @@ mod sample;
 mod saved_sample;
 mod spectral;
 mod synth;
+#[cfg(all(test, feature = "clap"))]
+mod hosted_render;
 #[cfg(test)]
 mod test_support;
 #[cfg_attr(not(test), allow(dead_code))]
