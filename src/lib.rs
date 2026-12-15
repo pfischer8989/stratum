@@ -9,8 +9,10 @@
 //! (off to begin with) and the amp envelope. The modulation sources
 //! (`src/modulation.rs`) move them through a 16-slot mod matrix
 //! (`src/mod_matrix.rs`), empty to begin with. Fifteen factory presets
-//! (`src/presets.rs`) set them up. The plugin state keeps any loaded sample
-//! (`src/saved_sample.rs`). `vision.md` says what is built so far.
+//! (`src/presets.rs`) set them up. Each slot can also play a wavetable
+//! imported from a WAV file (`src/table_import.rs`). The plugin state keeps
+//! any loaded sample and imported table (`src/saved_sample.rs`). `vision.md`
+//! says what is built so far.
 //!
 //! ```bash
 //! cargo aura build --clap --release
@@ -18,7 +20,7 @@
 //! ```
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -55,6 +57,10 @@ mod sample;
 mod saved_sample;
 mod spectral;
 mod synth;
+// Some of the bank's ways in are for the tests, and for the faceplate, which
+// has no control for imports yet.
+#[cfg_attr(not(test), allow(dead_code))]
+mod table_import;
 #[cfg(test)]
 mod test_support;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -71,7 +77,8 @@ use crate::meter::OutputMeter;
 use crate::mod_matrix::{ModDestination, ModSource, Routes, Slot as ModSlot, MOD_SLOTS};
 use crate::modulation::{LfoSettings, LfoShape, ModSettings, Source, LFOS, MACROS};
 use crate::sample::{LoadError, Loaded, SampleBank};
-use crate::synth::{GrainSource, Osc, OscMode, Shaping, Sources, Synth, VoiceMode, MAX_VOICES};
+use crate::synth::{GrainSource, Osc, OscMode, Shaping, Sources, Synth, TableSource, VoiceMode, MAX_VOICES};
+use crate::table_import::{Import, ImportError, TableBank};
 use crate::warp::WarpMode;
 
 // ---------------------------------------------------------------------------
@@ -83,6 +90,15 @@ pub struct StratumParams {
     /// Which wavetable Osc A plays.
     #[param(id = 100, name = "Osc A Table", group = "Osc A", default = 0)]
     pub osc_a_table: EnumParam<TableChoice>,
+
+    /// Whether Osc A plays its factory table, as Osc A Table picks it, or
+    /// the table imported into Osc A from a WAV file
+    /// ([`Self::load_table`]). While none is imported, it plays the factory
+    /// table either way. Factory to begin with, so a new instance, every
+    /// project saved before there was a choice, and every factory preset,
+    /// sounds as it did. Grains from the table read the one it plays.
+    #[param(id = 101, name = "Osc A Table Source", group = "Osc A", default = 0)]
+    pub osc_a_table_source: EnumParam<TableSource>,
 
     /// Where in its table Osc A is: 0 is the first frame, 1 the last.
     #[param(
@@ -133,6 +149,11 @@ pub struct StratumParams {
     /// Which wavetable Osc B plays.
     #[param(id = 150, name = "Osc B Table", group = "Osc B", default = 0)]
     pub osc_b_table: EnumParam<TableChoice>,
+
+    /// Whether Osc B plays its factory table or the table imported into
+    /// Osc B, as Osc A's Table Source does for Osc A.
+    #[param(id = 151, name = "Osc B Table Source", group = "Osc B", default = 0)]
+    pub osc_b_table_source: EnumParam<TableSource>,
 
     /// Where in its table Osc B is: 0 is the first frame, 1 the last.
     #[param(
@@ -1047,6 +1068,31 @@ pub struct StratumParams {
     #[skip]
     restored: [Mutex<Option<u64>>; sample::SLOTS],
 
+    /// The tables imported into Osc A and Osc B, from the loader thread to
+    /// the audio thread (`src/table_import.rs`). Not a parameter: hosts
+    /// never see it. The plugin state keeps the tables in `table_a` and
+    /// `table_b`.
+    #[skip]
+    pub tables: TableBank,
+
+    /// The frames of the table imported into Osc A, as the plugin state
+    /// keeps them, in the text form a sample is kept in
+    /// (`src/saved_sample.rs`), or empty for none. Not a parameter: AURA
+    /// saves it with the project, under this key. [`Self::load_table_bytes`]
+    /// writes it, and [`Self::restore_samples`] reads it back.
+    #[persist = "table_a"]
+    table_a: Mutex<String>,
+
+    /// Osc B's imported table as the plugin state keeps it: as `table_a` is
+    /// Osc A's.
+    #[persist = "table_b"]
+    table_b: Mutex<String>,
+
+    /// For each slot, the key (`saved_sample::key`) of the saved table the
+    /// bank was last brought in line with, so none is built twice.
+    #[skip]
+    restored_tables: [Mutex<Option<u64>>; sample::SLOTS],
+
     /// Whether [`Self::restore_samples_in_background`]'s thread is running.
     #[skip]
     restoring: AtomicBool,
@@ -1082,6 +1128,12 @@ impl StratumParams {
     /// Osc B.
     fn saved_sample(&self, slot: usize) -> &Mutex<String> {
         if slot == 0 { &self.sample_a } else { &self.sample_b }
+    }
+
+    /// Slot `slot`'s imported table as the plugin state keeps it: 0 for
+    /// Osc A, 1 for Osc B.
+    fn saved_table(&self, slot: usize) -> &Mutex<String> {
+        if slot == 0 { &self.table_a } else { &self.table_b }
     }
 
     /// Reads the WAV file at `path` into oscillator slot `slot` (0 for Osc A,
@@ -1128,12 +1180,68 @@ impl StratumParams {
         Ok(loaded)
     }
 
-    /// Brings each slot's sample in line with the plugin state: decodes the
-    /// sample a loaded state saved and swaps it in as a load does, or empties
-    /// a slot the state saved with none. A slot whose saved sample is damaged
-    /// or too long keeps what it had, and the state keeps the text as it
-    /// came. A slot that a state never mentioned, as in one saved before
-    /// samples were kept, keeps what it had too.
+    /// Imports the WAV file at `path` as oscillator slot `slot`'s wavetable
+    /// (0 for Osc A, 1 for Osc B) on a thread of its own, as
+    /// [`Self::load_table_bytes`] does. The returned handle gives what was
+    /// imported, or why nothing was.
+    ///
+    /// # Errors
+    ///
+    /// The system's error if the loader thread could not be started.
+    pub fn load_table(
+        params: &Arc<Self>,
+        slot: usize,
+        path: impl Into<PathBuf>,
+    ) -> io::Result<JoinHandle<Result<Import, ImportError>>> {
+        let params = Arc::clone(params);
+        let path = path.into();
+        std::thread::Builder::new().name("stratum-table-load".into()).spawn(move || -> Result<Import, ImportError> {
+            let bytes = sample::read_file(&path).map_err(|e| match e {
+                LoadError::Io(e) => ImportError::Io(e),
+                LoadError::Wav(e) => ImportError::Wav(e),
+            })?;
+            params.load_table_bytes(slot, &bytes, &path)
+        })
+    }
+
+    /// Makes the WAV file held in `bytes`, which came from `path`, slot
+    /// `slot`'s imported wavetable: split into frames of 2,048 samples, at
+    /// most 256 of them (`src/table_import.rs`). Keeps it in the plugin
+    /// state, so a saved project reloads with it. The slot plays it while its
+    /// Table Source is Imported; a note playing it crossfades to it, as to
+    /// any change of table. Not for the audio thread: it builds the table's
+    /// band-limited copies, which takes a while for a long one.
+    ///
+    /// # Errors
+    ///
+    /// An [`ImportError::Wav`] if `bytes` is not a WAV file this plugin reads,
+    /// or [`ImportError::TooShort`] if it holds less than one frame. The slot
+    /// and the plugin state keep what they had.
+    pub fn load_table_bytes(&self, slot: usize, bytes: &[u8], path: &Path) -> Result<Import, ImportError> {
+        let slot = slot.min(sample::SLOTS - 1);
+        let (frames, mut import) = table_import::frames_of(bytes)?;
+        let name = table_import::file_name(path);
+        let samples = import.samples_in_file;
+        let table = self.tables.build(&frames, name).ok_or(ImportError::TooShort { samples })?;
+        import.id = table.id();
+        let text = saved_sample::encode(&frames, import.sample_rate, path);
+        let key = saved_sample::key(&text);
+        // Held while the bank changes, so the bank and the state change
+        // together.
+        let mut saved = lock(self.saved_table(slot));
+        self.tables.publish(slot, table);
+        *saved = text;
+        *lock(&self.restored_tables[slot]) = key;
+        Ok(import)
+    }
+
+    /// Brings each slot's sample and imported table in line with the plugin
+    /// state: decodes the sample or table a loaded state saved and swaps it
+    /// in as a load does, or empties a slot the state saved with none. A
+    /// slot whose saved sample or table is damaged or too long keeps what it
+    /// had, and the state keeps the text as it came. A slot that a state
+    /// never mentioned, as in one saved before samples or tables were kept,
+    /// keeps what it had too.
     ///
     /// AURA restores the saved samples into `sample_a` and `sample_b` but
     /// tells the plugin nothing after a state loads, so this runs where a
@@ -1160,26 +1268,53 @@ impl StratumParams {
             }
             *restored = key;
         }
+        for slot in 0..sample::SLOTS {
+            let saved = lock(self.saved_table(slot));
+            let key = saved_sample::key(&saved);
+            let mut restored = lock(&self.restored_tables[slot]);
+            if *restored == key {
+                continue;
+            }
+            match saved_sample::decode(&saved) {
+                // A table that is not 1 to 256 whole frames is damaged: left
+                // unread, as below.
+                Ok(Some(found)) => {
+                    if let Some(table) = self.tables.build(&found.samples, found.name) {
+                        self.tables.publish(slot, table);
+                    }
+                }
+                Ok(None) => self.tables.clear(slot),
+                // Left unread, and not tried again until the state changes.
+                Err(_) => {}
+            }
+            *restored = key;
+        }
     }
 
-    /// Whether a slot's saved sample differs from the one its bank was last
-    /// brought in line with. Never waits: a slot whose locks are busy counts
-    /// as unchanged until the next call. Not for the audio thread.
+    /// Whether a slot's saved sample, or saved table, differs from the one
+    /// its bank was last brought in line with. Never waits: a slot whose
+    /// locks are busy counts as unchanged until the next call. Not for the
+    /// audio thread.
     fn samples_changed(&self) -> bool {
-        (0..sample::SLOTS).any(|slot| {
-            let (Ok(saved), Ok(restored)) = (self.saved_sample(slot).try_lock(), self.restored[slot].try_lock()) else {
+        let changed = |saved: &Mutex<String>, restored: &Mutex<Option<u64>>| {
+            let (Ok(saved), Ok(restored)) = (saved.try_lock(), restored.try_lock()) else {
                 return false;
             };
             saved_sample::key(&saved) != *restored
+        };
+        (0..sample::SLOTS).any(|slot| {
+            changed(self.saved_sample(slot), &self.restored[slot])
+                || changed(self.saved_table(slot), &self.restored_tables[slot])
         })
     }
 
     /// Runs [`Self::restore_samples`] on a thread of its own if a state
-    /// loaded since the last restore saved other samples, and none is
-    /// running already. AURA tells the plugin nothing after a state loads,
+    /// loaded since the last restore saved other samples or tables, and none
+    /// is running already. AURA tells the plugin nothing after a state loads,
     /// so the faceplate calls this each frame it draws: a state loaded while
-    /// the plugin is active brings its samples in while the faceplate is
-    /// open. The returned handle is the thread's, if one started.
+    /// the plugin is active brings its samples and tables in while the
+    /// faceplate is open. The returned handle is the thread's, if one
+    /// started.
     pub fn restore_samples_in_background(params: &Arc<Self>) -> Option<JoinHandle<()>> {
         if !params.samples_changed() || params.restoring.swap(true, Ordering::AcqRel) {
             return None;
@@ -1207,14 +1342,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The parameters' stable text keys, by ID, for presets and the AI schema.
 /// AURA has no place for them. Level has none yet.
-pub const PARAM_KEYS: [(u32, &str); 122] = [
+pub const PARAM_KEYS: [(u32, &str); 124] = [
     (100, "osc_a.wavetable"),
+    (101, "osc_a.table_source"),
     (110, "osc_a.wt_pos"),
     (112, "osc_a.warp_mode"),
     (113, "osc_a.warp_amount"),
     (120, "osc_a.level"),
     (130, "osc_a.unison"),
     (150, "osc_b.wavetable"),
+    (151, "osc_b.table_source"),
     (160, "osc_b.wt_pos"),
     (162, "osc_b.warp_mode"),
     (163, "osc_b.warp_amount"),
@@ -1369,6 +1506,7 @@ impl PluginLogic for Stratum {
         let sr = sample_rate as f32;
         let mut synth = Synth::new(sr, params.amp_attack.value(), params.amp_release.value());
         synth.start_samples(&params.samples);
+        synth.start_tables(&params.tables);
         synth
     }
 
@@ -1387,6 +1525,7 @@ impl PluginLogic for Stratum {
         let channels = buffer.num_outputs();
         let ends = &mut context.notes_out;
         state.take_samples(&params.samples);
+        state.take_tables(&params.tables);
         // AURA splits the block wherever the host changes it, as for the
         // choices below.
         state.set_voice_mode(params.voice_mode.value());
@@ -1397,6 +1536,8 @@ impl PluginLogic for Stratum {
         // AURA splits the block wherever the host changes it.
         let table_a = params.osc_a_table.value().to_index();
         let table_b = params.osc_b_table.value().to_index();
+        let imported_a = params.osc_a_table_source.value() == TableSource::Imported;
+        let imported_b = params.osc_b_table_source.value() == TableSource::Imported;
         let warp_a = params.osc_a_warp_mode.value().to_index();
         let warp_b = params.osc_b_warp_mode.value().to_index();
         let unison_a = params.osc_a_unison.value_usize();
@@ -1483,6 +1624,7 @@ impl PluginLogic for Stratum {
             let sources = Sources {
                 osc_a: Osc {
                     table: table_a,
+                    imported: imported_a,
                     position: params.osc_a_position.read(),
                     warp: warp_a,
                     warp_amount: params.osc_a_warp_amount.read(),
@@ -1494,6 +1636,7 @@ impl PluginLogic for Stratum {
                 },
                 osc_b: Osc {
                     table: table_b,
+                    imported: imported_b,
                     position: params.osc_b_position.read(),
                     warp: warp_b,
                     warp_amount: params.osc_b_warp_amount.read(),
@@ -1957,12 +2100,14 @@ mod tests {
         let infos = params.param_infos();
         let kept = [
             (100, "Osc A Table", 0.0, 15.0, 0.0, ParamUnit::None),
+            (101, "Osc A Table Source", 0.0, 1.0, 0.0, ParamUnit::None),
             (110, "Osc A Position", 0.0, 1.0, 0.0, ParamUnit::None),
             (112, "Osc A Warp Mode", 0.0, 6.0, 0.0, ParamUnit::None),
             (113, "Osc A Warp Amount", 0.0, 1.0, 0.0, ParamUnit::None),
             (120, "Osc A Level", 0.0, 1.0, 0.8, ParamUnit::None),
             (130, "Osc A Unison", 1.0, 8.0, 1.0, ParamUnit::None),
             (150, "Osc B Table", 0.0, 15.0, 0.0, ParamUnit::None),
+            (151, "Osc B Table Source", 0.0, 1.0, 0.0, ParamUnit::None),
             (160, "Osc B Position", 0.0, 1.0, 0.0, ParamUnit::None),
             (162, "Osc B Warp Mode", 0.0, 6.0, 0.0, ParamUnit::None),
             (163, "Osc B Warp Amount", 0.0, 1.0, 0.0, ParamUnit::None),
@@ -2129,6 +2274,18 @@ mod tests {
     }
 
     #[test]
+    fn the_table_sources_keep_their_names_and_order() {
+        let params = StratumParams::default();
+        // Osc A's, then Osc B's.
+        for id in [101, 151] {
+            for (value, name) in [(0.0, "Factory"), (1.0, "Imported")] {
+                assert_eq!(params.format_value(id, value).as_deref(), Some(name), "param {id}");
+                assert_eq!(params.parse_value(id, name), Some(value), "param {id}");
+            }
+        }
+    }
+
+    #[test]
     fn the_modes_grain_sources_and_grain_windows_keep_their_names_and_order() {
         let params = StratumParams::default();
         // Osc A's, then Osc B's.
@@ -2236,12 +2393,14 @@ mod tests {
             PARAM_KEYS,
             [
                 (100, "osc_a.wavetable"),
+                (101, "osc_a.table_source"),
                 (110, "osc_a.wt_pos"),
                 (112, "osc_a.warp_mode"),
                 (113, "osc_a.warp_amount"),
                 (120, "osc_a.level"),
                 (130, "osc_a.unison"),
                 (150, "osc_b.wavetable"),
+                (151, "osc_b.table_source"),
                 (160, "osc_b.wt_pos"),
                 (162, "osc_b.warp_mode"),
                 (163, "osc_b.warp_amount"),
@@ -2378,12 +2537,14 @@ mod tests {
     fn changed_parameters_survive_a_save_and_load() {
         let changed = [
             (100, 9.0),
+            (101, 1.0),
             (110, 0.4),
             (112, 3.0),
             (113, 0.35),
             (120, 0.6),
             (130, 5.0),
             (150, 12.0),
+            (151, 1.0),
             (160, 0.7),
             (162, 5.0),
             (163, 0.9),
@@ -4707,6 +4868,340 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("cleaned up");
     }
 
+    // ── Imported tables ────────────────────────────────────────────
+
+    /// [`full_level`], with `slot` (0 for Osc A, 1 for Osc B) alone at full
+    /// level, set to play a table imported into it from a WAV file of one
+    /// frame for each of `harmonics`, each a full-scale sine at that
+    /// harmonic of the frame.
+    fn imported_into(slot: usize, harmonics: &[usize]) -> StratumParams {
+        let params = full_level();
+        if slot == 1 {
+            params.osc_a_level.set_value(0.0);
+            params.osc_b_level.set_value(1.0);
+        }
+        let file = table_import::make::harmonics_wav(harmonics, 1.0);
+        params.load_table_bytes(slot, &file, Path::new("/tables/test.wav")).expect("a table");
+        [&params.osc_a_table_source, &params.osc_b_table_source][slot].set_value(TableSource::Imported);
+        params
+    }
+
+    /// [`imported_into`] Osc A.
+    fn imported(harmonics: &[usize]) -> StratumParams {
+        imported_into(0, harmonics)
+    }
+
+    /// A slot set to its imported table plays it: a one-frame table of the
+    /// third harmonic sounds an octave and a fifth above the note, at the
+    /// source's full level, with nothing at the note's own pitch.
+    #[test]
+    fn an_imported_table_plays_where_its_slot_is_set_to() {
+        for slot in 0..2 {
+            let played = render(&imported_into(slot, &[3]), SR, 512, &chord([57]), &[], 24_000);
+            assert_finite(&played.out, &format!("slot {slot}"));
+            let steady = &played.out[0][9_600..];
+            let level = tone_level(steady, 3.0 * hz(57), SR);
+            assert!(is_full_source(level), "slot {slot}: level {level} at the third harmonic");
+            let fundamental = tone_level(steady, hz(57), SR);
+            assert!(fundamental < 0.01 * FULL_SOURCE, "slot {slot}: level {fundamental} at the note's pitch");
+        }
+    }
+
+    /// A table imported into a slot set to its factory table changes
+    /// nothing, and a slot set to its imported table while none is imported
+    /// plays its factory table: both exactly as before there were imports.
+    #[test]
+    fn without_an_imported_table_playing_every_sound_is_unchanged() {
+        let notes = chord([45, 64]);
+        let plain = playing(TableChoice::VowelWalk, 0.4);
+        let played = render(&plain, SR, 512, &notes, &[], 9_600);
+        assert!(peak(&played.out) > 0.0);
+        let unused = playing(TableChoice::VowelWalk, 0.4);
+        let file = table_import::make::harmonics_wav(&[3, 5], 1.0);
+        unused.load_table_bytes(0, &file, Path::new("unused.wav")).expect("a table");
+        let none_imported = playing(TableChoice::VowelWalk, 0.4);
+        none_imported.osc_a_table_source.set_value(TableSource::Imported);
+        none_imported.osc_b_table_source.set_value(TableSource::Imported);
+        for (what, params) in [("imported, unused", &unused), ("none imported", &none_imported)] {
+            assert!(render(params, SR, 512, &notes, &[], 9_600).out == played.out, "{what}");
+        }
+    }
+
+    /// Position moves through an imported table's frames as through a
+    /// factory table's: from the first frame, here the note's pitch, to the
+    /// last, its second harmonic.
+    #[test]
+    fn position_moves_through_the_imported_frames() {
+        for (position, harmonic) in [(0.0, 1.0), (1.0, 2.0)] {
+            let params = imported(&[1, 2]);
+            params.osc_a_position.set_value(position);
+            let played = render(&params, SR, 512, &chord([57]), &[], 24_000);
+            let level = tone_level(&played.out[0][9_600..], harmonic * hz(57), SR);
+            assert!(is_full_source(level), "position {position}: level {level}");
+        }
+    }
+
+    /// Frozen grains from Osc A's table read its imported table while it
+    /// plays one, as they read a factory table.
+    #[test]
+    fn grains_from_the_table_read_the_imported_one() {
+        let params = grains_alone(SLOTS[0], TableChoice::SineToSquare, 0.0);
+        let file = table_import::make::harmonics_wav(&[3], 1.0);
+        params.load_table_bytes(0, &file, Path::new("third.wav")).expect("a table");
+        params.osc_a_table_source.set_value(TableSource::Imported);
+        let played = render(&params, SR, 512, &chord([57]), &[], 14_400);
+        assert_finite(&played.out, "grains");
+        let steady = &played.out[0][4_800..];
+        let third = tone_level(steady, 3.0 * hz(57), SR) / FULL_SOURCE;
+        let fundamental = tone_level(steady, hz(57), SR) / FULL_SOURCE;
+        assert!((third - 1.0).abs() < 0.02 && fundamental < 0.02, "third {third}, fundamental {fundamental}");
+    }
+
+    /// Spectral makes its cycles from the imported table's spectra: at no
+    /// stretch, the table's own cycle.
+    #[test]
+    fn spectral_reads_the_imported_table() {
+        let params = imported(&[3]);
+        params.osc_a_warp_mode.set_value(WarpMode::Spectral);
+        let played = render(&params, SR, 512, &chord([57]), &[], 24_000);
+        let level = tone_level(&played.out[0][9_600..], 3.0 * hz(57), SR);
+        assert!(is_full_source(level), "level {level} at the third harmonic");
+    }
+
+    /// Importing tables under a held note never clicks: each new table fades
+    /// in as a change of table does. Imports one after another, some faster
+    /// than a crossfade takes, never step further than half as much again
+    /// as either table held still, and the note plays on through them.
+    #[test]
+    fn importing_a_table_while_a_note_plays_does_not_click() {
+        let files = [&[3][..], &[1, 5][..]].map(|harmonics| table_import::make::harmonics_wav(harmonics, 1.0));
+        let held = |file: &[u8]| {
+            let params = full_level();
+            params.load_table_bytes(0, file, Path::new("held.wav")).expect("a table");
+            params.osc_a_table_source.set_value(TableSource::Imported);
+            params
+        };
+        let still =
+            files.each_ref().map(|file| max_step(&render(&held(file), SR, 512, &chord([45]), &[], 9_600).out[0]));
+        let limit = 1.5 * still[0].max(still[1]);
+        for (block, every) in [(1_009, 3_000), (64, 3_000), (64, 300)] {
+            let params = held(&files[0]);
+            let (mut imports, mut next) = (0, every);
+            let played = render_changing(&params, SR, block, &chord([45]), &[], 48_000, |start| {
+                if start >= next {
+                    imports += 1;
+                    next += every;
+                    params.load_table_bytes(0, &files[imports % 2], Path::new("next.wav")).expect("a table");
+                }
+            });
+            let what = format!("blocks of {block}, an import every {every} samples");
+            assert!(imports > 10, "{what}: only {imports} imports");
+            assert_finite(&played.out, &what);
+            let step = max_step(&played.out[0]);
+            assert!(step < limit, "{what}: stepped by {step}, limit {limit}");
+            let late = peak(&[played.out[0][24_000..].to_vec()]);
+            assert!(late > 0.5 * FULL_SOURCE, "{what}: peak {late} late on");
+        }
+    }
+
+    /// The audio thread takes a newly imported table at its next block, and
+    /// hands the one before back once it has faded out. It never frees a
+    /// table: the one handed back lives on until the next import frees it,
+    /// on the importing thread.
+    #[test]
+    fn a_replaced_table_is_freed_off_the_audio_thread() {
+        let params = imported(&[3]);
+        params.set_sample_rate(SR);
+        params.snap_smoothers();
+        let first = Arc::downgrade(&params.tables.current(0).expect("a table"));
+        let mut state = Stratum::init(&params, SR);
+        Stratum::reset(&mut state, &params, &AudioConfig::new(SR, 512).with_channels(0, 2));
+        let mut on = NoteBuffer::new();
+        on.push(NoteEvent::on(0, 1, 57, 1.0));
+        let play = |state: &mut Synth, notes: &NoteBuffer, blocks: usize| {
+            for _ in 0..blocks {
+                let (out, _) = process_block(state, &params, SR, notes, &UmpBuffer::new(), 512);
+                assert_finite(&out, "a block");
+                assert!(peak(&out) > 0.0, "a silent block");
+            }
+        };
+        play(&mut state, &on, 1);
+        let next = |harmonic: usize| table_import::make::harmonics_wav(&[harmonic], 1.0);
+        params.load_table_bytes(0, &next(1), Path::new("second.wav")).expect("a table");
+        assert!(first.upgrade().is_some(), "the first table went while it played");
+        // Ten blocks: over five times a crossfade's length.
+        play(&mut state, &NoteBuffer::new(), 10);
+        assert!(first.upgrade().is_some(), "the audio thread freed the first table");
+        params.load_table_bytes(0, &next(2), Path::new("third.wav")).expect("a table");
+        assert!(first.upgrade().is_none(), "the next import did not free the first table");
+        play(&mut state, &NoteBuffer::new(), 2);
+    }
+
+    // ── Imported tables in the plugin state ────────────────────────
+
+    /// A saved project reloads with the tables imported into its slots,
+    /// exactly, and plays them as it did: the state, then activation, as a
+    /// host loads it.
+    #[test]
+    fn a_saved_project_reloads_with_its_imported_tables() {
+        let saved = imported(&[3]);
+        let frames = table_import::make::harmonic_frames(&[2, 4], 0.5);
+        let two_frames = wav(Store::I24, 44_100, &mono(&frames));
+        saved.load_table_bytes(1, &two_frames, Path::new("/tables/two frames.wav")).expect("a table");
+        let state = encode_state(&saved);
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &state));
+        assert_eq!(loaded.osc_a_table_source.value(), TableSource::Imported);
+        assert!(loaded.tables.current(0).is_none(), "restored before activation");
+        let _engine = Stratum::init(&loaded, SR);
+        for slot in 0..2 {
+            let was = saved.tables.current(slot).expect("a table");
+            let is = loaded.tables.current(slot).unwrap_or_else(|| panic!("slot {slot}: no table"));
+            assert!(is.table().is_some() && is.table() == was.table(), "slot {slot}");
+            assert_eq!(*lock(loaded.saved_table(slot)), *lock(saved.saved_table(slot)), "slot {slot}");
+        }
+        assert_eq!(loaded.tables.current(1).expect("a table").name(), "two frames.wav");
+        let played = render(&loaded, SR, 512, &chord([57]), &[], 24_000);
+        let level = tone_level(&played.out[0][9_600..], 3.0 * hz(57), SR);
+        assert!(is_full_source(level), "level {level} at the third harmonic");
+    }
+
+    /// Projects saved before tables could be imported load with both slots
+    /// on their factory tables, and none imported.
+    #[test]
+    fn a_project_saved_before_imports_loads_on_the_factory_tables() {
+        // Osc A on Comb Saw, at a level of 0.6, in AURA's oldest format.
+        let mut oldest = 2u32.to_le_bytes().to_vec();
+        for (id, value) in [(100u32, 10.0f64), (120, 0.6)] {
+            oldest.extend(id.to_le_bytes());
+            oldest.extend(value.to_le_bytes());
+        }
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &oldest));
+        assert_eq!(loaded.osc_a_table.value(), TableChoice::CombSaw);
+        let sources = [loaded.osc_a_table_source.value(), loaded.osc_b_table_source.value()];
+        assert_eq!(sources, [TableSource::Factory; 2]);
+        let _engine = Stratum::init(&loaded, SR);
+        assert!(loaded.tables.current(0).is_none() && loaded.tables.current(1).is_none());
+        assert!(lock(&loaded.table_a).is_empty() && lock(&loaded.table_b).is_empty());
+    }
+
+    /// A state whose saved table is damaged, or holds a part frame, still
+    /// loads, and the slot plays its factory table, exactly.
+    #[test]
+    fn a_damaged_saved_table_leaves_the_factory_table_playing() {
+        let good = imported(&[3]);
+        let text = lock(&good.table_a).clone();
+        let (header, data) = text.rsplit_once('\n').expect("a header");
+        let damaged = [
+            text[..text.len() / 2].to_owned(),
+            format!("{header}\n{}", data.replacen('A', "B", 1)),
+            "nonsense".to_owned(),
+            saved_sample::encode(&[0.5; 100], 48_000, Path::new("part.wav")),
+        ];
+        let factory = render(&full_level(), SR, 512, &chord([57]), &[], 4_800);
+        for (i, text) in damaged.into_iter().enumerate() {
+            let saved = full_level();
+            saved.osc_a_table_source.set_value(TableSource::Imported);
+            *lock(&saved.table_a) = text;
+            let loaded = StratumParams::default();
+            assert!(decode_state(&loaded, &encode_state(&saved)), "state {i}");
+            let played = render(&loaded, SR, 512, &chord([57]), &[], 4_800);
+            assert!(loaded.tables.current(0).is_none(), "state {i}: a table");
+            assert!(played.out == factory.out, "state {i}: not the factory table");
+        }
+    }
+
+    /// A state with no table imported into a slot, loaded while the slot
+    /// plays one, as a preset file is, takes it away: the slot fades to its
+    /// factory table, without a click, and the state keeps no table.
+    #[test]
+    fn a_state_without_a_table_takes_the_slots_away() {
+        let without = full_level();
+        without.osc_a_table_source.set_value(TableSource::Imported);
+        let steady = |params: &StratumParams| max_step(&render(params, SR, 512, &chord([57]), &[], 9_600).out[0]);
+        let limit = 1.5 * steady(&imported(&[3])).max(steady(&without));
+        let params = imported(&[3]);
+        let played = render_changing(&params, SR, 512, &chord([57]), &[], 30_720, |start| {
+            if start == 10_240 {
+                assert!(decode_state(&params, &encode_state(&without)));
+                assert!(params.samples_changed(), "the loaded state's table went unseen");
+                params.restore_samples();
+                assert!(!params.samples_changed(), "still a change after the restore");
+                assert!(params.tables.current(0).is_none(), "still a table");
+            }
+        });
+        let out = &played.out[0];
+        assert_finite(&played.out, "a state loaded");
+        let before = tone_level(&out[4_800..10_240], 3.0 * hz(57), SR);
+        assert!(is_full_source(before), "level {before} at the third harmonic before");
+        let after = &out[20_480..];
+        let level = tone_level(after, hz(57), SR);
+        assert!(is_full_source(level), "level {level} at the note's pitch after");
+        let old = tone_level(after, 3.0 * hz(57), SR);
+        assert!(old < 0.01 * FULL_SOURCE, "level {old} at the third harmonic after");
+        let step = max_step(out);
+        assert!(step < limit, "stepped by {step}, limit {limit}");
+        assert!(lock(&params.table_a).is_empty(), "the state keeps a table");
+    }
+
+    /// Both slots holding the longest table a slot keeps, 256 frames: the
+    /// state, under 6 MB, saves and loads through AURA, and each table comes
+    /// back whole.
+    #[test]
+    fn the_longest_tables_save_and_load() {
+        use crate::table_import::MAX_TABLE_SAMPLES;
+        use crate::wav::make::{chunk, format, riff};
+        #[allow(clippy::cast_possible_truncation)]
+        let data: Vec<u8> = (0..MAX_TABLE_SAMPLES + 100).flat_map(|i| ((i * 7_919) as u16).to_le_bytes()).collect();
+        let long = riff(&[format(Store::I16, 1, 48_000, false), chunk(b"data", &data)]);
+        let saved = StratumParams::default();
+        for slot in 0..2 {
+            let import = saved.load_table_bytes(slot, &long, Path::new("long.wav")).expect("a table");
+            assert_eq!((import.frames, import.samples_in_file), (256, MAX_TABLE_SAMPLES + 100));
+        }
+        let state = encode_state(&saved);
+        assert!((5_500_000..6_000_000).contains(&state.len()), "{} bytes", state.len());
+        let loaded = StratumParams::default();
+        assert!(decode_state(&loaded, &state));
+        loaded.restore_samples();
+        for slot in 0..2 {
+            let (was, is) = (saved.tables.current(slot), loaded.tables.current(slot));
+            let (was, is) = (was.expect("a table"), is.expect("a restored table"));
+            assert!(is.table().is_some() && is.table() == was.table(), "slot {slot}");
+        }
+    }
+
+    /// A table file imports on a thread of its own into the plugin state
+    /// too. A file that cannot be read, is not a WAV file, or holds less
+    /// than one frame changes nothing.
+    #[test]
+    fn a_table_file_imports_into_the_state() {
+        let dir = std::env::temp_dir().join(format!("stratum-table-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        let path = dir.join("table.wav");
+        std::fs::write(&path, table_import::make::harmonics_wav(&[1, 2, 3], 0.5)).expect("a written file");
+        let params = Arc::new(StratumParams::default());
+        let import = |path: PathBuf| {
+            StratumParams::load_table(&params, 1, path).expect("a thread").join().expect("the import finished")
+        };
+        let done = import(path.clone()).expect("a table");
+        assert_eq!((done.frames, done.samples_in_file, done.sample_rate, done.channels), (3, 3 * 2_048, 48_000, 1));
+        let current = params.tables.current(1).expect("a table");
+        assert_eq!((current.id(), current.name()), (done.id, "table.wav"));
+        assert!(lock(&params.table_a).is_empty());
+        let kept = lock(&params.table_b).clone();
+        assert!(kept.starts_with("stratum-sample 1\n48000\n6144\n"), "{}", &kept[..40]);
+        assert!(matches!(import(dir.join("missing.wav")), Err(ImportError::Io(_))));
+        assert!(matches!(params.load_table_bytes(1, b"not a wav", Path::new("bad.wav")), Err(ImportError::Wav(_))));
+        let short = wav(Store::I16, 48_000, &mono(&[0.5; 100]));
+        let too_short = params.load_table_bytes(1, &short, Path::new("short.wav"));
+        assert!(matches!(too_short, Err(ImportError::TooShort { samples: 100 })), "{too_short:?}");
+        assert_eq!(*lock(&params.table_b), kept);
+        assert_eq!(params.tables.current(1).map(|table| table.id()), Some(done.id));
+        std::fs::remove_dir_all(&dir).expect("cleaned up");
+    }
+
     // ── Clicks ─────────────────────────────────────────────────────
 
     /// With Osc A alone, and with every source that has a pitch: each source
@@ -6101,6 +6596,17 @@ mod tests {
             }
             params.gran_a_source.set_index(u32::from(i / 2) % 2);
             params.gran_b_source.set_index(u32::from(i / 2 + 1) % 2);
+            // A table imported into one slot or the other every fourth
+            // block, for the next block to take and fade to, and the slots
+            // playing their imported tables or their factory ones in turn.
+            if i % 4 == 1 {
+                let slot = usize::from(i / 4 % 2);
+                let frames = [1, 2 + usize::from(i), 5];
+                let file = table_import::make::harmonics_wav(&frames, 0.8);
+                params.load_table_bytes(slot, &file, Path::new("loop.wav")).expect("a table");
+            }
+            params.osc_a_table_source.set_index(u32::from(i / 2) % 2);
+            params.osc_b_table_source.set_index(u32::from(i / 2 + 1) % 2);
             // Every mod slot routing a source in turn to a destination in
             // turn, every source and destination among them, and each slot
             // now and then empty.

@@ -129,26 +129,26 @@ pub struct Loaded {
     pub channels: u16,
 }
 
-/// Room for one sample, passed between threads by atomic swaps. Whoever takes
-/// it out owns it.
-struct Mailbox(AtomicPtr<Sample>);
+/// Room for one item (a sample, or an imported table: `crate::table_import`),
+/// passed between threads by atomic swaps. Whoever takes it out owns it.
+pub(crate) struct Mailbox<T>(AtomicPtr<T>);
 
-impl Mailbox {
-    const fn new() -> Self {
+impl<T> Mailbox<T> {
+    pub(crate) const fn new() -> Self {
         Self(AtomicPtr::new(ptr::null_mut()))
     }
 
-    /// Puts `sample` in, and gives back what was there before, if anything.
-    fn put(&self, sample: Arc<Sample>) -> Option<Arc<Sample>> {
-        let new = Arc::into_raw(sample).cast_mut();
+    /// Puts `item` in, and gives back what was there before, if anything.
+    pub(crate) fn put(&self, item: Arc<T>) -> Option<Arc<T>> {
+        let new = Arc::into_raw(item).cast_mut();
         // SAFETY: anything in the mailbox came from `Arc::into_raw`, and the
         // swap hands it to this caller alone.
         unsafe { Self::from_raw(self.0.swap(new, Ordering::AcqRel)) }
     }
 
-    /// Puts `sample` in if the mailbox is empty, or gives it back if not.
-    fn try_put(&self, sample: Arc<Sample>) -> Result<(), Arc<Sample>> {
-        let new = Arc::into_raw(sample).cast_mut();
+    /// Puts `item` in if the mailbox is empty, or gives it back if not.
+    pub(crate) fn try_put(&self, item: Arc<T>) -> Result<(), Arc<T>> {
+        let new = Arc::into_raw(item).cast_mut();
         match self.0.compare_exchange(ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => Ok(()),
             // SAFETY: `new` came from `Arc::into_raw` just above and never
@@ -159,7 +159,7 @@ impl Mailbox {
 
     /// Takes out what is there, if anything. Never frees anything, so the
     /// audio thread may call it.
-    fn take(&self) -> Option<Arc<Sample>> {
+    pub(crate) fn take(&self) -> Option<Arc<T>> {
         // SAFETY: as for `put`.
         unsafe { Self::from_raw(self.0.swap(ptr::null_mut(), Ordering::AcqRel)) }
     }
@@ -167,13 +167,13 @@ impl Mailbox {
     /// # Safety
     ///
     /// `raw` is null or came from `Arc::into_raw`, and no one else holds it.
-    unsafe fn from_raw(raw: *mut Sample) -> Option<Arc<Sample>> {
+    unsafe fn from_raw(raw: *mut T) -> Option<Arc<T>> {
         // SAFETY: as the caller promises.
         (!raw.is_null()).then(|| unsafe { Arc::from_raw(raw.cast_const()) })
     }
 }
 
-impl Drop for Mailbox {
+impl<T> Drop for Mailbox<T> {
     fn drop(&mut self) {
         drop(self.take());
     }
@@ -185,9 +185,9 @@ struct Slot {
     /// the main and loader threads lock it, never the audio thread.
     current: Mutex<Option<Arc<Sample>>>,
     /// A sample published for the audio thread to take.
-    pending: Mailbox,
+    pending: Mailbox<Sample>,
     /// A sample the audio thread is done with, for the bank to free.
-    retired: Mailbox,
+    retired: Mailbox<Sample>,
 }
 
 impl Slot {

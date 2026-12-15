@@ -200,6 +200,26 @@ so, the default and every factory preset's, every sound is unchanged to the
 bit. The faceplate's MOD MATRIX is not wired yet: hosts can automate the
 slots.
 
+Each slot can also play a wavetable imported from a WAV file
+(`src/table_import.rs`), with no new dependency: the same reader as samples
+mixes it to one channel and splits it into frames of 2,048 samples, one cycle
+each, at most 256 of them (a longer file keeps its first 256, a part frame at
+the end is dropped, and a file of less than one frame is turned down). The
+samples keep the file's own level; the file's sample rate plays no part. The
+table's band-limited copies are built on a worker thread, and the audio thread
+takes the finished table with an atomic swap at its next block and crossfades
+to it over 20 ms, as to any change of table; it hands the table before back
+for the importing thread to free. Each slot's Table Source (Osc A's at ID 101,
+Osc B's at 151: Factory or Imported) picks the factory table its Table
+parameter names or its imported one; with none imported, it plays the factory
+table either way. Grains from the table, and Spectral, read the table the slot
+plays. Table Source starts on Factory, and every factory preset sets it there,
+so every earlier sound is unchanged. A project keeps each slot's imported
+table in the state (`table_a` and `table_b`): its frames, as a sample is kept,
+at most about 2.8 MB a slot, restored as samples are. The faceplate has no
+control for importing yet (`StratumParams::load_table` is the way in), and its
+oscillator screens show the factory table.
+
 CI also times 16 voices playing every source through the filter in a release
 build at 48 kHz, once with both slots as wavetables, once with both warped
 (Osc A by FM, Osc B by Sync, against the wavetable budget), once through

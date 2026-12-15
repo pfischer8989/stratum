@@ -34,17 +34,19 @@ use crate::factory_tables::TableChoice;
 use crate::filter::{FilterRouting, FilterType};
 use crate::granular::Window;
 use crate::modulation::LfoShape;
-use crate::synth::{GrainSource, OscMode, VoiceMode};
+use crate::synth::{GrainSource, OscMode, TableSource, VoiceMode};
 use crate::warp::WarpMode;
 
 // The parameter IDs a preset sets, named after their text keys.
 const OSC_A_WAVETABLE: u32 = 100;
+const OSC_A_TABLE_SOURCE: u32 = 101;
 const OSC_A_WT_POS: u32 = 110;
 const OSC_A_WARP_MODE: u32 = 112;
 const OSC_A_WARP_AMOUNT: u32 = 113;
 const OSC_A_LEVEL: u32 = 120;
 const OSC_A_UNISON: u32 = 130;
 const OSC_B_WAVETABLE: u32 = 150;
+const OSC_B_TABLE_SOURCE: u32 = 151;
 const OSC_B_WT_POS: u32 = 160;
 const OSC_B_WARP_MODE: u32 = 162;
 const OSC_B_WARP_AMOUNT: u32 = 163;
@@ -164,11 +166,15 @@ const GRAN_B_FREEZE: u32 = 295;
 /// A patch's values, then every modulation source's settings at their
 /// defaults and every mod slot empty: every preset predates the modulation
 /// sources and the mod matrix, and loading one must not leave an envelope,
-/// an LFO, a macro or a mod slot where the sound before set it.
+/// an LFO, a macro or a mod slot where the sound before set it. Then both
+/// slots on their factory tables: every preset predates imported tables, and
+/// loading one must not leave a slot playing one.
 macro_rules! with_modulation_at_defaults {
     ($($value:expr),* $(,)?) => {
         &[
             $($value,)*
+            (OSC_A_TABLE_SOURCE, table_source(TableSource::Factory)),
+            (OSC_B_TABLE_SOURCE, table_source(TableSource::Factory)),
             (ENV2_ATTACK, 0.005),
             (ENV2_DECAY, 0.2),
             (ENV2_SUSTAIN, 1.0),
@@ -283,6 +289,12 @@ macro_rules! with_wavetable_slots {
 /// A table choice as the plain value its parameter takes: its index.
 const fn table(choice: TableChoice) -> f64 {
     choice as u8 as f64
+}
+
+/// Which table a slot plays, as the plain value its parameter takes: its
+/// index.
+const fn table_source(kind: TableSource) -> f64 {
+    kind as u8 as f64
 }
 
 /// A warp mode as the plain value its parameter takes: its index.
@@ -1115,6 +1127,8 @@ mod tests {
                     id,
                     OSC_A_WAVETABLE
                         | OSC_B_WAVETABLE
+                        | OSC_A_TABLE_SOURCE
+                        | OSC_B_TABLE_SOURCE
                         | OSC_A_WARP_MODE
                         | OSC_B_WARP_MODE
                         | OSC_A_UNISON
@@ -1169,6 +1183,8 @@ mod tests {
         assert_eq!(shown("frozen-vowel-cloud", GRAN_A_WINDOW), "Gaussian");
         assert_eq!(shown("scattered-bell-grains", GRAN_B_WINDOW), "Percussive");
         assert_eq!(shown("drifting-comb-texture", GRAN_A_WINDOW), "Tukey");
+        assert_eq!(shown("round-sub-bass", OSC_A_TABLE_SOURCE), "Factory");
+        assert_eq!(shown("frame-spray-shimmer", OSC_B_TABLE_SOURCE), "Factory");
         assert_eq!(shown("round-sub-bass", OSC_A_WARP_MODE), "Off");
         assert_eq!(shown("drifting-comb-texture", OSC_B_WARP_MODE), "Off");
         assert_eq!(shown("round-sub-bass", VOICE_MODE), "Poly");
