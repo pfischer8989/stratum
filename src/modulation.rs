@@ -177,32 +177,59 @@ pub struct Lfo {
     phase: f64,
     /// Its own Sample and Hold values.
     seed: u64,
+    /// Where it was in the sample it last moved on from: `cycles` and
+    /// `phase` then. Its value there is worked out only when it is read.
+    last_cycles: u64,
+    last_phase: f64,
 }
 
 impl Lfo {
     /// LFO `n`, at the start of its first cycle.
     #[must_use]
     pub fn new(n: usize) -> Self {
-        Self { cycles: 0, phase: 0.0, seed: (n as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03) }
+        Self {
+            cycles: 0,
+            phase: 0.0,
+            seed: (n as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03),
+            last_cycles: 0,
+            last_phase: 0.0,
+        }
     }
 
     /// Its value now, from -1 to 1 times its depth, as `settings` are now;
     /// then moves on by one sample at `sample_rate`.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn next(&mut self, settings: &LfoSettings, sample_rate: f32) -> f32 {
-        let at = self.phase + f64::from(unit(settings.phase));
-        // At most one cycle on, as the phase is below 1.
-        let (index, at) = if at >= 1.0 { (self.cycles.wrapping_add(1), at - 1.0) } else { (self.cycles, at) };
-        // `at` is below 1 as a double; as a float it can round up to 1, which
-        // every shape takes as the start of the next cycle's.
-        let value = shape_at(settings.shape, (at as f32).min(1.0 - f32::EPSILON / 2.0), index, self.seed);
-        let rate = settings.rate.max(LFO_MIN_HZ).min(LFO_MAX_HZ);
+        self.step(settings.rate, sample_rate);
+        self.last_value(settings)
+    }
+
+    /// Moves on by one sample at `rate` and `sample_rate`, as [`Self::next`]
+    /// does, without working out its value: [`Self::last_value`] gives it.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn step(&mut self, rate: f32, sample_rate: f32) {
+        (self.last_cycles, self.last_phase) = (self.cycles, self.phase);
+        let rate = rate.max(LFO_MIN_HZ).min(LFO_MAX_HZ);
         self.phase += f64::from(rate) / f64::from(sample_rate);
         if self.phase >= 1.0 {
             let whole = self.phase.floor();
             self.phase -= whole;
             self.cycles = self.cycles.wrapping_add(whole as u64);
         }
+    }
+
+    /// Its value, from -1 to 1 times its depth, as `settings` are, in the
+    /// sample it last moved on from: what [`Self::next`] gave there.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn last_value(&self, settings: &LfoSettings) -> f32 {
+        let at = self.last_phase + f64::from(unit(settings.phase));
+        // At most one cycle on, as the phase is below 1.
+        let (index, at) =
+            if at >= 1.0 { (self.last_cycles.wrapping_add(1), at - 1.0) } else { (self.last_cycles, at) };
+        // `at` is below 1 as a double; as a float it can round up to 1, which
+        // every shape takes as the start of the next cycle's.
+        let value = shape_at(settings.shape, (at as f32).min(1.0 - f32::EPSILON / 2.0), index, self.seed);
         value * unit(settings.depth)
     }
 }
@@ -228,10 +255,13 @@ impl Glide {
 #[derive(Clone, Copy, Debug)]
 pub struct Shared {
     lfos: [Lfo; LFOS],
+    /// What the LFOs were set to in the sample [`Self::next`] last ran: their
+    /// values there are worked out from them only when read.
+    lfo_settings: [LfoSettings; LFOS],
     wheel: Glide,
     pressure: Glide,
-    /// Each source's value this sample, as [`Self::next`] last found it.
-    lfo_values: [f32; LFOS],
+    /// Each other source's value this sample, as [`Self::next`] last found
+    /// it.
     wheel_value: f32,
     pressure_value: f32,
     macros: [f32; MACROS],
@@ -241,9 +271,9 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             lfos: std::array::from_fn(Lfo::new),
+            lfo_settings: [LfoSettings::default(); LFOS],
             wheel: Glide::default(),
             pressure: Glide::default(),
-            lfo_values: [0.0; LFOS],
             wheel_value: 0.0,
             pressure_value: 0.0,
             macros: [0.0; MACROS],
@@ -274,15 +304,25 @@ impl Shared {
     }
 
     /// Works out every shared source's value this sample, as `settings` are
-    /// now, then moves each on by one sample at `sample_rate`.
+    /// now, then moves each on by one sample at `sample_rate`. An LFO's
+    /// value is read only where a mod slot routes from it, so only their
+    /// places in their cycles move on here: [`Self::lfo`] works a value out
+    /// when it is read.
     pub fn next(&mut self, settings: &ModSettings, sample_rate: f32) {
-        for ((lfo, value), lfo_settings) in self.lfos.iter_mut().zip(&mut self.lfo_values).zip(&settings.lfos) {
-            *value = lfo.next(lfo_settings, sample_rate);
+        for (lfo, lfo_settings) in self.lfos.iter_mut().zip(&settings.lfos) {
+            lfo.step(lfo_settings.rate, sample_rate);
         }
+        self.lfo_settings = settings.lfos;
         let step = 1.0 / (CONTROL_GLIDE_SECONDS * sample_rate);
         self.wheel_value = self.wheel.next(step);
         self.pressure_value = self.pressure.next(step);
         self.macros = settings.macros.map(unit);
+    }
+
+    /// LFO `n`'s value this sample, as [`Self::next`] last found it.
+    #[must_use]
+    pub fn lfo(&self, n: usize) -> f32 {
+        self.lfos[n].last_value(&self.lfo_settings[n])
     }
 }
 
@@ -400,9 +440,9 @@ impl Source {
             Self::Env1 => env_1,
             Self::Env2 => note.envelope_2.level(),
             Self::Env3 => note.envelope_3.level(),
-            Self::Lfo1 => shared.lfo_values[0],
-            Self::Lfo2 => shared.lfo_values[1],
-            Self::Lfo3 => shared.lfo_values[2],
+            Self::Lfo1 => shared.lfo(0),
+            Self::Lfo2 => shared.lfo(1),
+            Self::Lfo3 => shared.lfo(2),
             Self::Random => note.random,
             Self::Velocity => note.velocity,
             Self::Key => note.key,

@@ -69,7 +69,7 @@ use crate::grain_view::GrainView;
 use crate::granular::{GrainSettings, Window};
 use crate::meter::OutputMeter;
 use crate::mod_matrix::{ModDestination, ModSource, Routes, Slot as ModSlot, MOD_SLOTS};
-use crate::modulation::{LfoSettings, LfoShape, ModSettings};
+use crate::modulation::{LfoSettings, LfoShape, ModSettings, Source, LFOS, MACROS};
 use crate::sample::{LoadError, Loaded, SampleBank};
 use crate::synth::{GrainSource, Osc, OscMode, Shaping, Sources, Synth, VoiceMode, MAX_VOICES};
 use crate::warp::WarpMode;
@@ -1406,15 +1406,54 @@ impl PluginLogic for Stratum {
         let filter_type = params.filt1_type.value().to_index();
         let filter_2_on = params.filt2_on.value();
         let filter_2_routing = params.filt2_routing.value().to_index();
-        let lfos = [
-            (&params.lfo1_rate, &params.lfo1_depth, &params.lfo1_phase, &params.lfo1_shape),
-            (&params.lfo2_rate, &params.lfo2_depth, &params.lfo2_phase, &params.lfo2_shape),
-            (&params.lfo3_rate, &params.lfo3_depth, &params.lfo3_phase, &params.lfo3_shape),
+        // Unsmoothed settings, which only change between blocks.
+        let (amp_attack, amp_decay, amp_release) =
+            (params.amp_attack.value(), params.amp_decay.value(), params.amp_release.value());
+        let (env2_attack, env2_decay, env2_release) =
+            (params.env2_attack.value(), params.env2_decay.value(), params.env2_release.value());
+        let (env3_attack, env3_decay, env3_release) =
+            (params.env3_attack.value(), params.env3_decay.value(), params.env3_release.value());
+        let samples = buffer.num_samples();
+        // Each mod slot's source and destination, and what it routes from and
+        // to, if anything.
+        let mod_slots = params.mod_slots().map(|(source, destination, amount)| {
+            let (source, destination) = (source.value().to_index(), destination.value().to_index());
+            (source, destination, amount, mod_matrix::route(source, destination))
+        });
+        // A mod slot without a source or a destination routes nothing at any
+        // amount. Its amount, which nothing reads, moves on a whole block in
+        // one step, to the bit where it would get one sample at a time. With
+        // no slot routing, the routes are empty without asking.
+        for (_, _, amount, route) in &mod_slots {
+            if route.is_none() {
+                read_block(amount, samples);
+            }
+        }
+        let any_routing = mod_slots.iter().any(|(.., route)| route.is_some());
+        // The LFOs' depths and phases, and the macros, are read sample by
+        // sample only if a slot routes from an LFO or a macro. Otherwise
+        // nothing reads them as they move (`Synth::source_values` gives their
+        // values as the block ends), so they too move on a whole block in one
+        // step, and play the whole block at where it ends.
+        let lfo_or_macro = |source: Source| {
+            use Source as S;
+            matches!(source, S::Lfo1 | S::Lfo2 | S::Lfo3 | S::Macro1 | S::Macro2 | S::Macro3 | S::Macro4)
+        };
+        let read_shared = mod_slots.iter().any(|(.., route)| route.is_some_and(|(source, _)| lfo_or_macro(source)));
+        // Each LFO's rate and shape, which only change between blocks.
+        let block_lfos = [
+            (&params.lfo1_rate, &params.lfo1_shape),
+            (&params.lfo2_rate, &params.lfo2_shape),
+            (&params.lfo3_rate, &params.lfo3_shape),
         ]
-        .map(|(rate, depth, phase, shape)| (rate.value(), depth, phase, shape.value().to_index()));
-        let mod_slots = params
-            .mod_slots()
-            .map(|(source, destination, amount)| (source.value().to_index(), destination.value().to_index(), amount));
+        .map(|(rate, shape)| LfoSettings {
+            rate: rate.value(),
+            shape: shape.value().to_index(),
+            ..LfoSettings::default()
+        });
+        let at_block_end = |param: &FloatParam| read_block(param, samples);
+        let block_shared =
+            (!read_shared).then(|| (lfo_settings(params, &block_lfos, at_block_end), macros(params, at_block_end)));
         // The block's peak, for the MASTER meter. Read from what is output, so
         // the meter never changes the sound.
         let mut peak = 0.0f32;
@@ -1460,6 +1499,10 @@ impl PluginLogic for Stratum {
                 sub: params.sub_level.read(),
                 noise: params.noise_level.read(),
             };
+            let (lfos, macros) = block_shared.unwrap_or_else(|| {
+                let read = |param: &FloatParam| param.read();
+                (lfo_settings(params, &block_lfos, read), macros(params, read))
+            });
             let shaping = Shaping {
                 filter: FilterSettings {
                     response: filter_type,
@@ -1475,40 +1518,38 @@ impl PluginLogic for Stratum {
                     drive: params.filt2_drive.read(),
                 },
                 envelope: Adsr {
-                    attack: params.amp_attack.value(),
-                    decay: params.amp_decay.value(),
+                    attack: amp_attack,
+                    decay: amp_decay,
                     sustain: params.amp_sustain.read(),
-                    release: params.amp_release.value(),
+                    release: amp_release,
                 },
                 modulation: ModSettings {
                     envelope_2: Adsr {
-                        attack: params.env2_attack.value(),
-                        decay: params.env2_decay.value(),
+                        attack: env2_attack,
+                        decay: env2_decay,
                         sustain: params.env2_sustain.read(),
-                        release: params.env2_release.value(),
+                        release: env2_release,
                     },
                     envelope_3: Adsr {
-                        attack: params.env3_attack.value(),
-                        decay: params.env3_decay.value(),
+                        attack: env3_attack,
+                        decay: env3_decay,
                         sustain: params.env3_sustain.read(),
-                        release: params.env3_release.value(),
+                        release: env3_release,
                     },
-                    lfos: lfos.map(|(rate, depth, phase, shape)| LfoSettings {
-                        rate,
-                        depth: depth.read(),
-                        // The parameter is in degrees, the LFO in cycles.
-                        phase: phase.read() / 360.0,
-                        shape,
-                    }),
-                    macros: [&params.macro_1, &params.macro_2, &params.macro_3, &params.macro_4].map(|m| m.read()),
+                    lfos,
+                    macros,
                 },
-                // Every amount is read each sample, so its smoothing runs on
-                // whether or not its slot routes anything.
-                routes: Routes::new(&mod_slots.map(|(source, destination, amount)| ModSlot {
-                    source,
-                    destination,
-                    amount: amount.read(),
-                })),
+                // Every routing slot's amount is read each sample, so its
+                // smoothing runs on whether or not the amount is 0.
+                routes: if any_routing {
+                    Routes::new(&mod_slots.map(|(source, destination, amount, route)| ModSlot {
+                        source,
+                        destination,
+                        amount: if route.is_some() { amount.read() } else { 0.0 },
+                    }))
+                } else {
+                    Routes::EMPTY
+                },
             };
             let [left, right] = state.tick(at, &sources, &shaping, ends);
             let level = params.level.read();
@@ -1554,6 +1595,41 @@ impl PluginLogic for Stratum {
 enum Slot {
     A,
     B,
+}
+
+/// What `samples` reads of `param` in a row would give, as the last of them,
+/// leaving it where they would, to the bit: for linear smoothing. Moving, it
+/// takes them all (`read_after` steps it once a sample). Settled within a
+/// step of where it is going, one read lands it there exactly, and the rest
+/// leave it there.
+fn read_block(param: &FloatParam, samples: usize) -> f32 {
+    if samples == 0 || param.is_smoothing() { param.read_after(samples) } else { param.read() }
+}
+
+/// The LFOs' settings: each rate and shape as in `block`, which has them for
+/// the block, and each depth and phase as `read` reads it.
+#[inline]
+fn lfo_settings(
+    params: &StratumParams,
+    block: &[LfoSettings; LFOS],
+    read: impl Fn(&FloatParam) -> f32,
+) -> [LfoSettings; LFOS] {
+    let lfos = [
+        (&params.lfo1_depth, &params.lfo1_phase),
+        (&params.lfo2_depth, &params.lfo2_phase),
+        (&params.lfo3_depth, &params.lfo3_phase),
+    ];
+    std::array::from_fn(|n| {
+        let (depth, phase) = lfos[n];
+        // The parameter is in degrees, the LFO in cycles.
+        LfoSettings { depth: read(depth), phase: read(phase) / 360.0, ..block[n] }
+    })
+}
+
+/// Each macro's value, as `read` reads it.
+#[inline]
+fn macros(params: &StratumParams, read: impl Fn(&FloatParam) -> f32) -> [f32; MACROS] {
+    [&params.macro_1, &params.macro_2, &params.macro_3, &params.macro_4].map(read)
 }
 
 /// Whether a slot is in granular mode, whether its grains read its sample,
@@ -1645,7 +1721,7 @@ mod tests {
     use crate::wav::make::{mono, wav, Store};
     use crate::test_support::{
         assert_finite, count_allocations, harmonic_levels, max_step, peak, process_block, render, render_changing,
-        tone_level, Rendered,
+        render_through, tone_level, Rendered,
     };
 
     const SR: f64 = 48_000.0;
@@ -5831,6 +5907,79 @@ mod tests {
                 assert!(blocks.out == played.out, "{what}: the block size changed the sound");
             }
         }
+    }
+
+    // ── The plain voice loop ───────────────────────────────────────
+
+    /// Whether two renders are the same to the bit, ends and all.
+    fn same_to_the_bit(a: &Rendered, b: &Rendered) -> bool {
+        let bits = |r: &Rendered| -> Vec<Vec<u32>> {
+            r.out.iter().map(|side| side.iter().map(|s| s.to_bits()).collect()).collect()
+        };
+        bits(a) == bits(b) && a.ends == b.ends
+    }
+
+    /// The plain voice loop, which plays most sounds (one wavetable copy in
+    /// each slot, unwarped, the mod matrix moving nothing), plays each as
+    /// the general loop does, to the bit: every factory preset, every source
+    /// in each voice mode and through filter 2, and a patch whose warps,
+    /// unison, filter 2, grains, position and a mod slot change as it plays,
+    /// in and out of what the plain loop plays.
+    #[test]
+    fn the_plain_voice_loop_plays_as_the_general_one() {
+        let notes = [
+            NoteEvent::on(0, 1, 45, 1.0),
+            NoteEvent::on(300, 2, 64, 0.7),
+            NoteEvent::off(5_000, 1, 45, 0.0),
+            NoteEvent::on(6_000, 3, 52, 0.9),
+            NoteEvent::off(9_000, 2, 64, 0.0),
+        ];
+        let mut patches = Vec::new();
+        for mode in [VoiceMode::Poly, VoiceMode::Mono, VoiceMode::Legato] {
+            let params = every_source(TableChoice::VowelWalk, 0.5);
+            params.filt1_cutoff.set_value(2_000.0);
+            params.filt1_resonance.set_value(0.5);
+            params.filt1_drive.set_value(0.5);
+            params.voice_mode.set_value(mode);
+            patches.push((format!("every source, {mode:?}"), params));
+        }
+        let parallel = every_source(TableChoice::VowelWalk, 0.5);
+        parallel.filt2_on.set_value(true);
+        parallel.filt2_routing.set_value(FilterRouting::Parallel);
+        parallel.filt2_resonance.set_value(0.6);
+        patches.push(("every source, filter 2 in parallel".to_string(), parallel));
+        for preset in crate::presets::factory_presets() {
+            let params = StratumParams::default();
+            assert!(aura::apply_factory_preset(&params, preset), "{}", preset.key);
+            patches.push((preset.key.to_string(), params));
+        }
+        for (what, params) in &patches {
+            let plain = render_through(params, SR, 512, &notes, &[], 12_000, false, |_| {});
+            let general = render_through(params, SR, 512, &notes, &[], 12_000, true, |_| {});
+            assert!(peak(&plain.out) > 0.0, "{what} is silent");
+            assert!(same_to_the_bit(&plain, &general), "{what}: the plain loop plays it differently");
+        }
+
+        let changing = |general_only: bool| {
+            let params = every_source(TableChoice::VowelWalk, 0.5);
+            render_through(&params, SR, 333, &notes, &[], 12_000, general_only, |at| {
+                let spectral = (at / 2_000) % 3 == 1;
+                params.osc_a_warp_mode.set_value(if spectral { WarpMode::Spectral } else { WarpMode::Off });
+                params.osc_a_warp_amount.set_value(0.6);
+                params.osc_b_warp_mode.set_value(if (at / 2_500) % 2 == 1 { WarpMode::Sync } else { WarpMode::Off });
+                params.osc_b_warp_amount.set_value(0.4);
+                params.osc_b_unison.set_value(if (at / 3_000) % 2 == 1 { 3 } else { 1 });
+                params.filt2_on.set_value((at / 3_500) % 2 == 1);
+                params.set_plain(200, if (at / 4_000) % 2 == 1 { 1.0 } else { 0.0 });
+                params.osc_a_position.set_value(if (at / 1_000) % 2 == 1 { 0.9 } else { 0.1 });
+                let moving = (at / 1_300) % 3 == 1;
+                let destination = if moving { ModDestination::OscAPosition } else { ModDestination::None };
+                route(&params, 1, ModSource::Lfo1, destination, 0.4);
+            })
+        };
+        let plain = changing(false);
+        assert!(peak(&plain.out) > 0.0);
+        assert!(same_to_the_bit(&plain, &changing(true)), "changing as it plays, the plain loop plays differently");
     }
 
     // ── Real-time safety ───────────────────────────────────────────
