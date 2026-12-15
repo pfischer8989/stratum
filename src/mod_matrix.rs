@@ -467,7 +467,7 @@ impl Routes {
 /// What the mod matrix moves each destination by in one voice, or in all of
 /// them for the shared destinations: an offset along its range, from -1 to 1,
 /// gliding to where the routes put it.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Offsets {
     offsets: [f32; DESTINATIONS],
     /// The destinations whose offset is not 0, by bit.
@@ -475,6 +475,13 @@ pub struct Offsets {
     /// Whether the offsets go straight to where the routes put them, as for
     /// a note's first sample.
     fresh: bool,
+}
+
+// By hand: std has no `Default` for arrays longer than 32.
+impl Default for Offsets {
+    fn default() -> Self {
+        Self { offsets: [0.0; DESTINATIONS], live: 0, fresh: false }
+    }
 }
 
 impl Offsets {
