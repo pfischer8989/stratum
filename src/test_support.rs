@@ -147,8 +147,9 @@ pub(crate) fn render_changing(
     render_through(params, sample_rate, block_size, notes, midi, frames, false, change)
 }
 
-/// [`render_changing`], with every sample through the synth's general voice
-/// loop if `general_only`, never its plain one.
+/// [`render_changing`], played if `general_only` as the synth played before
+/// it skipped what is switched off: see [`crate::synth::Synth`]'s
+/// `general_only`.
 #[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
 pub(crate) fn render_through(
     params: &StratumParams,
