@@ -135,7 +135,6 @@ pub(crate) fn render(
 
 /// [`render`], with `change` called before each block with the block's start,
 /// to change `params` as it plays.
-#[allow(clippy::cast_possible_truncation)]
 pub(crate) fn render_changing(
     params: &StratumParams,
     sample_rate: f64,
@@ -143,6 +142,23 @@ pub(crate) fn render_changing(
     notes: &[NoteEvent],
     midi: &[(u32, MidiMessage)],
     frames: usize,
+    change: impl FnMut(usize),
+) -> Rendered {
+    render_through(params, sample_rate, block_size, notes, midi, frames, false, change)
+}
+
+/// [`render_changing`], played if `general_only` as the synth played before
+/// it skipped what is switched off: see [`crate::synth::Synth`]'s
+/// `general_only`.
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+pub(crate) fn render_through(
+    params: &StratumParams,
+    sample_rate: f64,
+    block_size: usize,
+    notes: &[NoteEvent],
+    midi: &[(u32, MidiMessage)],
+    frames: usize,
+    general_only: bool,
     mut change: impl FnMut(usize),
 ) -> Rendered {
     assert!(block_size > 0, "block size must be at least 1");
@@ -150,6 +166,7 @@ pub(crate) fn render_changing(
     params.snap_smoothers();
     let mut state = Stratum::init(params, sample_rate);
     Stratum::reset(&mut state, params, &AudioConfig::new(sample_rate, block_size).with_channels(0, 2));
+    state.general_only = general_only;
 
     let mut all_notes = NoteBuffer::new();
     for &ev in notes {

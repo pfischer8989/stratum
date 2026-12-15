@@ -770,6 +770,9 @@ impl<C: Copy> FilterMemo<C> {
 /// plus Parallel's.
 const FILTER_2_OFF: usize = 0;
 
+/// [`crate::warp::WarpMode::Off`]'s index.
+const WARP_OFF: usize = 0;
+
 /// How each of [`FILTER_2_OFF`], Series and Parallel, in that order, makes a
 /// voice from its two filters: filter 1's output's share of the voice, filter
 /// 2's output's share, and of filter 2's input, filter 1's output's share and
@@ -1048,39 +1051,19 @@ struct Shape {
     reading: [usize; SLOTS],
 }
 
-/// One voice's sound.
+/// One voice's sound, bar its grain clouds, which [`Synth`] keeps apart.
+///
+/// Every sounding voice reads its tone every sample, so the tones are kept
+/// small, and in the order written (`repr(C)`): first what a voice reads every
+/// sample whatever it plays, then each slot's oscillators, copy 0 first, then
+/// what only unison, filter 2 and the mod matrix read. Sixteen voices' worth
+/// of what every sample reads then stays together in the nearest cache.
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 struct Tone {
-    /// Each slot's wavetable oscillator, one copy for each voice of its
-    /// unison: copy 0 alone at one voice.
-    osc_a: [Oscillator; MAX_UNISON],
-    osc_b: [Oscillator; MAX_UNISON],
-    /// The note's step: how much of a cycle goes by each sample.
-    step: f32,
-    /// Each slot's grains. Each scatters its grains its own way, from note to
-    /// note: only a reset starts that again.
-    cloud_a: GrainCloud,
-    cloud_b: GrainCloud,
-    sub: Sub,
-    /// Runs on from note to note: only a reset starts it again.
-    noise: Noise,
-    /// Filter 1 on the left, or on both sides while they are the same, and
-    /// on the right while they are not.
-    filter: Svf,
-    filter_right: Svf,
-    /// The same for filter 2.
-    ladder: Ladder,
-    ladder_right: Ladder,
     envelope: Envelope,
     /// The note's velocity, which the envelope is scaled by.
     velocity: f32,
-    /// The note's own modulation sources: ENV 2, ENV 3, its random value,
-    /// velocity and key.
-    sources: NoteSources,
-    /// What the mod matrix moves each destination by in this voice.
-    mods: Offsets,
-    /// The last sample it made, on the left and on the right.
-    last: [f32; 2],
     /// What is left of the note this one cut off, so a stolen or retriggered
     /// voice starts without a jump: the old note's last value, times a share
     /// falling in a straight line from 1 to exactly 0.
@@ -1091,17 +1074,50 @@ struct Tone {
     /// a share falling in a straight line from 1 to exactly 0.
     skew: f32,
     skew_share: f32,
+    /// The last sample it made, on the left and on the right.
+    last: [f32; 2],
+    sub: Sub,
+    /// Runs on from note to note: only a reset starts it again.
+    noise: Noise,
+    /// Filter 1 on the left, or on both sides while they are the same, and
+    /// on the right while they are not.
+    filter: Svf,
+    /// The note's own modulation sources: ENV 2, ENV 3, its random value,
+    /// velocity and key.
+    sources: NoteSources,
+    /// Each slot's wavetable oscillator, one copy for each voice of its
+    /// unison: copy 0 alone at one voice.
+    osc_a: [Oscillator; MAX_UNISON],
+    osc_b: [Oscillator; MAX_UNISON],
+    /// The note's step: how much of a cycle goes by each sample.
+    step: f32,
+    filter_right: Svf,
+    /// The same for filter 2.
+    ladder: Ladder,
+    ladder_right: Ladder,
+    /// What the mod matrix moves each destination by in this voice, read
+    /// only while it moves something.
+    mods: Offsets,
 }
 
 impl Tone {
     /// Starts a note at MIDI key `key`, each slot's unison copies tuned by
-    /// its `ratios`, with `random` as its Random modulation source.
-    fn start(&mut self, key: u8, velocity: f32, random: f32, sample_rate: f32, ratios: [&[f32; MAX_UNISON]; SLOTS]) {
+    /// its `ratios`, with `random` as its Random modulation source, and the
+    /// voice's grain `clouds` with it.
+    fn start(
+        &mut self,
+        key: u8,
+        velocity: f32,
+        random: f32,
+        sample_rate: f32,
+        ratios: [&[f32; MAX_UNISON]; SLOTS],
+        clouds: &mut [GrainCloud; SLOTS],
+    ) {
         let residual = if self.is_silent() { [0.0; 2] } else { self.last };
         let step = midi_note_to_freq(key) / sample_rate;
-        let (mut cloud_a, mut cloud_b) = (self.cloud_a, self.cloud_b);
-        cloud_a.start(step);
-        cloud_b.start(step);
+        for cloud in clouds.iter_mut() {
+            cloud.start(step);
+        }
         let copies = |ratios: &[f32; MAX_UNISON]| -> [Oscillator; MAX_UNISON] {
             std::array::from_fn(|k| unison_oscillator(step * ratios[k], k))
         };
@@ -1109,8 +1125,6 @@ impl Tone {
             osc_a: copies(ratios[0]),
             osc_b: copies(ratios[1]),
             step,
-            cloud_a,
-            cloud_b,
             sub: Sub { phase: 0.0, step: step / 2.0 },
             noise: self.noise,
             envelope: Envelope::started(),
@@ -1138,9 +1152,15 @@ impl Tone {
     /// the filter and each oscillator's place in its cycle run on, so nothing
     /// starts again and nothing jumps; only the pitch, and the Key
     /// modulation source, change, at once. Each slot's unison copies keep
-    /// their tuning by `ratios`. Grains sounding play out at their own pitch,
-    /// and new ones start at the new one.
-    fn repitch(&mut self, key: u8, sample_rate: f32, ratios: [&[f32; MAX_UNISON]; SLOTS]) {
+    /// their tuning by `ratios`. Grains sounding in the voice's `clouds` play
+    /// out at their own pitch, and new ones start at the new one.
+    fn repitch(
+        &mut self,
+        key: u8,
+        sample_rate: f32,
+        ratios: [&[f32; MAX_UNISON]; SLOTS],
+        clouds: &mut [GrainCloud; SLOTS],
+    ) {
         let step = midi_note_to_freq(key) / sample_rate;
         self.step = step;
         self.sources.repitch(key);
@@ -1150,8 +1170,9 @@ impl Tone {
             }
         }
         self.sub.step = step / 2.0;
-        self.cloud_a.retune(step);
-        self.cloud_b.retune(step);
+        for cloud in clouds.iter_mut() {
+            cloud.retune(step);
+        }
     }
 
     /// The two sides become the same, the right now filtered as the left:
@@ -1181,7 +1202,9 @@ impl Tone {
     /// The next sample, on the left and on the right, from the voice's mixed
     /// sources there: through the filters, kept within twice full scale, then
     /// the envelope. Unless `stereo`, both sides are `input[0]`, filtered
-    /// once.
+    /// once. Built into each voice loop that calls it, every sample for every
+    /// voice, rather than called.
+    #[inline(always)]
     fn tick(&mut self, input: [f32; 2], stereo: bool, shape: &Shape) -> [f32; 2] {
         let left = filtered(&mut self.filter, &mut self.ladder, input[0], shape);
         let right =
@@ -1230,6 +1253,10 @@ pub struct Synth {
     table: NoteVoiceTable,
     /// `tones[i]` sounds for `table.voices()[i]`.
     tones: [Tone; MAX_VOICES],
+    /// Each voice's grain clouds for Osc A and Osc B: `clouds[i]` for
+    /// `tones[i]`, moving with it. Each scatters its grains its own way, from
+    /// note to note: only a reset starts that again.
+    clouds: [[GrainCloud; SLOTS]; MAX_VOICES],
     /// `started[i]` is when voice `i`'s note started, as a count of the notes
     /// started so far. It only orders the voices by age, so it counts on
     /// through a reset.
@@ -1258,6 +1285,11 @@ pub struct Synth {
     /// and Osc B: `cycles[i]` for `tones[i]`, moving with it.
     resynth: Resynth,
     cycles: Vec<[Cycles; SLOTS]>,
+    /// Whether Osc A's and Osc B's Spectral was heard last sample, so the
+    /// sounding voices may hold cycles for it. Once it is not heard, each
+    /// sounding voice forgets them, and until it is heard again they hold
+    /// none, so there is nothing to forget.
+    spectral_heard: [bool; SLOTS],
     /// Whether the voices played the two sides apart last sample: a slot
     /// not all grain cloud had more of its unison heard than its one copy at
     /// a gain of 1.
@@ -1302,9 +1334,23 @@ pub struct Synth {
     /// What the mod matrix keeps for each voice: `voice_mods[i]` for voice
     /// `i`.
     voice_mods: [VoiceMods; MAX_VOICES],
+    /// Whether a sounding voice may still hold what the mod matrix last
+    /// moved in it, or a note's fresh start: after it moved something, and
+    /// after a note event or a change of voice mode. The first sample it
+    /// moves nothing settles every sounding voice, which then stay settled.
+    unsettled: bool,
     /// Draws each note's Random modulation source: the same every time
     /// from a reset, and apart from every voice's noise and grain clouds.
     random: Noise,
+    /// For tests: every sample as the synth played before it skipped what
+    /// is switched off, to show it plays the same. Every voice goes through
+    /// the general voice loop, never the plain one; moved by nothing, each
+    /// settles every sample; each readies its Spectral cycles every sample;
+    /// a moved warp amount is worked out even for Off; and `process` reads
+    /// every mod slot's amount, the LFOs' depths and phases and the macros
+    /// every sample.
+    #[cfg(test)]
+    pub(crate) general_only: bool,
 }
 
 /// The seed of each note's Random modulation source: past the voices' noise
@@ -1327,15 +1373,14 @@ fn spread_clocks(cycles: &mut [[Cycles; SLOTS]], sample_rate: f32) {
     }
 }
 
-/// Silent voices, each with its own noise and its own scatter of grains in
-/// each slot.
+/// Silent voices, each with its own noise.
 fn fresh_tones() -> [Tone; MAX_VOICES] {
-    std::array::from_fn(|voice| Tone {
-        noise: Noise::seeded(voice),
-        cloud_a: GrainCloud::new(MAX_VOICES + 2 * voice),
-        cloud_b: GrainCloud::new(MAX_VOICES + 2 * voice + 1),
-        ..Tone::default()
-    })
+    std::array::from_fn(|voice| Tone { noise: Noise::seeded(voice), ..Tone::default() })
+}
+
+/// Silent grain clouds, each voice's own scatter of grains in each slot.
+fn fresh_clouds() -> [[GrainCloud; SLOTS]; MAX_VOICES] {
+    std::array::from_fn(|voice| std::array::from_fn(|slot| GrainCloud::new(MAX_VOICES + 2 * voice + slot)))
 }
 
 impl Synth {
@@ -1352,6 +1397,7 @@ impl Synth {
             sample_rate,
             table,
             tones: fresh_tones(),
+            clouds: fresh_clouds(),
             started: [0; MAX_VOICES],
             starts: 0,
             before,
@@ -1367,6 +1413,7 @@ impl Synth {
             unison: [Unison::default(); SLOTS],
             resynth: Resynth::new(),
             cycles,
+            spectral_heard: [false; SLOTS],
             stereo: false,
             filter_memo: FilterMemo::default(),
             ladder_memo: FilterMemo::default(),
@@ -1383,7 +1430,10 @@ impl Synth {
             moving: 0,
             control_in: 0,
             voice_mods: [VoiceMods::default(); MAX_VOICES],
+            unsettled: false,
             random: Noise::seeded(RANDOM_SEED),
+            #[cfg(test)]
+            general_only: false,
         }
     }
 
@@ -1408,9 +1458,11 @@ impl Synth {
                 // its cloud again with its next note.
                 let granular = [self.granular_a, self.granular_b][i] > 0.0;
                 let read = granular
-                    && self.tones.iter().any(|tone| {
-                        !tone.is_silent() && [&tone.cloud_a, &tone.cloud_b][i].reads_sample(leaving.id())
-                    });
+                    && self
+                        .tones
+                        .iter()
+                        .zip(&self.clouds)
+                        .any(|(tone, clouds)| !tone.is_silent() && clouds[i].reads_sample(leaving.id()));
                 slot.leaving = if read { Some(leaving) } else { bank.retire(i, leaving).err() };
             }
             if slot.leaving.is_none()
@@ -1429,6 +1481,7 @@ impl Synth {
         self.attack = attack;
         self.release = release;
         self.tones = fresh_tones();
+        self.clouds = fresh_clouds();
         spread_clocks(&mut self.cycles, sample_rate);
         self.reading = [false; SLOTS];
         self.mono = None;
@@ -1437,6 +1490,7 @@ impl Synth {
         self.moving = 0;
         self.control_in = 0;
         self.voice_mods = [VoiceMods::default(); MAX_VOICES];
+        self.unsettled = false;
         self.random = Noise::seeded(RANDOM_SEED);
         self.table.mark_all_silent(0);
         // A reset kills the voices for the host too: it needs no NOTE_END.
@@ -1474,6 +1528,7 @@ impl Synth {
     /// Applies one note event, pushing any `NOTE_END` it causes to `ends`.
     /// Note expressions and per-note modulation are ignored for now.
     pub fn handle(&mut self, mut event: NoteEvent, ends: &mut NoteBuffer) {
+        self.unsettled = true;
         match &mut event.kind {
             // Not `clamp`, which would let a NaN through.
             NoteEventKind::On { velocity } => {
@@ -1521,7 +1576,7 @@ impl Synth {
                 let key = voice.key.clamp(0, 127) as u8;
                 let ratios = [&self.unison[0].ratios, &self.unison[1].ratios];
                 let random = self.random.sample();
-                tone.start(key, voice.velocity, random, self.sample_rate, ratios);
+                tone.start(key, voice.velocity, random, self.sample_rate, ratios, &mut self.clouds[i]);
                 // A new note makes its Spectral cycles afresh.
                 self.cycles[i].iter_mut().for_each(Cycles::forget);
                 self.starts += 1;
@@ -1568,6 +1623,7 @@ impl Synth {
         }
         let from_poly = self.voice_mode == VoiceMode::Poly;
         self.voice_mode = mode;
+        self.unsettled = true;
         if from_poly {
             self.mono = None;
             self.follow_newest(None, 0);
@@ -1595,14 +1651,16 @@ impl Synth {
                 Some(s) if s == n && played != Some(n) => {}
                 Some(s) => {
                     let held = self.before[s].is_gated();
-                    // Its Spectral cycles move with it.
+                    // Its grain clouds and Spectral cycles move with it.
                     self.tones.swap(s, n);
+                    self.clouds.swap(s, n);
                     self.cycles.swap(s, n);
+                    let clouds = &mut self.clouds[n];
                     if self.voice_mode == VoiceMode::Legato && held {
-                        self.tones[n].repitch(key, self.sample_rate, ratios);
+                        self.tones[n].repitch(key, self.sample_rate, ratios, clouds);
                     } else {
                         let random = self.random.sample();
-                        self.tones[n].start(key, voice.velocity, random, self.sample_rate, ratios);
+                        self.tones[n].start(key, voice.velocity, random, self.sample_rate, ratios, clouds);
                         self.cycles[n].iter_mut().for_each(Cycles::forget);
                     }
                 }
@@ -1610,7 +1668,8 @@ impl Synth {
                 None if played != Some(n) && !self.tones[n].is_silent() => {}
                 None => {
                     let random = self.random.sample();
-                    self.tones[n].start(key, voice.velocity, random, self.sample_rate, ratios);
+                    let clouds = &mut self.clouds[n];
+                    self.tones[n].start(key, voice.velocity, random, self.sample_rate, ratios, clouds);
                     self.cycles[n].iter_mut().for_each(Cycles::forget);
                 }
             }
@@ -1755,18 +1814,22 @@ impl Synth {
         let shared_recipe_a = spectral_recipe(&warp_a, &self.table_a, sources.osc_a.position).filter(|_| heard_a);
         let shared_recipe_b = spectral_recipe(&warp_b, &self.table_b, sources.osc_b.position).filter(|_| heard_b);
         let period = spectral::period(self.sample_rate);
-        // What every voice plays with before the mod matrix moves anything in
-        // it, and where each destination it moves lies along its range.
-        let base = VoiceSettings {
-            sources: *sources,
-            filter: shaping.filter,
-            filter_2: shaping.filter_2,
-            envelope: shaping.envelope,
-            envelope_2: mod_settings.envelope_2,
-            envelope_3: mod_settings.envelope_3,
-        };
         let voice_routes = routes.voice();
         let modulating = voice_routes != 0 || self.moving != 0;
+        // What every voice plays with before the mod matrix moves anything in
+        // it: only while it moves something.
+        let base = if modulating {
+            Some(VoiceSettings {
+                sources: *sources,
+                filter: shaping.filter,
+                filter_2: shaping.filter_2,
+                envelope: shaping.envelope,
+                envelope_2: mod_settings.envelope_2,
+                envelope_3: mod_settings.envelope_3,
+            })
+        } else {
+            None
+        };
         // Every voice's moved values are worked out on the same samples, one
         // in every MOD_CONTROL_SAMPLES, and a note's on its first, and go
         // between linearly. The offsets go as far each time as they glide
@@ -1780,7 +1843,80 @@ impl Synth {
         let mut normalized = None;
         let mod_mask = voice_routes | self.moving;
         let mut moving = 0;
+        #[cfg(test)]
+        let general_only = self.general_only;
+        #[cfg(not(test))]
+        let general_only = false;
+        if modulating {
+            self.unsettled = true;
+        } else if self.unsettled || general_only {
+            // Moved by nothing, a sounding voice's offsets glide from where
+            // they are, and its next aim starts from the unmoved settings.
+            // Once that is so, it stays so until a note starts or moves, or
+            // the matrix moves something again.
+            for (tone, mods) in self.tones.iter_mut().zip(&mut self.voice_mods) {
+                if !tone.is_silent() {
+                    tone.mods.settle();
+                    mods.release();
+                }
+            }
+            self.unsettled = false;
+        }
+        // A slot's cycles need readying while its Spectral is heard, and the
+        // first sample after, when each sounding voice forgets them. After
+        // that every sounding voice holds none: a note starts without any.
+        // While the mod matrix moves something, a voice may hear Spectral
+        // where the shared settings do not.
+        let spectral_heard = [shared_recipe_a.is_some() || modulating, shared_recipe_b.is_some() || modulating];
+        let ready_a = general_only || spectral_heard[0] || self.spectral_heard[0];
+        let ready_b = general_only || spectral_heard[1] || self.spectral_heard[1];
+        self.spectral_heard = spectral_heard;
         let mut mix = [0.0, 0.0];
+        // The plain sound, and most of what plays: both slots wavetable
+        // oscillators of one copy, unwarped, with no Spectral cycles to
+        // forget, nothing fading in any of them. Each voice then does what
+        // the loop below does for it, in the same order, to the bit, without
+        // asking at each step what is on. (A slot's wave times its share of
+        // 1, all of it, is the wave itself.)
+        let plain = !general_only
+            && !modulating
+            && !stereo
+            && warp_a.is_off()
+            && warp_b.is_off()
+            && self.granular_a == 0.0
+            && self.granular_b == 0.0
+            && !ready_a
+            && !ready_b;
+        if plain {
+            let [osc_a, osc_b, sub, noise] = shared_gains;
+            for (i, tone) in self.tones.iter_mut().enumerate() {
+                if tone.is_silent() {
+                    continue;
+                }
+                let mut wave = 0.0;
+                if osc_a != 0.0 {
+                    wave += shared_places_a.read(&tone.osc_a[0]) * osc_a;
+                }
+                if osc_b != 0.0 {
+                    wave += shared_places_b.read(&tone.osc_b[0]) * osc_b;
+                }
+                if sub != 0.0 {
+                    wave += tone.sub.read() * sub;
+                }
+                let white = tone.noise.sample();
+                if noise != 0.0 {
+                    wave += white * noise;
+                }
+                let [left, right] = tone.tick([wave, wave], false, &shared_shape);
+                mix[0] += left;
+                mix[1] += right;
+                if tone.is_silent() && !self.table.voices()[i].is_gated() {
+                    self.table.mark_silent(i, sample_offset);
+                }
+            }
+            self.table.flush_ends(ends);
+            return [mix[0] * VOICE_GAIN, mix[1] * VOICE_GAIN];
+        }
         for (i, tone) in self.tones.iter_mut().enumerate() {
             if tone.is_silent() {
                 continue;
@@ -1790,31 +1926,28 @@ impl Synth {
             // with the shared settings, as every voice did before there was
             // a matrix.
             let mods = &mut self.voice_mods[i];
-            let live = if modulating {
+            let live = if let Some(base) = &base {
                 let at_once = tone.mods.is_fresh();
                 if control || at_once {
                     let (env_1, note, shared) = (tone.envelope.level(), &tone.sources, &self.shared);
                     let value = |source: modulation::Source| source.value(env_1, note, shared);
                     tone.mods.follow(routes, voice_routes, value, control_step);
-                    let normalized = normalized.get_or_insert_with(|| normalize(&base, mod_mask));
+                    let normalized = normalized.get_or_insert_with(|| normalize(base, mod_mask));
                     let target = base.moved(&tone.mods, normalized);
-                    mods.aim(tone.mods.live(), &base, &target, sample_rate, at_once);
+                    mods.aim(tone.mods.live(), base, &target, sample_rate, at_once);
                 }
                 mods.glides.held
             } else {
-                tone.mods.settle();
-                mods.release();
                 0
             };
             moving |= live;
-            let own_settings;
-            let settings = if live == 0 {
-                &base
-            } else {
-                own_settings = mods.glides.settings(&base);
-                &own_settings
+            // What the voice plays with, if the matrix moves anything in it.
+            let own = match &base {
+                Some(base) if live != 0 => Some(mods.glides.settings(base)),
+                _ => None,
             };
-            let [osc_a, osc_b, sub, noise] = if live == 0 { shared_gains } else { settings.sources.gains() };
+            let slots = own.as_ref().map_or(sources, |own| &own.sources);
+            let [osc_a, osc_b, sub, noise] = if live == 0 { shared_gains } else { slots.gains() };
             if live != 0 {
                 self.reading[0] |= osc_a != 0.0 && self.granular_a > 0.0;
                 self.reading[1] |= osc_b != 0.0 && self.granular_b > 0.0;
@@ -1824,44 +1957,44 @@ impl Synth {
             let places_a = if live & POSITION[0] == 0 {
                 &shared_places_a
             } else {
-                own_places_a = self.table_a.places(self.wavetables, settings.sources.osc_a.position);
+                own_places_a = self.table_a.places(self.wavetables, slots.osc_a.position);
                 &own_places_a
             };
             let places_b = if live & POSITION[1] == 0 {
                 &shared_places_b
             } else {
-                own_places_b = self.table_b.places(self.wavetables, settings.sources.osc_b.position);
+                own_places_b = self.table_b.places(self.wavetables, slots.osc_b.position);
                 &own_places_b
             };
             let own_warp_a;
             let own_warp_b;
             let [memo_a, memo_b] = &mut mods.warps;
-            let warp_a = if live & WARP_AMOUNT[0] == 0 {
+            // Off alone, with no other mode fading, takes no amount: moved in
+            // its amount, a voice warps as every voice does.
+            let warp_a = if live & WARP_AMOUNT[0] == 0 || (!general_only && self.warp_a.is_only(WARP_OFF)) {
                 &warp_a
             } else {
-                own_warp_a = Warping::new(&self.warp_a, settings.sources.osc_a.warp_amount, memo_a);
+                own_warp_a = Warping::new(&self.warp_a, slots.osc_a.warp_amount, memo_a);
                 &own_warp_a
             };
-            let warp_b = if live & WARP_AMOUNT[1] == 0 {
+            let warp_b = if live & WARP_AMOUNT[1] == 0 || (!general_only && self.warp_b.is_only(WARP_OFF)) {
                 &warp_b
             } else {
-                own_warp_b = Warping::new(&self.warp_b, settings.sources.osc_b.warp_amount, memo_b);
+                own_warp_b = Warping::new(&self.warp_b, slots.osc_b.warp_amount, memo_b);
                 &own_warp_b
             };
             let (recipe_a, recipe_b) = if live == 0 {
                 (shared_recipe_a, shared_recipe_b)
             } else {
                 let (heard_a, heard_b) = (is_heard(osc_a, self.granular_a), is_heard(osc_b, self.granular_b));
-                let (position_a, position_b) = (settings.sources.osc_a.position, settings.sources.osc_b.position);
+                let (position_a, position_b) = (slots.osc_a.position, slots.osc_b.position);
                 (
                     spectral_recipe(warp_a, &self.table_a, position_a).filter(|_| heard_a),
                     spectral_recipe(warp_b, &self.table_b, position_b).filter(|_| heard_b),
                 )
             };
             let own_shape;
-            let shape = if live == 0 {
-                &shared_shape
-            } else {
+            let shape = if let Some(settings) = &own {
                 let mut moved = shared_shape;
                 let coefficients = &mut mods.coefficients;
                 if live & FILTER_1 != 0 {
@@ -1878,12 +2011,19 @@ impl Synth {
                 mods.advance();
                 own_shape = moved;
                 &own_shape
+            } else {
+                &shared_shape
             };
             let [cycles_a, cycles_b] = &mut self.cycles[i];
             let (resynth, tables) = (&mut self.resynth, self.wavetables);
-            ready_cycles(cycles_a, recipe_a, &tone.osc_a, unison_a.reading, resynth, tables, period);
-            ready_cycles(cycles_b, recipe_b, &tone.osc_b, unison_b.reading, resynth, tables, period);
+            if ready_a {
+                ready_cycles(cycles_a, recipe_a, &tone.osc_a, unison_a.reading, resynth, tables, period);
+            }
+            if ready_b {
+                ready_cycles(cycles_b, recipe_b, &tone.osc_b, unison_b.reading, resynth, tables, period);
+            }
             let (cycles_a, cycles_b) = (&*cycles_a, &*cycles_b);
+            let [cloud_a, cloud_b] = &mut self.clouds[i];
             // A source turned all the way down is not read at all. FM reads
             // the other slot's plain wavetable wave, whatever its level or
             // mode, and never its warped wave, so the two never feed back.
@@ -1892,10 +2032,10 @@ impl Synth {
             let mut wave = 0.0;
             let mut wide = [0.0, 0.0];
             if osc_a != 0.0 {
-                let (slot, granular) = (&settings.sources.osc_a, self.granular_a);
+                let (slot, granular) = (&slots.osc_a, self.granular_a);
                 if single_a {
                     let other = || places_b.read(&tone.osc_a[0]);
-                    let (osc, cloud) = (&tone.osc_a[0], &mut tone.cloud_a);
+                    let (osc, cloud) = (&tone.osc_a[0], &mut *cloud_a);
                     wave += slot_wave(
                         slot,
                         granular,
@@ -1910,7 +2050,7 @@ impl Synth {
                     ) * osc_a;
                 } else {
                     let other = |copy: usize| places_b.read(&tone.osc_a[copy]);
-                    let (oscs, cloud) = (&tone.osc_a, &mut tone.cloud_a);
+                    let (oscs, cloud) = (&tone.osc_a, &mut *cloud_a);
                     let [left, right] = wide_slot_wave(
                         slot,
                         granular,
@@ -1929,10 +2069,10 @@ impl Synth {
                 }
             }
             if osc_b != 0.0 {
-                let (slot, granular) = (&settings.sources.osc_b, self.granular_b);
+                let (slot, granular) = (&slots.osc_b, self.granular_b);
                 if single_b {
                     let other = || places_a.read(&tone.osc_b[0]);
-                    let (osc, cloud) = (&tone.osc_b[0], &mut tone.cloud_b);
+                    let (osc, cloud) = (&tone.osc_b[0], &mut *cloud_b);
                     wave += slot_wave(
                         slot,
                         granular,
@@ -1947,7 +2087,7 @@ impl Synth {
                     ) * osc_b;
                 } else {
                     let other = |copy: usize| places_a.read(&tone.osc_b[copy]);
-                    let (oscs, cloud) = (&tone.osc_b, &mut tone.cloud_b);
+                    let (oscs, cloud) = (&tone.osc_b, &mut *cloud_b);
                     let [left, right] = wide_slot_wave(
                         slot,
                         granular,
@@ -2013,7 +2153,7 @@ impl Synth {
                     if tone.is_silent() {
                         continue;
                     }
-                    let cloud = if slot == 0 { &tone.cloud_a } else { &tone.cloud_b };
+                    let cloud = &self.clouds[voice][slot];
                     if picture.head.is_none() {
                         picture.head = Some(cloud.head(grains[slot].position, frames, start));
                     }
@@ -2029,6 +2169,14 @@ impl Synth {
 mod tests {
     use super::*;
     use crate::test_support::harmonic_levels;
+
+    /// [`WARP_OFF`] is Off's index, which the voice loop takes as taking no
+    /// amount.
+    #[test]
+    fn warp_off_is_off() {
+        assert_eq!(crate::warp::WarpMode::Off.to_index(), WARP_OFF);
+        assert!(Warp::new(WARP_OFF, 0.7).is_off());
+    }
 
     /// One copy is the note at its own pitch, in the middle, at a gain of
     /// exactly 1. Two to eight lie evenly and symmetrically from the

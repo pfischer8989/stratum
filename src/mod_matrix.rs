@@ -364,6 +364,15 @@ pub fn moved(base: f32, normalized: f32, offset: f32, taper: Taper) -> f32 {
     if offset == 0.0 { base } else { taper.denormalize(normalized + offset) }
 }
 
+/// What a slot routes from and to, its Source's choice `source` and its
+/// Destination's choice `destination`, if it routes anything at any amount:
+/// a source and a destination, neither None nor past the last.
+#[must_use]
+pub fn route(source: usize, destination: usize) -> Option<(Source, usize)> {
+    let destination = destination.checked_sub(1).filter(|&d| d < DESTINATIONS)?;
+    Some((self::source(source)?, destination))
+}
+
 /// What one slot is set to: its source's and its destination's choices, as
 /// their indexes, and its amount.
 #[derive(Clone, Copy, Debug, Default)]
@@ -438,9 +447,7 @@ impl Routes {
         let mut routes = Self::EMPTY;
         for slot in slots {
             let amount = slot.amount.clamp(-1.0, 1.0);
-            // None, and a choice past the last, are no destination.
-            let destination = slot.destination.checked_sub(1).filter(|&d| d < DESTINATIONS);
-            let (Some(source), Some(destination)) = (source(slot.source), destination) else {
+            let Some((source, destination)) = route(slot.source, slot.destination) else {
                 continue;
             };
             // NaN is not 0, but routes nothing either.
