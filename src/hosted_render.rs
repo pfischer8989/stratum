@@ -236,8 +236,8 @@ fn assert_sounds(out: &[Vec<f32>; 2], what: &str) {
     assert!(peak > SILENT, "{what}: no sound from a note (peak {peak:e})");
 }
 
-/// Every parameter's ID and default, as the host sees them.
-fn param_defaults(host: &HostedPlugin) -> Vec<(u32, f64)> {
+/// Every parameter's info, as the host sees it.
+fn param_infos(host: &HostedPlugin) -> Vec<clap_param_info> {
     let params: &clap_plugin_params = host.extension(CLAP_EXT_PARAMS).expect("clap.params");
     // SAFETY: a live plugin's own extension, with valid pointers.
     unsafe {
@@ -246,10 +246,41 @@ fn param_defaults(host: &HostedPlugin) -> Vec<(u32, f64)> {
             .map(|index| {
                 let mut info: clap_param_info = std::mem::zeroed();
                 assert!((params.get_info.expect("get_info"))(host.plugin, index, &raw mut info), "param {index}");
-                (info.id, info.default_value)
+                info
             })
             .collect()
     }
+}
+
+/// Every parameter's ID and default, as the host sees them.
+fn param_defaults(host: &HostedPlugin) -> Vec<(u32, f64)> {
+    param_infos(host).iter().map(|info| (info.id, info.default_value)).collect()
+}
+
+/// Panics unless every parameter in `expected` reads back, through the
+/// host's `get_value`, as the value given, to within a millionth of its
+/// range.
+fn assert_params(host: &HostedPlugin, expected: &[(u32, f64)], what: &str) {
+    let params: &clap_plugin_params = host.extension(CLAP_EXT_PARAMS).expect("clap.params");
+    let infos = param_infos(host);
+    for &(id, want) in expected {
+        let info = infos.iter().find(|info| info.id == id).unwrap_or_else(|| panic!("{what}: no parameter {id}"));
+        let mut got = f64::NAN;
+        // SAFETY: a live plugin's own extension, with valid pointers.
+        assert!(unsafe { (params.get_value.expect("get_value"))(host.plugin, id, &raw mut got) }, "{what}: {id}");
+        let tolerance = (info.max_value - info.min_value).abs() * 1.0e-6;
+        assert!((got - want).abs() <= tolerance, "{what}: parameter {id} is {got}, not {want}");
+    }
+}
+
+/// Panics unless at least one of `values` is off its parameter's default,
+/// so a load that did nothing cannot pass for one that worked.
+fn assert_not_all_default(host: &HostedPlugin, values: &[(u32, f64)], what: &str) {
+    let defaults = param_defaults(host);
+    let off_default = values.iter().any(|&(id, value)| {
+        defaults.iter().find(|&&(known, _)| known == id).is_some_and(|&(_, default)| default != value)
+    });
+    assert!(off_default, "{what}: every value is its parameter's default");
 }
 
 /// A state being read: its bytes, and how many have been read.
@@ -304,18 +335,33 @@ fn params_blob(values: &[(u32, f64)]) -> Vec<u8> {
     blob
 }
 
-/// A state as the first build saved it: only its own parameters, each at
-/// its default, and of what AURA keeps besides them only the two slots'
-/// samples, both empty. No imported tables, no effects, no filter 2, no mod
-/// matrix, no voice mode, no warps' or unison's later parameters.
-fn first_build_state(host: &HostedPlugin) -> Vec<u8> {
+/// Values the first build's state holds off their defaults, still a patch
+/// that sounds: Osc A Level down from 0.8 and Filter 1 Cutoff down from
+/// fully open.
+const FIRST_CHANGED: [(u32, f64); 2] = [(120, 0.6), (300, 1_234.0)];
+
+/// The first build's parameters, each at its default but those in
+/// [`FIRST_CHANGED`].
+fn first_build_values(host: &HostedPlugin) -> Vec<(u32, f64)> {
     let defaults = param_defaults(host);
     let values: Vec<(u32, f64)> = FIRST_IDS
         .iter()
         .filter_map(|&id| defaults.iter().find(|&&(known, _)| known == id).copied())
+        .map(|(id, default)| {
+            let changed = FIRST_CHANGED.iter().find(|&&(changed, _)| changed == id);
+            (id, changed.map_or(default, |&(_, value)| value))
+        })
         .collect();
     assert_eq!(values.len(), FIRST_IDS.len(), "the first build's parameters are all still there");
-    let params = params_blob(&values);
+    values
+}
+
+/// A state as the first build saved it, holding `values`: only its own
+/// parameters, and of what AURA keeps besides them only the two slots'
+/// samples, both empty. No imported tables, no effects, no filter 2, no mod
+/// matrix, no voice mode, no warps' or unison's later parameters.
+fn first_build_state(values: &[(u32, f64)]) -> Vec<u8> {
+    let params = params_blob(values);
     // What AURA keeps besides the parameters: a count, then each key and
     // value, each after its length.
     let mut kept = 2u32.to_le_bytes().to_vec();
@@ -367,6 +413,13 @@ fn a_note_sounds_on_every_factory_preset() {
             )
         };
         assert!(loaded, "{} did not load", preset.key);
+        let values = crate::presets::PATCHES
+            .iter()
+            .find(|patch| patch.key == preset.key)
+            .map(|patch| patch.values)
+            .expect("the preset's patch");
+        assert_not_all_default(&host, values, preset.key);
+        assert_params(&host, values, preset.key);
         let (rate, blocks) = (RATES[n % RATES.len()], BLOCKS[n % BLOCKS.len()]);
         for (sent, how) in [(NOTE, "a CLAP note"), (MIDI_NOTE, "a MIDI note")] {
             let out = play(&host, rate, blocks, &[sent], SECONDS);
@@ -377,10 +430,13 @@ fn a_note_sounds_on_every_factory_preset() {
 
 #[test]
 fn a_note_sounds_after_a_state_saved_by_the_first_build_loads() {
-    let state = first_build_state(&HostedPlugin::new());
+    let values = first_build_values(&HostedPlugin::new());
+    let state = first_build_state(&values);
     for blocks in [BLOCKS[2], BLOCKS[5]] {
         let host = HostedPlugin::new();
+        assert_not_all_default(&host, &values, "first build's state");
         load_state(&host, &state);
+        assert_params(&host, &values, "first build's state");
         for rate in RATES {
             for (sent, how) in [(NOTE, "a CLAP note"), (MIDI_NOTE, "a MIDI note")] {
                 let out = play(&host, rate, blocks, &[sent], SECONDS);
@@ -390,9 +446,8 @@ fn a_note_sounds_after_a_state_saved_by_the_first_build_loads() {
     }
     // The parameters alone, as AURA's version 1 layout kept them.
     let host = HostedPlugin::new();
-    let values: Vec<(u32, f64)> =
-        param_defaults(&host).into_iter().filter(|(id, _)| FIRST_IDS.contains(id)).collect();
     load_state(&host, &params_blob(&values));
+    assert_params(&host, &values, "first build's parameters alone");
     let out = play(&host, RATES[0], BLOCKS[5], &[MIDI_NOTE], SECONDS);
     assert_sounds(&out, "first build's parameters alone");
 }
