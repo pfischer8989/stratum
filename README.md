@@ -36,8 +36,8 @@ Acid Line (Quantize, Legato, filter 2 in series), Sync Sweep Lead (Sync,
 Mono), Formant Vowel Morph (Formant, filter 2 in parallel, Macros 1 and 2),
 FM Glass Keys (FM) and Spectral Stretch Drift (Spectral). Each routes some
 of the envelopes, LFOs, random, velocity, key, the mod wheel, aftertouch and
-the macros through the mod matrix. They play both slots as wavetables and set
-no effects, as there are none yet.
+the macros through the mod matrix. They play both slots as wavetables and
+leave the delay and the reverb off.
 Paul signed off the faceplate mockup by merging
 its pull request on Dec 10, 2026 (see
 "Faceplate").
