@@ -1235,18 +1235,6 @@ impl StratumParams {
         Ok(import)
     }
 
-    /// Takes slot `slot`'s imported table away, from the slot and from the
-    /// plugin state: the slot plays its factory table, whatever its Table
-    /// Source, crossfading to it under a playing note. Not for the audio
-    /// thread: it locks.
-    pub fn clear_table(&self, slot: usize) {
-        let slot = slot.min(sample::SLOTS - 1);
-        let mut saved = lock(self.saved_table(slot));
-        self.tables.clear(slot);
-        saved.clear();
-        *lock(&self.restored_tables[slot]) = None;
-    }
-
     /// Brings each slot's sample and imported table in line with the plugin
     /// state: decodes the sample or table a loaded state saved and swaps it
     /// in as a load does, or empties a slot the state saved with none. A
@@ -5126,43 +5114,35 @@ mod tests {
 
     /// A state with no table imported into a slot, loaded while the slot
     /// plays one, as a preset file is, takes it away: the slot fades to its
-    /// factory table, without a click. Taking the table away by hand does
-    /// the same, and empties the state.
+    /// factory table, without a click, and the state keeps no table.
     #[test]
     fn a_state_without_a_table_takes_the_slots_away() {
         let without = full_level();
         without.osc_a_table_source.set_value(TableSource::Imported);
         let steady = |params: &StratumParams| max_step(&render(params, SR, 512, &chord([57]), &[], 9_600).out[0]);
         let limit = 1.5 * steady(&imported(&[3])).max(steady(&without));
-        for by_hand in [false, true] {
-            let what = if by_hand { "taken away" } else { "a state loaded" };
-            let params = imported(&[3]);
-            let played = render_changing(&params, SR, 512, &chord([57]), &[], 30_720, |start| {
-                if start == 10_240 {
-                    if by_hand {
-                        params.clear_table(0);
-                    } else {
-                        assert!(decode_state(&params, &encode_state(&without)));
-                        assert!(params.samples_changed(), "the loaded state's table went unseen");
-                        params.restore_samples();
-                        assert!(!params.samples_changed(), "still a change after the restore");
-                    }
-                    assert!(params.tables.current(0).is_none(), "{what}: still a table");
-                }
-            });
-            let out = &played.out[0];
-            assert_finite(&played.out, what);
-            let before = tone_level(&out[4_800..10_240], 3.0 * hz(57), SR);
-            assert!(is_full_source(before), "{what}: level {before} at the third harmonic before");
-            let after = &out[20_480..];
-            let level = tone_level(after, hz(57), SR);
-            assert!(is_full_source(level), "{what}: level {level} at the note's pitch after");
-            let old = tone_level(after, 3.0 * hz(57), SR);
-            assert!(old < 0.01 * FULL_SOURCE, "{what}: level {old} at the third harmonic after");
-            let step = max_step(out);
-            assert!(step < limit, "{what}: stepped by {step}, limit {limit}");
-            assert!(lock(&params.table_a).is_empty(), "{what}: the state keeps a table");
-        }
+        let params = imported(&[3]);
+        let played = render_changing(&params, SR, 512, &chord([57]), &[], 30_720, |start| {
+            if start == 10_240 {
+                assert!(decode_state(&params, &encode_state(&without)));
+                assert!(params.samples_changed(), "the loaded state's table went unseen");
+                params.restore_samples();
+                assert!(!params.samples_changed(), "still a change after the restore");
+                assert!(params.tables.current(0).is_none(), "still a table");
+            }
+        });
+        let out = &played.out[0];
+        assert_finite(&played.out, "a state loaded");
+        let before = tone_level(&out[4_800..10_240], 3.0 * hz(57), SR);
+        assert!(is_full_source(before), "level {before} at the third harmonic before");
+        let after = &out[20_480..];
+        let level = tone_level(after, hz(57), SR);
+        assert!(is_full_source(level), "level {level} at the note's pitch after");
+        let old = tone_level(after, 3.0 * hz(57), SR);
+        assert!(old < 0.01 * FULL_SOURCE, "level {old} at the third harmonic after");
+        let step = max_step(out);
+        assert!(step < limit, "stepped by {step}, limit {limit}");
+        assert!(lock(&params.table_a).is_empty(), "the state keeps a table");
     }
 
     /// Both slots holding the longest table a slot keeps, 256 frames: the
@@ -6617,18 +6597,13 @@ mod tests {
             params.gran_a_source.set_index(u32::from(i / 2) % 2);
             params.gran_b_source.set_index(u32::from(i / 2 + 1) % 2);
             // A table imported into one slot or the other every fourth
-            // block, now and then taken away, for the next block to take
-            // and fade to, and the slots playing their imported tables or
-            // their factory ones in turn.
+            // block, for the next block to take and fade to, and the slots
+            // playing their imported tables or their factory ones in turn.
             if i % 4 == 1 {
                 let slot = usize::from(i / 4 % 2);
-                if i % 12 == 9 {
-                    params.clear_table(slot);
-                } else {
-                    let frames = [1, 2 + usize::from(i), 5];
-                    let file = table_import::make::harmonics_wav(&frames, 0.8);
-                    params.load_table_bytes(slot, &file, Path::new("loop.wav")).expect("a table");
-                }
+                let frames = [1, 2 + usize::from(i), 5];
+                let file = table_import::make::harmonics_wav(&frames, 0.8);
+                params.load_table_bytes(slot, &file, Path::new("loop.wav")).expect("a table");
             }
             params.osc_a_table_source.set_index(u32::from(i / 2) % 2);
             params.osc_b_table_source.set_index(u32::from(i / 2 + 1) % 2);
