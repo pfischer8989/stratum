@@ -6698,6 +6698,12 @@ mod tests {
     /// and filters each side. A patch that heavy may take more CPU; CI
     /// measured 22 to 31 %.
     const UNISON_CPU_BUDGET: CpuBudget = CpuBudget { budget: 40.0, fails_past: 60.0 };
+    /// The budget for a heavy, fully routed mod-matrix patch: the wavetable
+    /// patch with all 16 mod slots routed, most from sources that move every
+    /// sample, so each voice works out its own positions, warps and filter
+    /// coefficients. A patch that heavy may take more CPU, as Paul approved;
+    /// CI measured 16 to 26 %.
+    const MOD_MATRIX_CPU_BUDGET: CpuBudget = CpuBudget { budget: 40.0, fails_past: 60.0 };
     /// The budget for both slots granular at their most grains and at eight
     /// unison copies. Grains ignore the unison, so it costs about what plain
     /// granular does: in the same Dec 2026 CI runs it measured 72 to 98 %,
@@ -6895,9 +6901,9 @@ mod tests {
     /// filter 1's cutoff, resonance and drive, levels, envelopes and an
     /// LFO's rate, so reads its tables at places and warps of its own each
     /// sample and works out its own moved values and filter coefficients
-    /// every [`crate::mod_matrix::MOD_CONTROL_SAMPLES`] samples. Like the
-    /// other wavetable timing tests, it adds one feature, the matrix, to
-    /// that patch, and is timed against the wavetable budget, [`CPU_BUDGET`].
+    /// every [`crate::mod_matrix::MOD_CONTROL_SAMPLES`] samples. A patch
+    /// that heavy is timed against its own worst-case budget,
+    /// [`MOD_MATRIX_CPU_BUDGET`].
     #[test]
     fn sixteen_voices_with_every_mod_slot_routed_fit_the_cpu_budget() {
         let params = every_source(TableChoice::VowelWalk, 0.5);
@@ -6936,7 +6942,11 @@ mod tests {
             route(&params, slot + 1, source, destination, amount);
         }
         let percent = cpu_percent(&params, 0);
-        report_cpu("16 voices of every source through filter 1, all 16 mod slots routed", percent, &CPU_BUDGET);
+        report_cpu(
+            "16 voices of every source through filter 1, all 16 mod slots routed",
+            percent,
+            &MOD_MATRIX_CPU_BUDGET,
+        );
     }
 
     /// The same with both slots granular at their most grains: density at
