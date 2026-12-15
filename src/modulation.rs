@@ -258,6 +258,9 @@ pub struct Shared {
     /// What the LFOs were set to in the sample [`Self::next`] last ran: their
     /// values there are worked out from them only when read.
     lfo_settings: [LfoSettings; LFOS],
+    /// Each LFO's value, held until the LFOs next move on: 0 before they
+    /// first do, and after a restart what it was just before.
+    held_lfos: Option<[f32; LFOS]>,
     wheel: Glide,
     pressure: Glide,
     /// Each other source's value this sample, as [`Self::next`] last found
@@ -272,6 +275,7 @@ impl Default for Shared {
         Self {
             lfos: std::array::from_fn(Lfo::new),
             lfo_settings: [LfoSettings::default(); LFOS],
+            held_lfos: Some([0.0; LFOS]),
             wheel: Glide::default(),
             pressure: Glide::default(),
             wheel_value: 0.0,
@@ -282,9 +286,12 @@ impl Default for Shared {
 }
 
 impl Shared {
-    /// Starts every LFO's cycle again. The mod wheel and aftertouch stay
-    /// where the player left them.
+    /// Starts every LFO's cycle again. Each LFO's value, and the mod wheel
+    /// and aftertouch, stay where they were until [`Self::next`].
     pub fn restart(&mut self) {
+        if self.held_lfos.is_none() {
+            self.held_lfos = Some(std::array::from_fn(|n| self.lfo(n)));
+        }
         self.lfos = std::array::from_fn(Lfo::new);
     }
 
@@ -313,6 +320,7 @@ impl Shared {
             lfo.step(lfo_settings.rate, sample_rate);
         }
         self.lfo_settings = settings.lfos;
+        self.held_lfos = None;
         let step = 1.0 / (CONTROL_GLIDE_SECONDS * sample_rate);
         self.wheel_value = self.wheel.next(step);
         self.pressure_value = self.pressure.next(step);
@@ -322,7 +330,10 @@ impl Shared {
     /// LFO `n`'s value this sample, as [`Self::next`] last found it.
     #[must_use]
     pub fn lfo(&self, n: usize) -> f32 {
-        self.lfos[n].last_value(&self.lfo_settings[n])
+        match self.held_lfos {
+            Some(held) => held[n],
+            None => self.lfos[n].last_value(&self.lfo_settings[n]),
+        }
     }
 }
 
@@ -636,6 +647,36 @@ mod tests {
             shared.next(&settings, SR);
         }
         assert_eq!((shared.wheel_value, shared.pressure_value), (0.0, 0.0));
+    }
+
+    /// Each LFO reads 0 before the LFOs first move on. A restart starts
+    /// their cycles again, but each reads what it read just before, as it
+    /// did before the LFOs' values were worked out only when read, until
+    /// they next move on, from the start of their cycles.
+    #[test]
+    fn a_restart_holds_each_lfos_value_until_the_lfos_move_on() {
+        let mut shared = Shared::default();
+        let values = |shared: &Shared| -> [f32; LFOS] { std::array::from_fn(|n| shared.lfo(n)) };
+        assert_eq!(values(&shared), [0.0; LFOS]);
+        let mut settings = ModSettings::default();
+        for (lfo, (shape, rate)) in settings.lfos.iter_mut().zip([(0, 7.0), (2, 13.0), (4, 3.0)]) {
+            lfo.shape = shape;
+            lfo.rate = rate;
+            lfo.phase = 0.3;
+        }
+        for _ in 0..1_000 {
+            shared.next(&settings, SR);
+        }
+        let before = values(&shared);
+        assert!(before.iter().all(|&v| v != 0.0), "{before:?}");
+        shared.restart();
+        assert_eq!(values(&shared), before, "held through the restart");
+        shared.restart();
+        assert_eq!(values(&shared), before, "held through a second restart");
+        // Then each LFO starts its cycle again, as a new one does.
+        shared.next(&settings, SR);
+        let started: [f32; LFOS] = std::array::from_fn(|n| Lfo::new(n).next(&settings.lfos[n], SR));
+        assert_eq!(values(&shared), started);
     }
 
     /// The Key source is 0 at middle C and moves a 60th for each semitone,

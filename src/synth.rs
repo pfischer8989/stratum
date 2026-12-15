@@ -1342,8 +1342,13 @@ pub struct Synth {
     /// Draws each note's Random modulation source: the same every time
     /// from a reset, and apart from every voice's noise and grain clouds.
     random: Noise,
-    /// For tests: every sample through the general voice loop, never the
-    /// plain one, to show the two play the same.
+    /// For tests: every sample as the synth played before it skipped what
+    /// is switched off, to show it plays the same. Every voice goes through
+    /// the general voice loop, never the plain one; moved by nothing, each
+    /// settles every sample; each readies its Spectral cycles every sample;
+    /// a moved warp amount is worked out even for Off; and `process` reads
+    /// every mod slot's amount, the LFOs' depths and phases and the macros
+    /// every sample.
     #[cfg(test)]
     pub(crate) general_only: bool,
 }
@@ -1838,9 +1843,13 @@ impl Synth {
         let mut normalized = None;
         let mod_mask = voice_routes | self.moving;
         let mut moving = 0;
+        #[cfg(test)]
+        let general_only = self.general_only;
+        #[cfg(not(test))]
+        let general_only = false;
         if modulating {
             self.unsettled = true;
-        } else if self.unsettled {
+        } else if self.unsettled || general_only {
             // Moved by nothing, a sounding voice's offsets glide from where
             // they are, and its next aim starts from the unmoved settings.
             // Once that is so, it stays so until a note starts or moves, or
@@ -1859,8 +1868,8 @@ impl Synth {
         // While the mod matrix moves something, a voice may hear Spectral
         // where the shared settings do not.
         let spectral_heard = [shared_recipe_a.is_some() || modulating, shared_recipe_b.is_some() || modulating];
-        let ready_a = spectral_heard[0] || self.spectral_heard[0];
-        let ready_b = spectral_heard[1] || self.spectral_heard[1];
+        let ready_a = general_only || spectral_heard[0] || self.spectral_heard[0];
+        let ready_b = general_only || spectral_heard[1] || self.spectral_heard[1];
         self.spectral_heard = spectral_heard;
         let mut mix = [0.0, 0.0];
         // The plain sound, and most of what plays: both slots wavetable
@@ -1869,10 +1878,6 @@ impl Synth {
         // the loop below does for it, in the same order, to the bit, without
         // asking at each step what is on. (A slot's wave times its share of
         // 1, all of it, is the wave itself.)
-        #[cfg(test)]
-        let general_only = self.general_only;
-        #[cfg(not(test))]
-        let general_only = false;
         let plain = !general_only
             && !modulating
             && !stereo
@@ -1966,13 +1971,13 @@ impl Synth {
             let [memo_a, memo_b] = &mut mods.warps;
             // Off alone, with no other mode fading, takes no amount: moved in
             // its amount, a voice warps as every voice does.
-            let warp_a = if live & WARP_AMOUNT[0] == 0 || self.warp_a.is_only(WARP_OFF) {
+            let warp_a = if live & WARP_AMOUNT[0] == 0 || (!general_only && self.warp_a.is_only(WARP_OFF)) {
                 &warp_a
             } else {
                 own_warp_a = Warping::new(&self.warp_a, slots.osc_a.warp_amount, memo_a);
                 &own_warp_a
             };
-            let warp_b = if live & WARP_AMOUNT[1] == 0 || self.warp_b.is_only(WARP_OFF) {
+            let warp_b = if live & WARP_AMOUNT[1] == 0 || (!general_only && self.warp_b.is_only(WARP_OFF)) {
                 &warp_b
             } else {
                 own_warp_b = Warping::new(&self.warp_b, slots.osc_b.warp_amount, memo_b);

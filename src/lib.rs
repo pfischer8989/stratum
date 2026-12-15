@@ -1414,6 +1414,12 @@ impl PluginLogic for Stratum {
         let (env3_attack, env3_decay, env3_release) =
             (params.env3_attack.value(), params.env3_decay.value(), params.env3_release.value());
         let samples = buffer.num_samples();
+        // In tests, the synth may play as it did before it skipped what is
+        // switched off: then every parameter below is read every sample.
+        #[cfg(test)]
+        let general_only = state.general_only;
+        #[cfg(not(test))]
+        let general_only = false;
         // Each mod slot's source and destination, and what it routes from and
         // to, if anything.
         let mod_slots = params.mod_slots().map(|(source, destination, amount)| {
@@ -1425,11 +1431,11 @@ impl PluginLogic for Stratum {
         // one step, to the bit where it would get one sample at a time. With
         // no slot routing, the routes are empty without asking.
         for (_, _, amount, route) in &mod_slots {
-            if route.is_none() {
+            if route.is_none() && !general_only {
                 read_block(amount, samples);
             }
         }
-        let any_routing = mod_slots.iter().any(|(.., route)| route.is_some());
+        let any_routing = general_only || mod_slots.iter().any(|(.., route)| route.is_some());
         // The LFOs' depths and phases, and the macros, are read sample by
         // sample only if a slot routes from an LFO or a macro. Otherwise
         // nothing reads them as they move (`Synth::source_values` gives their
@@ -1439,7 +1445,8 @@ impl PluginLogic for Stratum {
             use Source as S;
             matches!(source, S::Lfo1 | S::Lfo2 | S::Lfo3 | S::Macro1 | S::Macro2 | S::Macro3 | S::Macro4)
         };
-        let read_shared = mod_slots.iter().any(|(.., route)| route.is_some_and(|(source, _)| lfo_or_macro(source)));
+        let read_shared =
+            general_only || mod_slots.iter().any(|(.., route)| route.is_some_and(|(source, _)| lfo_or_macro(source)));
         // Each LFO's rate and shape, which only change between blocks.
         let block_lfos = [
             (&params.lfo1_rate, &params.lfo1_shape),
@@ -1545,7 +1552,7 @@ impl PluginLogic for Stratum {
                     Routes::new(&mod_slots.map(|(source, destination, amount, route)| ModSlot {
                         source,
                         destination,
-                        amount: if route.is_some() { amount.read() } else { 0.0 },
+                        amount: if route.is_some() || general_only { amount.read() } else { 0.0 },
                     }))
                 } else {
                     Routes::EMPTY
@@ -5980,6 +5987,31 @@ mod tests {
         let plain = changing(false);
         assert!(peak(&plain.out) > 0.0);
         assert!(same_to_the_bit(&plain, &changing(true)), "changing as it plays, the plain loop plays differently");
+
+        // LFO 1 and Macro 1 routed, to a voice's settings and to LFO 1's
+        // own rate, and now and then not, while LFO 1's depth and phase and
+        // Macro 1 move: read a block at a time while nothing routes from
+        // them, they play as read every sample.
+        let routed = |general_only: bool| {
+            let params = every_source(TableChoice::VowelWalk, 0.5);
+            params.lfo1_rate.set_value(9.0);
+            params.lfo1_shape.set_value(LfoShape::Triangle);
+            render_through(&params, SR, 333, &notes, &[], 12_000, general_only, |at| {
+                let step = (at / 700) % 4;
+                params.macro_1.set_value([0.0, 0.4, 1.0, 0.7][step]);
+                params.lfo1_depth.set_value([0.9, 0.3, 0.6, 0.1][step]);
+                params.lfo1_phase.set_value([0.0, 90.0, 300.0, 170.0][step]);
+                let on = (at / 1_700) % 3 != 1;
+                let to = |destination: ModDestination| if on { destination } else { ModDestination::None };
+                route(&params, 1, ModSource::Lfo1, to(ModDestination::Filter1Cutoff), 0.5);
+                route(&params, 2, ModSource::Macro1, to(ModDestination::OscAPosition), 0.6);
+                route(&params, 3, ModSource::Macro1, to(ModDestination::Lfo1Rate), -0.4);
+                route(&params, 4, ModSource::Lfo1, to(ModDestination::Lfo1Depth), 0.3);
+            })
+        };
+        let plain = routed(false);
+        assert!(peak(&plain.out) > 0.0);
+        assert!(same_to_the_bit(&plain, &routed(true)), "LFO 1 and Macro 1 routed as they move play differently");
     }
 
     // ── Real-time safety ───────────────────────────────────────────
