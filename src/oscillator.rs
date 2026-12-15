@@ -4,7 +4,9 @@
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
 use crate::warp::{bend, blamp, blep, quantize, sync_ratio, Shape, Warp};
-use crate::wavetable::{level_harmonics, level_of, Frames, Wavetable, FRAME_LEN, LEVELS};
+#[cfg(test)]
+use crate::wavetable::Frames;
+use crate::wavetable::{level_harmonics, level_of, Wavetable, FRAME_LEN, LEVELS};
 
 /// A place in a table, as [`Oscillator::place_in`] finds it: the frame at or
 /// before it and the next, each with all its levels, and how far the place
@@ -68,9 +70,23 @@ impl Oscillator {
         self.level
     }
 
+    /// Where the wave is in its cycle, from 0 up to 1.
+    #[inline]
+    #[must_use]
+    pub fn phase(&self) -> f32 {
+        self.phase
+    }
+
+    /// How much of its cycle goes by each sample.
+    #[inline]
+    #[must_use]
+    pub fn step(&self) -> f32 {
+        self.step
+    }
+
     /// The wave now in `cycle`, a power of two long, rather than in a table:
     /// the same cubic curve through the two samples on either side as
-    /// [`Self::read_cycles`] reads. For Spectral warp's cycles
+    /// grains read (`crate::granular`). For Spectral warp's cycles
     /// (`crate::spectral`), made for a level at least this pitch's.
     #[inline]
     #[must_use]
@@ -112,9 +128,10 @@ impl Oscillator {
     /// unison copies, which all read the same place every sample. It works
     /// out less: a level's samples are found once for the copies that share
     /// it, it converts in 32-bit whole numbers and multiplies by a third and
-    /// a sixth rather than dividing by 3 and 6, as [`Self::read_cycles`]
-    /// does, and it does the arithmetic for all the copies side by side,
-    /// after gathering their samples, so the compiler can do several at once.
+    /// a sixth rather than dividing by 3 and 6, as grains do
+    /// (`crate::granular`), and it does the arithmetic for all the copies
+    /// side by side, after gathering their samples, so the compiler can do
+    /// several at once.
     #[inline]
     #[must_use]
     pub fn read_copies<const N: usize>(place: &Place<'_>, oscs: &[Self; N], reading: usize) -> [f32; N] {
@@ -336,13 +353,16 @@ impl Oscillator {
         Levels { level: level as usize, finer: level - fit }
     }
 
-    /// What [`Self::read_at`] gives, to within float rounding, for grains,
-    /// which each read their own place in a table every sample. It works out
-    /// less: the table's last frame comes worked out in `table`, it converts
-    /// between whole numbers and floats in 32 bits (the cycle is at most 8192
-    /// samples long, so the numbers are the same), and it multiplies by a
-    /// third and a sixth rather than dividing by 3 and 6, which can round
-    /// the last bit the other way.
+    /// What [`Self::read_at`] gives, to within float rounding, as grains read
+    /// it before their pools were laid out field by field
+    /// (`crate::granular`), which now read it that way several grains at a
+    /// time: kept for the tests that hold them to it. It works out less than
+    /// `read_at`: the table's last frame comes worked out in `table`, it
+    /// converts between whole numbers and floats in 32 bits (the cycle is at
+    /// most 8192 samples long, so the numbers are the same), and it
+    /// multiplies by a third and a sixth rather than dividing by 3 and 6,
+    /// which can round the last bit the other way.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub fn read_cycles(&self, table: &Frames<'_>, frame: usize, morph: f32) -> f32 {

@@ -6716,6 +6716,92 @@ mod tests {
         assert!(same_to_the_bit(&plain, &routed(true)), "LFO 1 and Macro 1 routed as they move play differently");
     }
 
+    /// The grain clouds play whole patches as they did before their pools
+    /// were laid out field by field, to the bit: both slots granular, one
+    /// from its table and the other from a loaded sample, and the other way
+    /// round; with every window, long and short grains, sparse and dense,
+    /// sprayed, sprayed across the frames, transposed, scattered and frozen;
+    /// in unison, in each voice mode; and with the windows, freeze, sizes,
+    /// pitch, a slot's source and mode, a table and unison changing as they
+    /// play.
+    #[test]
+    fn grains_play_whole_patches_to_the_bit_as_before() {
+        let mut white = Noise::seeded(9);
+        let noise: Vec<f32> = (0..9_000).map(|_| white.sample()).collect();
+        let noise = wav(Store::F32, 44_100, &mono(&noise));
+        let notes = [
+            NoteEvent::on(0, 1, 45, 1.0),
+            NoteEvent::on(300, 2, 64, 0.7),
+            NoteEvent::off(5_000, 1, 45, 0.0),
+            NoteEvent::on(6_000, 3, 52, 0.9),
+            NoteEvent::off(9_000, 2, 64, 0.0),
+        ];
+        // Window, size, density, position, spray, frame spray, pitch,
+        // scatter and freeze.
+        let looks = [
+            [0.0, 500.0, 200.0, 0.5, 0.5, 0.5, 0.0, 50.0, 0.0],
+            [1.0, 40.0, 120.0, 0.2, 1.0, 0.0, 12.0, 0.0, 0.0],
+            [2.0, 150.0, 30.0, 0.9, 0.0, 1.0, -7.0, 600.0, 1.0],
+            [3.0, 5.0, 200.0, 0.0, 0.3, 0.7, 24.0, 1_200.0, 0.0],
+        ];
+        let ids = [280, 210, 220, 230, 240, 250, 260, 270, 290];
+        let modes = [VoiceMode::Poly, VoiceMode::Mono, VoiceMode::Legato, VoiceMode::Poly];
+        let tables = [TableChoice::VowelWalk, TableChoice::NarrowingPulse];
+        for n in 0..looks.len() {
+            for a_from_sample in [false, true] {
+                let params = every_source(tables[n % 2], 0.5);
+                for slot in 0..2 {
+                    params.samples.load_bytes(slot, &noise, "noise.wav".into()).expect("a sample");
+                }
+                for (k, (_, _, offset)) in SLOTS.into_iter().enumerate() {
+                    for (id, value) in ids.into_iter().zip(looks[(n + k) % looks.len()]) {
+                        params.set_plain(id + offset, value);
+                    }
+                    params.set_plain(200 + offset, 1.0);
+                    let from_sample = a_from_sample == (k == 0);
+                    params.set_plain(201 + offset, if from_sample { 1.0 } else { 0.0 });
+                }
+                params.osc_a_unison.set_value([1, 4, 8, 2][n]);
+                params.osc_b_unison.set_value([3, 1, 6, 8][n]);
+                params.voice_mode.set_value(modes[n]);
+                let what = format!("look {n}, {:?}, Osc A from a sample: {a_from_sample}", modes[n]);
+                let now = render(&params, SR, 512, &notes, &[], 10_000);
+                let before = crate::granular::play_as_before(|| render(&params, SR, 512, &notes, &[], 10_000));
+                assert!(peak(&now.out) > 0.0, "{what} is silent");
+                assert!(same_to_the_bit(&now, &before), "{what}: the grains play differently");
+            }
+        }
+
+        let changing = || {
+            let params = every_source(TableChoice::VowelWalk, 0.5);
+            params.samples.load_bytes(1, &noise, "noise.wav".into()).expect("a sample");
+            let settings = [(200, 1.0), (210, 300.0), (220, 150.0), (240, 0.4), (250, 0.6), (270, 80.0)];
+            for (id, value) in settings {
+                for (_, _, offset) in SLOTS {
+                    params.set_plain(id + offset, value);
+                }
+            }
+            params.voice_mode.set_value(VoiceMode::Legato);
+            render_changing(&params, SR, 333, &notes, &[], 12_000, |at| {
+                for (k, (_, _, offset)) in SLOTS.into_iter().enumerate() {
+                    params.set_plain(280 + offset, [0.0, 1.0, 2.0, 3.0][(at / 1_000 + k) % 4]);
+                }
+                params.set_plain(290, if (at / 1_500) % 2 == 1 { 1.0 } else { 0.0 });
+                params.set_plain(210, [500.0, 60.0, 5.0][(at / 1_700) % 3]);
+                params.set_plain(265, [0.0, 7.0, -12.0][(at / 1_900) % 3]);
+                params.set_plain(206, if (at / 2_000) % 2 == 1 { 1.0 } else { 0.0 });
+                params.set_plain(200, if (at / 2_500) % 3 == 2 { 0.0 } else { 1.0 });
+                let table = if (at / 3_000) % 2 == 1 { TableChoice::NarrowingPulse } else { TableChoice::VowelWalk };
+                params.osc_a_table.set_value(table);
+                params.osc_b_unison.set_value(if (at / 3_500) % 2 == 1 { 5 } else { 1 });
+            })
+        };
+        let now = changing();
+        assert!(peak(&now.out) > 0.0);
+        let before = crate::granular::play_as_before(changing);
+        assert!(same_to_the_bit(&now, &before), "changing as they play, the grains play differently");
+    }
+
     // ── Effects ────────────────────────────────────────────────────
 
     /// Every source through filter 1, for the effects to play on.
