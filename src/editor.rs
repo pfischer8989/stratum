@@ -1085,7 +1085,8 @@ mod wiring_tests {
         // Cutoff, Resonance, Drive, Routing and On, and the modulation
         // sources' settings (ENV 2 and ENV 3, the LFOs and the macros) and
         // the mod matrix's 16 slots yet, which the Phase 3 faceplate change
-        // wires.
+        // wires, nor each slot's Table Source, which chooses an imported
+        // table, with the import itself.
         let mut unwired: Vec<u32> =
             Params::default().param_infos().iter().map(|info| info.id).filter(|id| !wired.contains(id)).collect();
         unwired.sort_unstable();
@@ -1094,7 +1095,7 @@ mod wiring_tests {
         let macros = [700, 701, 702, 703];
         // Each slot's Source, Destination and Amount.
         let mod_slots = (800..=950).step_by(10).flat_map(|slot| [slot, slot + 1, slot + 2]);
-        let expected: Vec<u32> = [250, 255, 270, 275, 340, 350, 360, 370, 380]
+        let expected: Vec<u32> = [101, 151, 250, 255, 270, 275, 340, 350, 360, 370, 380]
             .into_iter()
             .chain(envelopes)
             .chain(lfos)

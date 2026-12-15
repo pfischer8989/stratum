@@ -3,7 +3,9 @@
 //! filter 2 (after filter 1 or beside it, or not at all) and the amp
 //! envelope. Each slot plays its wavetable, either as a wavetable oscillator,
 //! warped or not (`crate::warp`), or as a cloud of grains read from the table
-//! or from a sample loaded into the slot (`crate::sample`).
+//! or from a sample loaded into the slot (`crate::sample`). The wavetable is
+//! one of the factory tables, or one imported into the slot from a WAV file
+//! (`crate::table_import`), as its Table Source says.
 //!
 //! Each slot's wavetable oscillator can play in unison: 1 to [`MAX_UNISON`]
 //! copies of itself in each note, detuned and spread across the stereo field
@@ -45,6 +47,7 @@
 //! [`Tone`] per slot makes the sound. Everything is sized in [`Synth::new`],
 //! so playing allocates nothing.
 
+use std::ops::Index;
 use std::sync::Arc;
 
 use aura::midi::midi_note_to_freq;
@@ -65,6 +68,7 @@ use crate::modulation::{self, ModSettings, NoteSources, Shared, SOURCES};
 use crate::oscillator::{Oscillator, Place};
 use crate::sample::{Sample, SampleBank, SLOTS};
 use crate::spectral::{self, Cycles, Recipe, Resynth};
+use crate::table_import::{Imported, TableBank};
 use crate::warp::{Warp, WARP_MODES};
 use crate::wavetable::Wavetable;
 
@@ -147,11 +151,26 @@ pub enum GrainSource {
     Sample,
 }
 
+/// Which table an oscillator slot plays. Osc A's and Osc B's Table Source
+/// parameters list them in this order, and saved projects depend on the
+/// names and the order: new ones go at the end.
+#[derive(Debug, ParamEnum)]
+pub enum TableSource {
+    /// The factory table its Table parameter picks.
+    Factory,
+    /// The table imported into the slot from a WAV file, or the factory
+    /// table while there is none.
+    Imported,
+}
+
 /// What an oscillator slot's parameters are set to.
 #[derive(Clone, Copy)]
 pub struct Osc {
     /// Which of the [`factory_tables`] it plays.
     pub table: usize,
+    /// Whether it plays the table imported into the slot, if there is one,
+    /// rather than its factory table.
+    pub imported: bool,
     /// From 0, the table's first frame, to 1, its last. The wavetable
     /// oscillator's place in the table; grains have their own.
     pub position: f32,
@@ -528,26 +547,31 @@ impl Fade {
 
     /// Where `position` is in the table, or tables, playing: the same for
     /// every voice, so found once a sample.
-    fn places<'a>(&self, tables: &'a [Wavetable], position: f32) -> Places<'a> {
+    fn places<'a>(&self, tables: Tables<'a>, position: f32) -> Places<'a> {
         let leaving_share = self.leaving_share;
         Places {
-            playing: Oscillator::place_in(&tables[self.playing], position),
-            leaving: (leaving_share > 0.0).then(|| Oscillator::place_in(&tables[self.leaving], position)),
+            playing: Oscillator::place_in(tables.get(self.playing), position),
+            leaving: (leaving_share > 0.0).then(|| Oscillator::place_in(tables.get(self.leaving), position)),
             leaving_share,
         }
     }
 
     /// The table, or tables, playing, as grains read them.
-    fn source<'a>(&self, tables: &'a [Wavetable]) -> Source<'a> {
+    fn source<'a>(&self, tables: Tables<'a>) -> Source<'a> {
         if self.leaving_share > 0.0 {
             Source::Wavetables {
-                playing: &tables[self.playing],
-                leaving: &tables[self.leaving],
+                playing: tables.get(self.playing),
+                leaving: tables.get(self.leaving),
                 leaving_share: self.leaving_share,
             }
         } else {
-            Source::Wavetable(&tables[self.playing])
+            Source::Wavetable(tables.get(self.playing))
         }
+    }
+
+    /// Whether `table` is heard: playing, or still fading out.
+    fn reads(&self, table: usize) -> bool {
+        self.playing == table || (self.leaving_share > 0.0 && self.leaving == table)
     }
 
     /// The filter's response, or responses, playing.
@@ -562,6 +586,72 @@ impl Fade {
     /// Whether `choice` alone plays, with nothing fading.
     fn is_only(&self, choice: usize) -> bool {
         self.playing == choice && self.leaving_share == 0.0
+    }
+}
+
+/// The tables an oscillator slot can play, by the index its [`Fade`] of
+/// tables holds: the [`factory_tables`], in their order, then two places for
+/// each slot's imported tables, Osc A's then Osc B's (see [`SlotImports`]).
+#[derive(Clone, Copy)]
+struct Tables<'a> {
+    factory: &'a [Wavetable],
+    imports: &'a [SlotImports; SLOTS],
+}
+
+impl<'a> Tables<'a> {
+    /// The table at `index`. A place that holds no table, which no slot
+    /// chooses, gives the first factory table, so a read is never out of
+    /// bounds.
+    #[inline]
+    fn get(self, index: usize) -> &'a Wavetable {
+        let factory = self.factory;
+        match index.checked_sub(factory.len()) {
+            None => &factory[index],
+            Some(at) => self
+                .imports
+                .get(at / 2)
+                .and_then(|slot| slot.held[at % 2].as_deref())
+                .and_then(Imported::table)
+                .unwrap_or(&factory[0]),
+        }
+    }
+}
+
+impl Index<usize> for Tables<'_> {
+    type Output = Wavetable;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Wavetable {
+        self.get(index)
+    }
+}
+
+/// The tables imported into one oscillator slot, as the audio thread holds
+/// them: the slot's own, and the one before while it may still be heard. Two
+/// places, so that a new table fades in, as any change of table does, while
+/// the one before fades out. The audio thread swaps them, but never frees
+/// one: it hands each back to the [`TableBank`] instead (see
+/// [`Synth::take_tables`]).
+#[derive(Default)]
+struct SlotImports {
+    held: [Option<Arc<Imported>>; 2],
+    /// Which of `held` is the slot's own.
+    now: usize,
+}
+
+impl SlotImports {
+    /// The index in [`Tables`] of place `place` of slot `slot`'s imported
+    /// tables, with `factory` factory tables before them.
+    fn index(slot: usize, place: usize, factory: usize) -> usize {
+        factory + 2 * slot + place
+    }
+
+    /// The index in [`Tables`] of the table slot `slot`, set as `osc` is,
+    /// plays: its own imported table if it is set to and holds one, or else
+    /// its factory table.
+    fn choice(&self, osc: &Osc, slot: usize, factory: usize) -> usize {
+        let holds = || self.held[self.now].as_deref().and_then(Imported::table).is_some();
+        if osc.imported && holds() { Self::index(slot, self.now, factory) } else { osc.table }
     }
 }
 
@@ -671,7 +761,7 @@ fn ready_cycles(
     oscs: &[Oscillator; MAX_UNISON],
     reading: usize,
     resynth: &mut Resynth,
-    tables: &[Wavetable],
+    tables: &Tables<'_>,
     period: u32,
 ) {
     match recipe {
@@ -941,7 +1031,7 @@ fn sample_source(sample: Option<&Sample>) -> Option<Source<'_>> {
 /// Everything one slot's grains may read now: the table, or tables, playing,
 /// and the slot's samples. New grains start from the sample loaded last if
 /// the slot is set to, and there is one; otherwise from the table.
-fn feed<'a>(slot: &Osc, tables: &Fade, wavetables: &'a [Wavetable], samples: &'a SlotSamples) -> Feed<'a> {
+fn feed<'a>(slot: &Osc, tables: &Fade, wavetables: Tables<'a>, samples: &'a SlotSamples) -> Feed<'a> {
     let samples = [sample_source(samples.playing.as_deref()), sample_source(samples.leaving.as_deref())];
     Feed {
         table: Some(tables.source(wavetables)),
@@ -1267,7 +1357,9 @@ pub struct Synth {
     /// Holds the one event being handled, in the form the table takes.
     event: NoteBuffer,
     wavetables: &'static [Wavetable],
-    /// The wavetables Osc A and Osc B play.
+    /// The tables imported into Osc A and Osc B.
+    imports: [SlotImports; SLOTS],
+    /// The wavetables Osc A and Osc B play, as indexes in [`Tables`].
     table_a: Fade,
     table_b: Fade,
     /// How much of Osc A and of Osc B is its grain cloud: see `follow_mode`.
@@ -1403,6 +1495,7 @@ impl Synth {
             before,
             event: NoteBuffer::with_capacity(MAX_VOICES),
             wavetables: factory_tables(),
+            imports: Default::default(),
             table_a: Fade::default(),
             table_b: Fade::default(),
             granular_a: 0.0,
@@ -1469,6 +1562,38 @@ impl Synth {
                 && let Some(new) = bank.take_pending(i)
             {
                 slot.leaving = slot.playing.replace(new);
+            }
+        }
+    }
+
+    /// Starts with the tables last imported into `bank`'s slots. Not for the
+    /// audio thread: it locks.
+    pub fn start_tables(&mut self, bank: &TableBank) {
+        for (i, slot) in self.imports.iter_mut().enumerate() {
+            *slot = SlotImports { held: [bank.start_engine(i), None], now: 0 };
+        }
+    }
+
+    /// Takes in each slot's newly imported table from `bank`, if there is
+    /// one, into the slot's spare place, and hands back to `bank` the one in
+    /// that place before, once it is no longer heard. A new table waits
+    /// while the one before it still fades out. Never locks, waits,
+    /// allocates or frees: for the start of each block.
+    pub fn take_tables(&mut self, bank: &TableBank) {
+        let factory = self.wavetables.len();
+        let fades = [&self.table_a, &self.table_b];
+        for (slot, (imports, fade)) in self.imports.iter_mut().zip(fades).enumerate() {
+            let spare = imports.now ^ 1;
+            if !fade.reads(SlotImports::index(slot, spare, factory))
+                && let Some(old) = imports.held[spare].take()
+            {
+                imports.held[spare] = bank.retire(slot, old).err();
+            }
+            if imports.held[spare].is_none()
+                && let Some(new) = bank.take_pending(slot)
+            {
+                imports.held[spare] = Some(new);
+                imports.now = spare;
             }
         }
     }
@@ -1721,8 +1846,10 @@ impl Synth {
         self.shared.next(&mod_settings, self.sample_rate);
         let fade = 1.0 / (TABLE_FADE_SECONDS * self.sample_rate);
         let heard = self.tones.iter().any(|tone| tone.level() != 0.0);
-        self.table_a.follow(sources.osc_a.table, heard, fade);
-        self.table_b.follow(sources.osc_b.table, heard, fade);
+        let factory = self.wavetables.len();
+        let [imports_a, imports_b] = &self.imports;
+        self.table_a.follow(imports_a.choice(&sources.osc_a, 0, factory), heard, fade);
+        self.table_b.follow(imports_b.choice(&sources.osc_b, 1, factory), heard, fade);
         let mode_fade = 1.0 / (MODE_FADE_SECONDS * self.sample_rate);
         follow_mode(&mut self.granular_a, sources.osc_a.granular, heard, mode_fade);
         follow_mode(&mut self.granular_b, sources.osc_b.granular, heard, mode_fade);
@@ -1802,10 +1929,11 @@ impl Synth {
         };
         let shared_gains = sources.gains();
         self.reading = [shared_gains[0] != 0.0 && self.granular_a > 0.0, shared_gains[1] != 0.0 && self.granular_b > 0.0];
-        let feed_a = feed(&sources.osc_a, &self.table_a, self.wavetables, &self.samples[0]);
-        let feed_b = feed(&sources.osc_b, &self.table_b, self.wavetables, &self.samples[1]);
-        let shared_places_a = self.table_a.places(self.wavetables, sources.osc_a.position);
-        let shared_places_b = self.table_b.places(self.wavetables, sources.osc_b.position);
+        let tables = Tables { factory: self.wavetables, imports: &self.imports };
+        let feed_a = feed(&sources.osc_a, &self.table_a, tables, &self.samples[0]);
+        let feed_b = feed(&sources.osc_b, &self.table_b, tables, &self.samples[1]);
+        let shared_places_a = self.table_a.places(tables, sources.osc_a.position);
+        let shared_places_b = self.table_b.places(tables, sources.osc_b.position);
         // Spectral's cycles, where its wavetable oscillator is heard: a slot
         // turned all the way down, or all grain cloud, reads none.
         let is_heard = |gain: f32, granular: f32| gain != 0.0 && granular < 1.0;
@@ -1957,13 +2085,13 @@ impl Synth {
             let places_a = if live & POSITION[0] == 0 {
                 &shared_places_a
             } else {
-                own_places_a = self.table_a.places(self.wavetables, slots.osc_a.position);
+                own_places_a = self.table_a.places(tables, slots.osc_a.position);
                 &own_places_a
             };
             let places_b = if live & POSITION[1] == 0 {
                 &shared_places_b
             } else {
-                own_places_b = self.table_b.places(self.wavetables, slots.osc_b.position);
+                own_places_b = self.table_b.places(tables, slots.osc_b.position);
                 &own_places_b
             };
             let own_warp_a;
@@ -2015,12 +2143,12 @@ impl Synth {
                 &shared_shape
             };
             let [cycles_a, cycles_b] = &mut self.cycles[i];
-            let (resynth, tables) = (&mut self.resynth, self.wavetables);
+            let resynth = &mut self.resynth;
             if ready_a {
-                ready_cycles(cycles_a, recipe_a, &tone.osc_a, unison_a.reading, resynth, tables, period);
+                ready_cycles(cycles_a, recipe_a, &tone.osc_a, unison_a.reading, resynth, &tables, period);
             }
             if ready_b {
-                ready_cycles(cycles_b, recipe_b, &tone.osc_b, unison_b.reading, resynth, tables, period);
+                ready_cycles(cycles_b, recipe_b, &tone.osc_b, unison_b.reading, resynth, &tables, period);
             }
             let (cycles_a, cycles_b) = (&*cycles_a, &*cycles_b);
             let [cloud_a, cloud_b] = &mut self.clouds[i];
@@ -2141,7 +2269,8 @@ impl Synth {
             let mut picture = GrainPicture::EMPTY;
             if self.reading[slot] {
                 let tables = if slot == 0 { &self.table_a } else { &self.table_b };
-                let frames = self.wavetables[tables.playing].frames();
+                let all = Tables { factory: self.wavetables, imports: &self.imports };
+                let frames = all.get(tables.playing).frames();
                 let samples = &self.samples[slot];
                 let held = [samples.playing.as_deref(), samples.leaving.as_deref()];
                 let sample_len =
