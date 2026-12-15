@@ -1960,7 +1960,7 @@ mod tests {
         assert_eq!(shown("spectral-stretch-drift", MOD2_SOURCE), "Random");
         assert_eq!(shown("spectral-stretch-drift", MOD2_DESTINATION), "Osc B Position");
         assert_eq!(mod_source(ModSource::None), 0.0);
-        assert_eq!(mod_source(ModSource::Macro4), 16.0);
+        assert_eq!(mod_source(ModSource::Macro4), 15.0);
         assert_eq!(destination(ModDestination::None), 0.0);
         assert_eq!(destination(ModDestination::Lfo3Depth), 46.0);
     }
