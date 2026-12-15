@@ -61,6 +61,8 @@ mod synth;
 // has no control for imports yet.
 #[cfg_attr(not(test), allow(dead_code))]
 mod table_import;
+#[cfg(all(test, feature = "clap"))]
+mod hosted_render;
 #[cfg(test)]
 mod test_support;
 #[cfg_attr(not(test), allow(dead_code))]
