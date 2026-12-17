@@ -2255,7 +2255,9 @@ mod tests {
             let played = render(&params, SR, 512, &notes, &[], frames);
             assert_finite(&played.out, patch.key);
             let peak = peak(&played.out);
-            assert!(peak > 0.005, "{}: peak {peak}, too quiet to hear", patch.key);
+            // The quietest the voices' mix may be, lifted by the output gain
+            // as everything else is; the top is full scale itself.
+            assert!(peak > 0.005 * crate::OUTPUT_GAIN, "{}: peak {peak}, too quiet to hear", patch.key);
             assert!(peak <= 1.0, "{}: peak {peak}, past full scale", patch.key);
             assert_eq!(played.ends.len(), keys.len(), "{}: a note did not end", patch.key);
             let tail = &played.out[0][frames - 2_400..];

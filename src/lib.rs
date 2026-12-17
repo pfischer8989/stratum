@@ -90,6 +90,16 @@ use crate::synth::{GrainSource, Osc, OscMode, Shaping, Sources, Synth, TableSour
 use crate::table_import::{Import, ImportError, TableBank};
 use crate::warp::WarpMode;
 
+/// The output's fixed gain, after the delay, the reverb and the master
+/// level. Each voice keeps to a sixteenth of full scale and each source to a
+/// quarter of that (`src/synth.rs`), which on its own leaves one note on the
+/// default patch near −42 dBFS. This lifts every patch by the same amount,
+/// so the factory presets keep their balance, as far as the loudest of them
+/// allows: a stack of 16 full-velocity notes with 8 unison copies in each
+/// oscillator stays under full scale. `src/hosted_render.rs` checks both
+/// ends.
+pub(crate) const OUTPUT_GAIN: f32 = 13.8;
+
 // ---------------------------------------------------------------------------
 // Params
 // ---------------------------------------------------------------------------
@@ -1879,7 +1889,7 @@ impl PluginLogic for Stratum {
             } else {
                 voices
             };
-            let level = params.level.read();
+            let level = params.level.read() * OUTPUT_GAIN;
             let (left, right) = (left * level, right * level);
             peak = peak.max(left.abs()).max(right.abs());
             for c in 0..channels {
@@ -2061,8 +2071,14 @@ mod tests {
     /// A note's release at [`SR`], give or take the ramp's rounding.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     const RELEASE: usize = (RELEASE_SECONDS * SR as f32) as usize + 4;
-    /// Where one source at full level peaks in a full-velocity voice.
-    const FULL_SOURCE: f32 = VOICE_GAIN * SOURCE_GAIN;
+    /// Where one source at full level in a full-velocity voice peaks at the
+    /// output, with the master level fully up.
+    const FULL_SOURCE: f32 = OUTPUT_GAIN * VOICE_GAIN * SOURCE_GAIN;
+    /// Full scale of the voices' mix, as the output plays it with the master
+    /// level fully up: the most sixteen full-velocity voices of every source
+    /// at full level come to. Where the tests below speak of full scale, they
+    /// mean this.
+    const FULL_MIX: f32 = OUTPUT_GAIN;
 
     /// Both levels fully up, so a full-velocity voice peaks at [`FULL_SOURCE`]. The
     /// wave is a sine, the first frame of the first table. Filter 1 is open (a
@@ -3362,14 +3378,15 @@ mod tests {
                 assert_finite(&played.out, &what);
                 let peak = peak(&played.out);
                 // Bar the 1 % or so a wave may rise between its samples.
-                assert!(peak > 0.25 && peak <= 1.02, "{what}: peak {peak}");
+                assert!(peak > 0.25 * FULL_MIX && peak <= 1.02 * FULL_MIX, "{what}: peak {peak}");
                 loudest = loudest.max(peak);
             }
             // Straight to stderr, past the test harness, so the CI log has it.
             let _ = writeln!(
                 std::io::stderr(),
-                "every source at full level, 16 voices at {sr} Hz: peak {loudest:.3}, {:.1} dB below full scale",
-                -20.0 * loudest.log10()
+                "every source at full level, 16 voices at {sr} Hz: peak {:.3} of the mix's full scale, {:.1} dB below it",
+                loudest / FULL_MIX,
+                -20.0 * (loudest / FULL_MIX).log10()
             );
         }
     }
@@ -3739,7 +3756,7 @@ mod tests {
                         "sr={sr}, sample {from_sample}, window {window}, {size} ms, {density}/s, pitch {pitch}"
                     );
                     assert_finite(&played.out, &what);
-                    assert!(peak(&played.out) <= 2.0, "{what}: peak {}", peak(&played.out));
+                    assert!(peak(&played.out) <= 2.0 * FULL_MIX, "{what}: peak {}", peak(&played.out));
                 }
             }
         }
@@ -3917,7 +3934,7 @@ mod tests {
                         let played = render(&params, sr, 512, &notes, &[], frames);
                         let what = format!("sr={sr}, {} at {position}, {} at {amount}", table.name(), mode.name());
                         assert_finite(&played.out, &what);
-                        assert!(peak(&played.out) <= 2.0, "{what}: peak {}", peak(&played.out));
+                        assert!(peak(&played.out) <= 2.0 * FULL_MIX, "{what}: peak {}", peak(&played.out));
                     }
                 }
             }
@@ -4246,7 +4263,7 @@ mod tests {
             let apart = rms(&apart) / rms(left);
             assert!(apart > width, "{copies} copies: the sides {apart} apart, no further than with one fewer");
             width = apart;
-            assert!(peak(&played.out) <= 1.0, "{copies} copies: peak {}", peak(&played.out));
+            assert!(peak(&played.out) <= FULL_MIX, "{copies} copies: peak {}", peak(&played.out));
         }
     }
 
@@ -4333,7 +4350,7 @@ mod tests {
                 let played = render(&wide(warped), sr, 512, &notes, &[], frames);
                 let what = format!("sr={sr}, warped {warped}");
                 assert_finite(&played.out, &what);
-                assert!(peak(&played.out) <= 2.0, "{what}: peak {}", peak(&played.out));
+                assert!(peak(&played.out) <= 2.0 * FULL_MIX, "{what}: peak {}", peak(&played.out));
                 assert!(!sides_match(&played), "{what}: the left and the right are the same");
             }
         }
@@ -4633,7 +4650,8 @@ mod tests {
             };
             let first = render_at(1);
             assert_finite(&first.out, &format!("{mode:?}"));
-            assert!(peak(&first.out) > 0.0 && peak(&first.out) <= 2.0, "{mode:?}: peak {}", peak(&first.out));
+            let loudest = peak(&first.out);
+            assert!(loudest > 0.0 && loudest <= 2.0 * FULL_MIX, "{mode:?}: peak {loudest}");
             assert!(!first.ends.is_empty(), "{mode:?}: no note ended");
             for block in [64, 512, 4_096] {
                 let other = render_at(block);
@@ -5700,7 +5718,7 @@ mod tests {
                 let first = render(&params, sr, BLOCK_SIZES[0], &notes, &[], frames);
                 assert_finite(&first.out, &format!("sr={sr}, {what}"));
                 let peak = peak(&first.out);
-                assert!(peak > FULL_SOURCE && peak <= 1.0, "sr={sr}, {what}: peak {peak}");
+                assert!(peak > FULL_SOURCE && peak <= FULL_MIX, "sr={sr}, {what}: peak {peak}");
                 for block in &BLOCK_SIZES[1..] {
                     let other = render(&params, sr, *block, &notes, &[], frames);
                     assert!(first.out == other.out, "sr={sr}, {what}: block {block} sounds different from block 1");
@@ -5731,7 +5749,7 @@ mod tests {
                     let played = render(&params, sr, 512, &notes, &[], frames);
                     let what = format!("sr={sr}, {} at {cutoff} Hz, resonance {resonance}, drive {drive}", kind.name());
                     assert_finite(&played.out, &what);
-                    assert!(peak(&played.out) <= 2.0, "{what}: peak {}", peak(&played.out));
+                    assert!(peak(&played.out) <= 2.0 * FULL_MIX, "{what}: peak {}", peak(&played.out));
                 }
             }
             let params = every_source(TableChoice::HardReset, 0.37);
@@ -5745,7 +5763,7 @@ mod tests {
                 turn += 1;
             });
             assert_finite(&played.out, &format!("sr={sr}, settings moving"));
-            assert!(peak(&played.out) <= 2.0, "sr={sr}, settings moving: peak {}", peak(&played.out));
+            assert!(peak(&played.out) <= 2.0 * FULL_MIX, "sr={sr}, settings moving: peak {}", peak(&played.out));
         }
     }
 
@@ -5956,7 +5974,7 @@ mod tests {
                     let played = render(&params, sr, 512, &notes, &[], frames);
                     let what = format!("sr={sr}, {routing:?} at {cutoff} Hz, resonance {resonance}, drive {drive}");
                     assert_finite(&played.out, &what);
-                    assert!(peak(&played.out) <= 2.0, "{what}: peak {}", peak(&played.out));
+                    assert!(peak(&played.out) <= 2.0 * FULL_MIX, "{what}: peak {}", peak(&played.out));
                 }
             }
             let params = every_source(TableChoice::HardReset, 0.37);
@@ -5973,7 +5991,7 @@ mod tests {
                 turn += 1;
             });
             assert_finite(&played.out, &format!("sr={sr}, settings moving"));
-            assert!(peak(&played.out) <= 2.0, "sr={sr}, settings moving: peak {}", peak(&played.out));
+            assert!(peak(&played.out) <= 2.0 * FULL_MIX, "sr={sr}, settings moving: peak {}", peak(&played.out));
         }
     }
 
@@ -6037,7 +6055,7 @@ mod tests {
     #[test]
     fn the_loudest_chord_of_one_source_fills_its_share() {
         let played = render(&full_level(), SR, 512, &chord([69; 16]), &[], 24_000);
-        let peak = peak(&played.out) / SOURCE_GAIN;
+        let peak = peak(&played.out) / (FULL_MIX * SOURCE_GAIN);
         assert!(peak > 0.95 && peak < 1.001, "peak {peak} of the source's share");
     }
 
@@ -6054,7 +6072,7 @@ mod tests {
         ];
         let played = render(&full_level(), SR, 64, &notes, &[], 16_000);
         assert_finite(&played.out, "odd notes");
-        assert!(peak(&played.out) <= 1.0);
+        assert!(peak(&played.out) <= FULL_MIX);
         assert!(played.out[0][5_000 + RELEASE..].iter().all(|&s| s == 0.0), "a note hangs");
         assert_eq!(played.ends.len(), 5);
     }
@@ -6614,7 +6632,7 @@ mod tests {
                 assert!(peak(&played.out) > 0.0, "{what}: silent");
                 // Resonance moved to its top may ring past full scale, but
                 // nothing runs away.
-                assert!(peak(&played.out) < 4.0, "{what}: peak {}", peak(&played.out));
+                assert!(peak(&played.out) < 4.0 * FULL_MIX, "{what}: peak {}", peak(&played.out));
                 let blocks = render(&params, SR, 512, &notes, &[], 12_000);
                 assert!(blocks.out == played.out, "{what}: the block size changed the sound");
             }
@@ -6926,8 +6944,10 @@ mod tests {
                 assert!(wet[..6_000].iter().all(|&s| s == 0.0), "side {side}: something before the first repeat");
                 for (n, &d) in dry[..6_000].iter().enumerate() {
                     let (first, again) = (wet[6_000 + n], wet.get(12_000 + n).copied().unwrap_or(second * d));
-                    assert!((first - d).abs() < 1e-5, "feedback {feedback}, side {side}: {first} for {d} at {n}");
-                    assert!((again - second * d).abs() < 1e-5, "feedback {feedback}, side {side}: {again} at {n}");
+                    // Rounding grows with the output gain, as the samples do.
+                    let within = 1e-5 * FULL_MIX;
+                    assert!((first - d).abs() < within, "feedback {feedback}, side {side}: {first} for {d} at {n}");
+                    assert!((again - second * d).abs() < within, "feedback {feedback}, side {side}: {again} at {n}");
                 }
             }
         }
