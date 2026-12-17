@@ -98,7 +98,8 @@ use crate::warp::WarpMode;
 /// allows: at the default master Level (0.8), a stack of 16 full-velocity
 /// notes with 8 unison copies in each oscillator stays under full scale.
 /// Turning MASTER fully up adds up to about +1.9 dB on top of that.
-/// `src/hosted_render.rs` checks both ends.
+/// `src/hosted_render.rs` checks one default note's level and that ceiling,
+/// at the default Level.
 pub(crate) const OUTPUT_GAIN: f32 = 13.8;
 
 // ---------------------------------------------------------------------------
