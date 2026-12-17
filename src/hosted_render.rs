@@ -3,7 +3,9 @@
 //! call's event list, as CLAP notes or as MIDI, and processed block by block,
 //! in blocks of odd and varying sizes. A note must sound, and every sample
 //! must be finite, on the default patch, on every factory preset, and after
-//! a state saved by the first build loads.
+//! a state saved by the first build loads. One note on the default patch
+//! must peak where the output gain puts it, and no factory preset may clip a full
+//! chord or sixteen notes in eight-copy unison.
 //!
 //! The other tests play the synth through `Stratum::process` directly; these
 //! go through everything a host goes through first.
@@ -16,8 +18,8 @@ use std::ptr;
 use aura::clap::__clap_sys as clap_sys;
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::events::{
-    clap_event_header, clap_event_midi, clap_event_note, clap_input_events, clap_output_events,
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_ON,
+    clap_event_header, clap_event_midi, clap_event_note, clap_event_param_value, clap_input_events,
+    clap_output_events, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
 };
 use clap_sys::ext::params::{clap_param_info, clap_plugin_params, CLAP_EXT_PARAMS};
 use clap_sys::ext::preset_load::{clap_plugin_preset_load, CLAP_EXT_PRESET_LOAD};
@@ -48,10 +50,26 @@ const SECONDS: f64 = 0.5;
 const NOTE_AT: u32 = 101;
 
 /// Quieter than this at its peak, over a whole render, is no sound: −60
-/// dBFS. One note on the default patch peaks near −42 dBFS (each voice has a
-/// sixteenth of full scale, each source a quarter of that), and the quietest
-/// factory preset near −47 dBFS.
+/// dBFS, far below where one note on the default patch or on the quietest
+/// factory preset peaks.
 const SILENT: f32 = 1.0e-3;
+
+/// Where one note on the default patch peaks, in dBFS, from the lowest to
+/// the highest: lifted there by the output gain ([`crate::OUTPUT_GAIN`]),
+/// and held well below a usual synth level by the room the loudest presets'
+/// unison stacks need.
+const DEFAULT_NOTE_DBFS: [f32; 2] = [-41.5, -39.0];
+
+/// The most a chord or a unison stack may peak at, on any factory preset,
+/// in dBFS, at the default master Level (0.8): 1 dB under full scale.
+const CEILING_DBFS: f32 = -1.0;
+
+/// The rate the loud cases play at.
+const LOUD_RATE: f64 = 48_000.0;
+
+/// How long a loud case holds its notes past the patch's amp attack, in
+/// seconds, so its decay and filter sweeps are under way too.
+const LOUD_AFTER_ATTACK: f64 = 0.5;
 
 /// What the host sends, at its offset in samples from the start of the
 /// render.
@@ -61,12 +79,14 @@ enum Sent {
     Note(u32, i16, f64),
     /// A MIDI 1.0 message, as a host that sends its notes as MIDI does.
     Midi(u32, [u8; 3]),
+    /// A parameter's new plain value, by its ID.
+    Param(u32, u32, f64),
 }
 
 impl Sent {
     fn at(self) -> u32 {
         match self {
-            Self::Note(at, ..) | Self::Midi(at, ..) => at,
+            Self::Note(at, ..) | Self::Midi(at, ..) | Self::Param(at, ..) => at,
         }
     }
 }
@@ -81,6 +101,7 @@ const MIDI_NOTE: Sent = Sent::Midi(NOTE_AT, [0x90, 60, 100]);
 struct Events {
     notes: Vec<clap_event_note>,
     midi: Vec<clap_event_midi>,
+    params: Vec<clap_event_param_value>,
     /// Every event's header, in time order.
     order: Vec<*const clap_event_header>,
 }
@@ -96,14 +117,14 @@ impl Events {
             type_,
             flags: 0,
         };
-        let mut events = Self { notes: Vec::new(), midi: Vec::new(), order: Vec::new() };
-        // (time, whether it is MIDI, index in its list).
+        let mut events = Self { notes: Vec::new(), midi: Vec::new(), params: Vec::new(), order: Vec::new() };
+        // (time, which list, index in that list).
         let mut placed = Vec::new();
         for &event in sent.iter().filter(|event| (from..to).contains(&event.at())) {
             let time = event.at() - from;
             match event {
                 Sent::Note(_, key, velocity) => {
-                    placed.push((time, false, events.notes.len()));
+                    placed.push((time, Kind::Note, events.notes.len()));
                     events.notes.push(clap_event_note {
                         header: header(time, size_of::<clap_event_note>(), CLAP_EVENT_NOTE_ON),
                         note_id: i32::from(key),
@@ -114,11 +135,24 @@ impl Events {
                     });
                 }
                 Sent::Midi(_, data) => {
-                    placed.push((time, true, events.midi.len()));
+                    placed.push((time, Kind::Midi, events.midi.len()));
                     events.midi.push(clap_event_midi {
                         header: header(time, size_of::<clap_event_midi>(), CLAP_EVENT_MIDI),
                         port_index: 0,
                         data,
+                    });
+                }
+                Sent::Param(_, param_id, value) => {
+                    placed.push((time, Kind::Param, events.params.len()));
+                    events.params.push(clap_event_param_value {
+                        header: header(time, size_of::<clap_event_param_value>(), CLAP_EVENT_PARAM_VALUE),
+                        param_id,
+                        cookie: ptr::null_mut(),
+                        note_id: -1,
+                        port_index: -1,
+                        channel: -1,
+                        key: -1,
+                        value,
                     });
                 }
             }
@@ -128,17 +162,23 @@ impl Events {
         placed.sort_by_key(|&(time, ..)| time);
         let order: Vec<*const clap_event_header> = placed
             .iter()
-            .map(|&(_, midi, i)| {
-                if midi {
-                    ptr::from_ref(&events.midi[i]).cast::<clap_event_header>()
-                } else {
-                    ptr::from_ref(&events.notes[i]).cast::<clap_event_header>()
-                }
+            .map(|&(_, kind, i)| match kind {
+                Kind::Note => ptr::from_ref(&events.notes[i]).cast::<clap_event_header>(),
+                Kind::Midi => ptr::from_ref(&events.midi[i]).cast::<clap_event_header>(),
+                Kind::Param => ptr::from_ref(&events.params[i]).cast::<clap_event_header>(),
             })
             .collect();
         events.order = order;
         events
     }
+}
+
+/// Which of [`Events`]' lists an event is in.
+#[derive(Clone, Copy)]
+enum Kind {
+    Note,
+    Midi,
+    Param,
 }
 
 unsafe extern "C" fn events_size(list: *const clap_input_events) -> u32 {
@@ -225,6 +265,16 @@ fn play(host: &HostedPlugin, sample_rate: f64, blocks: &[usize], sent: &[Sent], 
     out
 }
 
+/// The loudest sample of a render, on either side.
+fn peak(out: &[Vec<f32>; 2]) -> f32 {
+    out.iter().flatten().fold(0.0f32, |m, s| m.max(s.abs()))
+}
+
+/// A peak in dBFS.
+fn dbfs(peak: f32) -> f32 {
+    20.0 * peak.log10()
+}
+
 /// Panics unless every sample is finite and the render is not silent.
 fn assert_sounds(out: &[Vec<f32>; 2], what: &str) {
     for (c, channel) in out.iter().enumerate() {
@@ -232,7 +282,7 @@ fn assert_sounds(out: &[Vec<f32>; 2], what: &str) {
             panic!("{what}: sample {i} of channel {c} is {}", channel[i]);
         }
     }
-    let peak = out.iter().flatten().fold(0.0f32, |m, s| m.max(s.abs()));
+    let peak = peak(out);
     assert!(peak > SILENT, "{what}: no sound from a note (peak {peak:e})");
 }
 
@@ -255,6 +305,15 @@ fn param_infos(host: &HostedPlugin) -> Vec<clap_param_info> {
 /// Every parameter's ID and default, as the host sees them.
 fn param_defaults(host: &HostedPlugin) -> Vec<(u32, f64)> {
     param_infos(host).iter().map(|info| (info.id, info.default_value)).collect()
+}
+
+/// Parameter `id`'s value, as the host reads it.
+fn param_value(host: &HostedPlugin, id: u32) -> f64 {
+    let params: &clap_plugin_params = host.extension(CLAP_EXT_PARAMS).expect("clap.params");
+    let mut value = f64::NAN;
+    // SAFETY: a live plugin's own extension, with valid pointers.
+    assert!(unsafe { (params.get_value.expect("get_value"))(host.plugin, id, &raw mut value) }, "param {id}");
+    value
 }
 
 /// Panics unless every parameter in `expected` reads back, through the
@@ -380,6 +439,23 @@ fn first_build_state(values: &[(u32, f64)]) -> Vec<u8> {
     state
 }
 
+/// Loads factory preset `key` as a host does, through its preset-load
+/// extension.
+fn load_preset(host: &HostedPlugin, key: &str) {
+    let load: &clap_plugin_preset_load = host.extension(CLAP_EXT_PRESET_LOAD).expect("clap.preset-load");
+    let location = CString::new(key).expect("key");
+    // SAFETY: a live plugin's own extension, with valid pointers.
+    let loaded = unsafe {
+        (load.from_location.expect("from_location"))(
+            host.plugin,
+            CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN,
+            ptr::null(),
+            location.as_ptr(),
+        )
+    };
+    assert!(loaded, "{key} did not load");
+}
+
 #[test]
 fn a_note_sounds_on_the_default_patch_at_every_rate_and_block_size() {
     for blocks in BLOCKS {
@@ -401,18 +477,7 @@ fn a_note_sounds_on_every_factory_preset() {
     assert!(!presets.is_empty());
     for (n, preset) in presets.iter().enumerate() {
         let host = HostedPlugin::new();
-        let load: &clap_plugin_preset_load = host.extension(CLAP_EXT_PRESET_LOAD).expect("clap.preset-load");
-        let key = CString::new(preset.key).expect("key");
-        // SAFETY: a live plugin's own extension, with valid pointers.
-        let loaded = unsafe {
-            (load.from_location.expect("from_location"))(
-                host.plugin,
-                CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN,
-                ptr::null(),
-                key.as_ptr(),
-            )
-        };
-        assert!(loaded, "{} did not load", preset.key);
+        load_preset(&host, preset.key);
         let values = crate::presets::PATCHES
             .iter()
             .find(|patch| patch.key == preset.key)
@@ -450,4 +515,132 @@ fn a_note_sounds_after_a_state_saved_by_the_first_build_loads() {
     assert_params(&host, &values, "first build's parameters alone");
     let out = play(&host, RATES[0], BLOCKS[5], &[MIDI_NOTE], SECONDS);
     assert_sounds(&out, "first build's parameters alone");
+}
+
+/// Every patch a loud case plays: the default patch (`None`), then each
+/// factory preset by its key.
+fn every_patch() -> Vec<Option<&'static str>> {
+    std::iter::once(None).chain(crate::presets::factory_presets().iter().map(|preset| Some(preset.key))).collect()
+}
+
+/// A fresh instance on `patch`, as [`every_patch`] names it.
+fn on_patch(patch: Option<&str>) -> HostedPlugin {
+    let host = HostedPlugin::new();
+    if let Some(key) = patch {
+        load_preset(&host, key);
+    }
+    host
+}
+
+/// What a report calls `patch`.
+fn patch_name(patch: Option<&str>) -> &str {
+    patch.unwrap_or("default patch")
+}
+
+/// An eight-note chord, C4 to G4 at full velocity, all at once.
+fn chord() -> Vec<Sent> {
+    (60..68).map(|key| Sent::Note(NOTE_AT, key, 1.0)).collect()
+}
+
+/// Both oscillators at eight unison copies, then sixteen notes, C3 to D#4 at
+/// full velocity, all at once: every voice, each with every copy.
+fn unison_stack() -> Vec<Sent> {
+    let unison = [UNISON_A, UNISON_B].map(|id| Sent::Param(0, id, 8.0));
+    unison.into_iter().chain((48..64).map(|key| Sent::Note(NOTE_AT, key, 1.0))).collect()
+}
+
+/// Osc A Unison's and Osc B Unison's IDs.
+const UNISON_A: u32 = 130;
+const UNISON_B: u32 = 180;
+
+/// Amp Attack's ID.
+const AMP_ATTACK: u32 = 500;
+
+/// Plays `sent` on `host` at [`LOUD_RATE`], held through the patch's amp
+/// attack and [`LOUD_AFTER_ATTACK`] past it, and returns its peak.
+fn loud_peak(host: &HostedPlugin, sent: &[Sent], what: &str) -> f32 {
+    let seconds = param_value(host, AMP_ATTACK) + LOUD_AFTER_ATTACK;
+    let out = play(host, LOUD_RATE, &[512], sent, seconds);
+    assert_sounds(&out, what);
+    peak(&out)
+}
+
+/// Writes `lines` straight to stderr, past the test harness, so the CI log
+/// has them.
+fn report(lines: &[String]) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{}", lines.join("\n"));
+}
+
+/// Panics, naming every one, unless each of `peaks` is at or under
+/// [`CEILING_DBFS`].
+fn assert_under_ceiling(peaks: &[(Option<&str>, f32)], what: &str) {
+    let over: Vec<String> = peaks
+        .iter()
+        .filter(|&&(_, peak)| dbfs(peak) > CEILING_DBFS)
+        .map(|&(patch, peak)| format!("{} at {:.1} dBFS", patch_name(patch), dbfs(peak)))
+        .collect();
+    assert!(over.is_empty(), "{what} past {CEILING_DBFS} dBFS: {}", over.join(", "));
+}
+
+/// One note on the default patch, middle C at velocity 0.8 as a CLAP note
+/// or MIDI note, peaks in [`DEFAULT_NOTE_DBFS`], at every rate.
+#[test]
+fn one_note_on_the_default_patch_peaks_where_the_output_gain_puts_it() {
+    let [lowest, highest] = DEFAULT_NOTE_DBFS;
+    let mut lines = Vec::new();
+    for (sent, how) in [(NOTE, "a CLAP note"), (MIDI_NOTE, "a MIDI note")] {
+        let host = HostedPlugin::new();
+        for rate in RATES {
+            let out = play(&host, rate, BLOCKS[5], &[sent], SECONDS);
+            let what = format!("default patch, {how}, at {rate} Hz");
+            assert_sounds(&out, &what);
+            let level = dbfs(peak(&out));
+            lines.push(format!("level: {what}: peak {level:.1} dBFS"));
+            assert!((lowest..=highest).contains(&level), "{what}: peak {level:.1} dBFS, not {lowest} to {highest}");
+        }
+    }
+    report(&lines);
+}
+
+/// No patch clips an eight-note chord at full velocity: the default patch
+/// and every factory preset peak under [`CEILING_DBFS`]. Each one note's
+/// peak is reported beside its chord's.
+#[test]
+fn no_patch_clips_a_full_chord() {
+    let mut peaks = Vec::new();
+    let mut lines = Vec::new();
+    for patch in every_patch() {
+        let name = patch_name(patch);
+        let host = on_patch(patch);
+        let note = loud_peak(&host, &[Sent::Note(NOTE_AT, 60, 0.8)], &format!("{name}, one note"));
+        let full = loud_peak(&host, &chord(), &format!("{name}, a chord"));
+        lines.push(format!("level: {name}: one note {:.1} dBFS, an 8-note chord {:.1} dBFS", dbfs(note), dbfs(full)));
+        peaks.push((patch, full));
+    }
+    let loudest = peaks.iter().map(|&(_, peak)| peak).fold(0.0f32, f32::max);
+    lines.push(format!("level: loudest 8-note chord {:.1} dBFS", dbfs(loudest)));
+    report(&lines);
+    assert_under_ceiling(&peaks, "an 8-note chord");
+}
+
+/// No patch clips sixteen notes at full velocity with both oscillators at
+/// eight unison copies: the default patch and every factory preset peak
+/// under [`CEILING_DBFS`].
+#[test]
+fn no_patch_clips_sixteen_notes_in_eight_copy_unison() {
+    let mut peaks = Vec::new();
+    let mut lines = Vec::new();
+    for patch in every_patch() {
+        let name = patch_name(patch);
+        let host = on_patch(patch);
+        let stack = loud_peak(&host, &unison_stack(), &format!("{name}, a unison stack"));
+        assert_params(&host, &[(UNISON_A, 8.0), (UNISON_B, 8.0)], name);
+        lines.push(format!("level: {name}: 16 notes in 8-copy unison {:.1} dBFS", dbfs(stack)));
+        peaks.push((patch, stack));
+    }
+    let loudest = peaks.iter().map(|&(_, peak)| peak).fold(0.0f32, f32::max);
+    lines.push(format!("level: loudest 16-note unison stack {:.1} dBFS", dbfs(loudest)));
+    report(&lines);
+    assert_under_ceiling(&peaks, "16 notes in 8-copy unison");
 }
