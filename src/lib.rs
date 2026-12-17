@@ -94,13 +94,14 @@ use crate::warp::WarpMode;
 /// level. Each voice keeps to a sixteenth of full scale and each source to a
 /// quarter of that (`src/synth.rs`), which on its own leaves one note on the
 /// default patch near −42 dBFS. This lifts every patch by the same amount,
-/// so the factory presets keep their balance, as far as the loudest of them
-/// allows: at the default master Level (0.8), a stack of 16 full-velocity
-/// notes with 8 unison copies in each oscillator stays under full scale.
-/// Turning MASTER fully up adds up to about +1.9 dB on top of that.
-/// `src/hosted_render.rs` checks one default note's level and that ceiling,
-/// at the default Level.
-pub(crate) const OUTPUT_GAIN: f32 = 13.8;
+/// about +1.6 dB, so the factory presets keep their balance, as far as the
+/// loudest of them allows: at the default master Level (0.8), a stack of 16
+/// full-velocity notes with 8 unison copies in each oscillator on Folded
+/// Growl Bass, the loudest case measured, peaks just under −1 dBFS, so no
+/// larger gain fits. Turning MASTER fully up adds up to about +1.9 dB on top
+/// of that. `src/hosted_render.rs` checks one default note's level and that
+/// ceiling, at the default Level.
+pub(crate) const OUTPUT_GAIN: f32 = 1.2;
 
 // ---------------------------------------------------------------------------
 // Params

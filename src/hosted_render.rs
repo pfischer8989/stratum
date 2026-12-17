@@ -4,7 +4,7 @@
 //! in blocks of odd and varying sizes. A note must sound, and every sample
 //! must be finite, on the default patch, on every factory preset, and after
 //! a state saved by the first build loads. One note on the default patch
-//! must peak at a usual synth level, and no factory preset may clip a full
+//! must peak where the output gain puts it, and no factory preset may clip a full
 //! chord or sixteen notes in eight-copy unison.
 //!
 //! The other tests play the synth through `Stratum::process` directly; these
@@ -55,10 +55,10 @@ const NOTE_AT: u32 = 101;
 const SILENT: f32 = 1.0e-3;
 
 /// Where one note on the default patch peaks, in dBFS, from the lowest to
-/// the highest: a usual synth level, lifted there by the output gain
-/// ([`crate::OUTPUT_GAIN`]) and held below where it would be without the
-/// room the loudest presets' chords need.
-const DEFAULT_NOTE_DBFS: [f32; 2] = [-20.0, -18.0];
+/// the highest: lifted there by the output gain ([`crate::OUTPUT_GAIN`]),
+/// and held well below a usual synth level by the room the loudest presets'
+/// unison stacks need.
+const DEFAULT_NOTE_DBFS: [f32; 2] = [-41.5, -39.0];
 
 /// The most a chord or a unison stack may peak at, on any factory preset,
 /// in dBFS, at the default master Level (0.8): 1 dB under full scale.
@@ -584,9 +584,9 @@ fn assert_under_ceiling(peaks: &[(Option<&str>, f32)], what: &str) {
 }
 
 /// One note on the default patch, middle C at velocity 0.8 as a CLAP note
-/// or MIDI note, peaks at a usual synth level, at every rate.
+/// or MIDI note, peaks in [`DEFAULT_NOTE_DBFS`], at every rate.
 #[test]
-fn one_note_on_the_default_patch_peaks_at_a_usual_synth_level() {
+fn one_note_on_the_default_patch_peaks_where_the_output_gain_puts_it() {
     let [lowest, highest] = DEFAULT_NOTE_DBFS;
     let mut lines = Vec::new();
     for (sent, how) in [(NOTE, "a CLAP note"), (MIDI_NOTE, "a MIDI note")] {
