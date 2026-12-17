@@ -61,8 +61,8 @@ const SILENT: f32 = 1.0e-3;
 const DEFAULT_NOTE_DBFS: [f32; 2] = [-20.0, -18.0];
 
 /// The most a chord or a unison stack may peak at, on any factory preset,
-/// in dBFS: under full scale, with a little room.
-const CEILING_DBFS: f32 = -0.5;
+/// in dBFS, at the default master Level (0.8): 1 dB under full scale.
+const CEILING_DBFS: f32 = -1.0;
 
 /// The rate the loud cases play at.
 const LOUD_RATE: f64 = 48_000.0;

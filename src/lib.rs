@@ -95,9 +95,10 @@ use crate::warp::WarpMode;
 /// quarter of that (`src/synth.rs`), which on its own leaves one note on the
 /// default patch near −42 dBFS. This lifts every patch by the same amount,
 /// so the factory presets keep their balance, as far as the loudest of them
-/// allows: a stack of 16 full-velocity notes with 8 unison copies in each
-/// oscillator stays under full scale. `src/hosted_render.rs` checks both
-/// ends.
+/// allows: at the default master Level (0.8), a stack of 16 full-velocity
+/// notes with 8 unison copies in each oscillator stays under full scale.
+/// Turning MASTER fully up adds up to about +1.9 dB on top of that.
+/// `src/hosted_render.rs` checks both ends.
 pub(crate) const OUTPUT_GAIN: f32 = 13.8;
 
 // ---------------------------------------------------------------------------
