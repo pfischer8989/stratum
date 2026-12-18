@@ -434,6 +434,15 @@ downloaded copy. To clear that after copying it to
 xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/CLAP/Stratum.clap
 ```
 
+## Downloads
+
+Compiled builds are available on Gumroad: <https://clisten4.gumroad.com>. The
+source is here, under GPL-3.0-or-later.
+
+The `Release build` workflow (`.github/workflows/release.yml`, run by hand or on
+a `v*` tag) builds the Linux x86_64 and universal macOS `Stratum.clap` zips
+plus `SHA256SUMS` and keeps them as workflow artifacts for 90 days.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
