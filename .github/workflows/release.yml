@@ -1,0 +1,179 @@
+name: Release build
+
+# Builds the Linux and universal macOS Stratum.clap zips plus SHA256SUMS and
+# uploads them as workflow artifacts (kept 90 days). It does not create a
+# GitHub Release: compiled builds are published on Gumroad.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same AURA pin as ci.yml; bump both together.
+  AURA_REPO: LX-Audiolabs/aura
+  AURA_REF: 1e7a78a1ebf50d24b0af4c91398d0c1aa4b42948
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: stratum
+    steps:
+      - name: Check out stratum
+        uses: actions/checkout@v4
+        with:
+          path: stratum
+
+      - name: Check out AURA (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.AURA_REPO }}
+          ref: ${{ env.AURA_REF }}
+          path: aura
+
+      - name: Version label
+        id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: echo "label=${REF_NAME//\//-}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build dependencies
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclang-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcb-icccm4-dev \
+            libxcb-dri2-0-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libgl1-mesa-dev \
+            libvulkan-dev libwayland-dev \
+            libfontconfig1-dev libfreetype-dev libudev-dev
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-aura
+        working-directory: .
+        run: cargo install --path aura/tools/cargo-aura --locked
+
+      - name: Build release Stratum.clap
+        env:
+          AURA_PATH: ${{ github.workspace }}/aura
+          CLAPINS: ${{ runner.temp }}/clap
+        run: |
+          cargo aura build --clap --release
+          cargo aura install --clap --release
+          test -e "$CLAPINS/Stratum.clap"
+
+      - name: Zip
+        working-directory: ${{ runner.temp }}/clap
+        env:
+          ZIP_NAME: stratum-${{ steps.version.outputs.label }}-linux-x86_64.zip
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          zip -r "$RUNNER_TEMP/dist/$ZIP_NAME" Stratum.clap
+
+      - name: Upload Linux zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: stratum-linux-x86_64
+          path: ${{ runner.temp }}/dist/*.zip
+          if-no-files-found: error
+          retention-days: 90
+
+  macos:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: stratum
+    steps:
+      - name: Check out stratum
+        uses: actions/checkout@v4
+        with:
+          path: stratum
+
+      - name: Check out AURA (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.AURA_REPO }}
+          ref: ${{ env.AURA_REF }}
+          path: aura
+
+      - name: Version label
+        id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: echo "label=${REF_NAME//\//-}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust (stable, both Apple targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install cargo-aura
+        working-directory: .
+        run: cargo install --path aura/tools/cargo-aura --locked
+
+      - name: Build universal Stratum.clap
+        # tools/package-macos.sh builds both architectures, merges them with
+        # lipo and ad-hoc signs the bundle.
+        env:
+          AURA_PATH: ${{ github.workspace }}/aura
+        run: |
+          tools/package-macos.sh "$RUNNER_TEMP/clap"
+          lipo -info "$RUNNER_TEMP/clap/Stratum.clap/Contents/MacOS/Stratum"
+
+      - name: Zip the bundle
+        # ditto keeps the bundle's permissions and signature.
+        env:
+          ZIP_NAME: stratum-${{ steps.version.outputs.label }}-macos-universal.zip
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          ditto -c -k --keepParent "$RUNNER_TEMP/clap/Stratum.clap" \
+            "$RUNNER_TEMP/dist/$ZIP_NAME"
+
+      - name: Upload macOS zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: stratum-macos-universal
+          path: ${{ runner.temp }}/dist/*.zip
+          if-no-files-found: error
+          retention-days: 90
+
+  checksums:
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download zips
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stratum-*
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum *.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload zips and SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: stratum-release
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 90
