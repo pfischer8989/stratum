@@ -773,22 +773,16 @@ fn osc_table_name(table: i32, table_source: i32, imported: Option<&Imported>) ->
     names[index].to_uppercase()
 }
 
-/// The bottom-left status line on an oscillator screen: an import under way or
-/// failed first, then whether Imported is selected with no table loaded or an
-/// imported table is held while Factory is selected.
-fn table_note(wants_imported: bool, imported: Option<&Imported>, load: &Load, now: Instant) -> String {
-    let has_table = imported.and_then(|imp| imp.table().map(|_| imported_display_name(imp)));
+/// The bottom-left status line on an oscillator screen while importing a WAV
+/// wavetable: choosing a file, importing it, or saying why it did not import.
+fn table_note(load: &Load, now: Instant) -> String {
     let note = match load {
         Load::Choosing => "CHOOSING A WAV FILE…".to_owned(),
         Load::Loading(name) => format!("IMPORTING {name}…"),
         Load::Failed(why, at) if now.saturating_duration_since(*at) < FAILED_SHOWN => {
             format!("NOT IMPORTED: {why}")
         }
-        _ => match (has_table, wants_imported) {
-            (None, true) => "NO TABLE IMPORTED: PLAYING FACTORY".to_owned(),
-            (Some(name), false) => format!("IMPORTED {name}"),
-            _ => String::new(),
-        },
+        _ => String::new(),
     };
     let line: String = note.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     fit(&line, TABLE_NOTE_CHARS)
@@ -1087,7 +1081,7 @@ fn draw(ui: &AppWindow, params: &Params, screens: &mut Screens, table_loads: &[L
     if ui.get_osc_a_table_name().as_str() != name_a {
         ui.set_osc_a_table_name(name_a.into());
     }
-    let note_a = table_note(source_a > 0, imported_a.as_deref(), &table_loads[0], now);
+    let note_a = table_note(&table_loads[0], now);
     if ui.get_osc_a_table_note().as_str() != note_a {
         ui.set_osc_a_table_note(note_a.into());
     }
@@ -1114,7 +1108,7 @@ fn draw(ui: &AppWindow, params: &Params, screens: &mut Screens, table_loads: &[L
     if ui.get_osc_b_table_name().as_str() != name_b {
         ui.set_osc_b_table_name(name_b.into());
     }
-    let note_b = table_note(source_b > 0, imported_b.as_deref(), &table_loads[1], now);
+    let note_b = table_note(&table_loads[1], now);
     if ui.get_osc_b_table_note().as_str() != note_b {
         ui.set_osc_b_table_note(note_b.into());
     }
@@ -2486,7 +2480,7 @@ mod wiring_tests {
         assert_eq!(fallback.stack, Some((displays::stack(&tables[2]), 49)));
         assert_eq!(drawn, Some(Drawn { table: ShownTable::Factory(2), position: 0.25 }));
         assert_eq!(osc_table_name(2, 1, None), "HOLLOW HARMONICS");
-        assert_eq!(table_note(true, None, &Load::Idle, now), "NO TABLE IMPORTED: PLAYING FACTORY");
+        assert_eq!(table_note(&Load::Idle, now), "");
 
         // Import a 3-frame table into Osc A.
         params
@@ -2498,7 +2492,6 @@ mod wiring_tests {
         // Factory selected while an imported table is loaded: still shows factory.
         assert_eq!(redraw(&mut drawn, 2, 0, Some(first.as_ref()), 0.25), Redraw::default());
         assert_eq!(osc_table_name(2, 0, Some(first.as_ref())), "HOLLOW HARMONICS");
-        assert_eq!(table_note(false, Some(first.as_ref()), &Load::Idle, now), "IMPORTED CUSTOM WAVE.WAV");
 
         // Switch to Imported: draws the imported table's stack, trace and frame count.
         let shown = redraw(&mut drawn, 2, 1, Some(first.as_ref()), 0.5);
@@ -2506,7 +2499,6 @@ mod wiring_tests {
         assert_eq!(shown.trace, Some(displays::trace(first_wt, 0.5)));
         assert_eq!(drawn, Some(Drawn { table: ShownTable::Imported(first.id()), position: 0.5 }));
         assert_eq!(osc_table_name(2, 1, Some(first.as_ref())), "CUSTOM WAVE.WAV");
-        assert_eq!(table_note(true, Some(first.as_ref()), &Load::Idle, now), "");
 
         // Re-importing another table redraws because its ID changed.
         params
@@ -2526,13 +2518,13 @@ mod wiring_tests {
         assert_eq!(drawn, Some(Drawn { table: ShownTable::Factory(2), position: 0.5 }));
 
         // Import status notes: choosing, loading, failed (then cleared after 8s).
-        assert_eq!(table_note(false, None, &Load::Choosing, now), "CHOOSING A WAV FILE…");
-        assert_eq!(table_note(false, None, &Load::Loading("WT.WAV".into()), now), "IMPORTING WT.WAV…");
+        assert_eq!(table_note(&Load::Choosing, now), "CHOOSING A WAV FILE…");
+        assert_eq!(table_note(&Load::Loading("WT.WAV".into()), now), "IMPORTING WT.WAV…");
         let failed = Load::Failed("NOT A WAV FILE".into(), now);
-        assert_eq!(table_note(false, None, &failed, now), "NOT IMPORTED: NOT A WAV FILE");
-        assert_eq!(table_note(false, None, &failed, now + Duration::from_secs(9)), "");
+        assert_eq!(table_note(&failed, now), "NOT IMPORTED: NOT A WAV FILE");
+        assert_eq!(table_note(&failed, now + Duration::from_secs(9)), "");
         let long = Load::Loading("A VERY LONG WAVETABLE FILE NAME THAT MUST BE FITTED.WAV".into());
-        assert_eq!(table_note(false, None, &long, now).chars().count(), TABLE_NOTE_CHARS);
+        assert_eq!(table_note(&long, now).chars().count(), TABLE_NOTE_CHARS);
     }
 
     #[test]

@@ -90,11 +90,12 @@ cat > "$states/granular-keys.json" <<'JSON'
 JSON
 
 # Imported wavetable controls: Osc A set to IMPORTED with a custom table name
-# and frame count, Osc B set to IMPORTED with no table loaded yet.
+# and frame count, Osc B set to IMPORTED with no table loaded (showing its
+# factory table).
 cat > "$states/imported-table.json" <<'JSON'
 {
   "osc-a-table-source": 1, "osc-a-table-name": "HARMONIC GLASS.WAV", "osc-a-frames": 16,
-  "osc-b-table-source": 1, "osc-b-table-note": "NO TABLE IMPORTED: PLAYING FACTORY"
+  "osc-b-table-source": 1
 }
 JSON
 
