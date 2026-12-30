@@ -2,27 +2,29 @@
 // LEDs. The layout follows the wireframe in docs/stratum-plan.md.
 //
 // The controls that have a parameter drive it (the properties on AppWindow
-// below): Osc A and Osc B Table, Mode, Position, Warp (the knob and the mode
-// name above it), Unison and Level, SUB and NOISE, the GRAIN section's keys,
-// knobs and FREEZE, filter 1's type keys, Cutoff, Res and Drive, filter 2's
-// routing keys, knobs and power LED, the ENV section's keys and knobs (ENV 1,
-// the amp envelope, ENV 2 and ENV 3), the LFO section's keys, knobs and
-// screen, the macros, the mod matrix's slots and source keys, the reverb's
-// and the delay's knobs and power LEDs, the master Level and the voice mode
-// keys. The editor glue in src/editor.rs keeps them in step with the host. It
-// also draws the oscillator screens from the factory tables, the grain
-// screen from the grains playing, and drives the MASTER meter from the
-// output; the filter screens draw their own responses and the LFO screen its
-// shape. The oscillator and grain screens show the stand-in pictures in
-// placeholder.slint until the editor draws them.
+// below): Osc A and Osc B Table, Table Source, Mode, Position, Warp (the knob
+// and the mode name above it), Unison and Level, SUB and NOISE, the GRAIN
+// section's keys, knobs (including Frame Spray and Pitch Scatter) and FREEZE,
+// filter 1's type keys, Cutoff, Res and Drive, filter 2's routing keys, knobs
+// and power LED, the ENV section's keys and knobs (ENV 1, the amp envelope,
+// ENV 2 and ENV 3), the LFO section's keys, knobs and screen, the macros, the
+// mod matrix's slots and source keys, the reverb's and the delay's knobs and
+// power LEDs, the master Level and the voice mode keys. Each oscillator's LOAD
+// key imports a WAV file as its wavetable, and the GRAIN section's LOAD key
+// loads a WAV sample. The editor glue in src/editor.rs keeps them in step with
+// the host. It also draws the oscillator screens from each slot's factory or
+// imported table, the grain screen from the grains playing, and drives the
+// MASTER meter from the output; the filter screens draw their own responses
+// and the LFO screen its shape. The oscillator and grain screens show the
+// stand-in pictures in placeholder.slint until the editor draws them.
 import {
     BigKey, Control, Dial, Emblem, Engraved, Gestures, Keys, Knob, Ladder, Led, LedText, MakerMark, ModMatrix,
-    PushKey, Readout, SampleLoad, Screen, Section, Stepper, StratumTheme, WideKnob, Wordmark
+    PushKey, Readout, SampleLoad, Screen, Section, Stepper, StratumTheme, TableImport, WideKnob, Wordmark
 } from "widgets.slint";
 import { Grain, Placeholder } from "placeholder.slint";
 
 // For src/editor.rs.
-export { Control, Gestures, ModMatrix, SampleLoad } from "widgets.slint";
+export { Control, Gestures, ModMatrix, SampleLoad, TableImport } from "widgets.slint";
 export { Grain } from "placeholder.slint";
 
 // One mod matrix slot: its Source and Destination as choice indexes (0 for
@@ -63,12 +65,22 @@ component Trace inherits Rectangle {
     }
 }
 
-// Oscillator A or B: its table stepper and wavetable screen, a level knob
-// beside the screen for the sub or the noise, and four large knobs.
+// Oscillator A or B: its table stepper, Factory/Imported table source switch,
+// wavetable LOAD key, wavetable screen, a level knob beside the screen for the
+// sub or the noise, and four large knobs.
 component Oscillator inherits Section {
+    // 0 for Osc A, 1 for Osc B: which slot the LOAD key imports a table into.
+    in property <int> slot: 0;
     // The factory tables' names, in the order the stepper steps through them.
     in property <[string]> table-names;
     in-out property <int> table: 0;
+    // 0 for the factory table, 1 for the table imported from a WAV file.
+    in-out property <int> table-source: 0;
+    // The table name shown on the screen, or empty to show the factory table's
+    // name.
+    in property <string> table-name: "";
+    // A status line under the screen (e.g. while importing a WAV file).
+    in property <string> table-note: "";
     // The table as a stack of frames, the first frame first, each frame's
     // outline over a skirt, and the wave at the position as a trace. The
     // paths are in a 504 x 98 viewbox. With no trace, the screen lights the
@@ -90,9 +102,10 @@ component Oscillator inherits Section {
     // The knob beside the screen.
     in property <string> side-label;
     in-out property <float> side-level: 0;
-    // The parameters Table, the mode keys, Position, the warp mode name,
-    // Warp, Unison, Level and the side knob drive.
+    // The parameters Table, Table Source, the mode keys, Position, the warp
+    // mode name, Warp, Unison, Level and the side knob drive.
     in property <Control> table-param: Control.unwired;
+    in property <Control> table-source-param: Control.unwired;
     in property <Control> mode-param: Control.unwired;
     in property <Control> position-param: Control.unwired;
     in property <Control> warp-mode-param: Control.unwired;
@@ -121,21 +134,29 @@ component Oscillator inherits Section {
     height: 196px;
     led: true;
 
-    Engraved {
-        x: picker.x - self.width - 6px;
-        y: 5px;
-        width: 40px;
-        height: 15px;
-        text: "TABLE";
-        ink: StratumTheme.ink-dim;
-        horizontal-alignment: right;
-    }
     picker := Stepper {
-        x: modes.x - self.width - 12px;
+        x: table-sources.x - self.width - 10px;
         y: 5px;
         count: root.table-names.length;
         current <=> root.table;
         param: root.table-param;
+    }
+
+    // Whether the slot plays its factory table or the table imported into it.
+    table-sources := Keys {
+        x: load.x - self.width - 6px;
+        y: 5px;
+        key: 58px;
+        names: ["FACTORY", "IMPORTED"];
+        current <=> root.table-source;
+        param: root.table-source-param;
+    }
+    load := PushKey {
+        x: modes.x - self.width - 10px;
+        y: 5px;
+        width: 40px;
+        text: "LOAD";
+        clicked => { TableImport.load(root.slot); }
     }
 
     // Whether the slot plays its table as a wavetable oscillator or as the
@@ -189,12 +210,24 @@ component Oscillator inherits Section {
             commands: root.trace != "" ? root.trace : root.lines[root.frame];
         }
 
-        LedText { x: 10px; y: 5px; height: 14px; text: root.table-names[root.table]; }
+        LedText {
+            x: 10px;
+            y: 5px;
+            height: 14px;
+            text: root.table-name != "" ? root.table-name : root.table-names[root.table];
+        }
         LedText {
             x: parent.width - self.width - 10px;
             y: 5px;
             height: 14px;
-            text: "FRAME " + (1 + round(root.position * (root.frames - 1))) + "/" + root.frames;
+            text: "FRAME " + (1 + round(root.position * max(root.frames - 1, 0))) + "/" + root.frames;
+        }
+        if root.table-note != "": LedText {
+            x: 10px;
+            y: 79px;
+            height: 14px;
+            text: root.table-note;
+            color: StratumTheme.led-dim;
         }
         LedText { x: parent.width - 80px; y: 79px; height: 14px; text: "3D"; }
         LedText { x: parent.width - 60px; y: 79px; height: 14px; text: "2D"; color: StratumTheme.led-dim; }
@@ -283,7 +316,9 @@ component Granular inherits Section {
     in-out property <float> density: 0.56;
     in-out property <float> grain-position: 0.46;
     in-out property <float> spray: 0.35;
+    in-out property <float> frame-spray: 0.3;
     in-out property <float> pitch: 0.64;
+    in-out property <float> scatter: 0.1;
     in-out property <float> window: 0;
     in-out property <bool> frozen: false;
     // What the screen draws, in a 246 x 170 viewbox: the source, and the
@@ -341,7 +376,7 @@ component Granular inherits Section {
     cloud := Screen {
         x: 12px;
         y: 30px;
-        width: 246px;
+        width: 238px;
         height: 170px;
         columns: 8;
         rows: 6;
@@ -382,8 +417,8 @@ component Granular inherits Section {
                 commands: grain.bell;
             }
             Rectangle {
-                x: grain.x * 1px - 1px;
-                y: grain.y * 1px - 1px;
+                x: cloud.width * (grain.x / 246) - 1px;
+                y: cloud.height * (grain.y / 170) - 1px;
                 width: 2px;
                 height: 2px;
                 border-radius: 1px;
@@ -416,38 +451,45 @@ component Granular inherits Section {
     }
 
     Knob {
-        x: 272px; y: 34px; width: 60px;
-        dial: 46px;
+        x: 258px; y: 36px; width: 52px;
+        dial: 40px;
         label: "SIZE";
         value <=> root.size;
         param: root.slot == 0 ? Control.grain-a-size : Control.grain-b-size;
         value-text: round(5 * pow(100, self.value)) + " ms";
     }
     Knob {
-        x: 334px; y: 34px; width: 60px;
-        dial: 46px;
+        x: 310px; y: 36px; width: 52px;
+        dial: 40px;
         label: "DENSITY";
         value <=> root.density;
         param: root.slot == 0 ? Control.grain-a-density : Control.grain-b-density;
         value-text: round(pow(200, self.value)) + "/s";
     }
     Knob {
-        x: 396px; y: 34px; width: 60px;
-        dial: 46px;
+        x: 362px; y: 36px; width: 52px;
+        dial: 40px;
         label: "POS";
         value <=> root.grain-position;
         param: root.slot == 0 ? Control.grain-a-position : Control.grain-b-position;
     }
     Knob {
-        x: 458px; y: 34px; width: 60px;
-        dial: 46px;
+        x: 414px; y: 36px; width: 52px;
+        dial: 40px;
         label: "SPRAY";
         value <=> root.spray;
         param: root.slot == 0 ? Control.grain-a-spray : Control.grain-b-spray;
     }
     Knob {
-        x: 272px; y: 122px; width: 60px;
-        dial: 46px;
+        x: 466px; y: 36px; width: 52px;
+        dial: 40px;
+        label: "F.SPRAY";
+        value <=> root.frame-spray;
+        param: root.slot == 0 ? Control.grain-a-frame-spray : Control.grain-b-frame-spray;
+    }
+    Knob {
+        x: 258px; y: 124px; width: 52px;
+        dial: 40px;
         label: "PITCH";
         bipolar: true;
         value <=> root.pitch;
@@ -455,8 +497,17 @@ component Granular inherits Section {
         value-text: (self.value > 0.51 ? "+" : "") + round(self.value * 48 - 24) + " st";
     }
     Knob {
-        x: 334px; y: 122px; width: 60px;
-        dial: 46px;
+        x: 310px; y: 124px; width: 52px;
+        dial: 40px;
+        label: "SCATTER";
+        value <=> root.scatter;
+        param: root.slot == 0 ? Control.grain-a-scatter : Control.grain-b-scatter;
+        // 0 to 1200 cents, skewed with factor 0.5.
+        value-text: round(1200 * self.value * self.value) + "ct";
+    }
+    Knob {
+        x: 362px; y: 124px; width: 52px;
+        dial: 40px;
         label: "WINDOW";
         property <[string]> shapes: ["HANN", "GAUSS", "TUKEY", "PERC"];
         value <=> root.window;
@@ -464,9 +515,9 @@ component Granular inherits Section {
         value-text: self.shapes[round(self.value * 3)];
     }
     BigKey {
-        x: 408px;
+        x: 420px;
         y: 130px;
-        width: 102px;
+        width: 92px;
         height: 54px;
         text: "FREEZE";
         on <=> root.frozen;
@@ -1228,9 +1279,11 @@ export component AppWindow inherits Window {
     // signed-off mockup; tools/render-faceplate.sh also renders a new
     // instance's values.
     in-out property <int> osc-a-table: 1;
+    in-out property <int> osc-a-table-source: 0;
     in-out property <float> osc-a-position: 0.35;
     in-out property <float> osc-a-level: 0.8;
     in-out property <int> osc-b-table: 12;
+    in-out property <int> osc-b-table-source: 0;
     in-out property <float> osc-b-position: 0.46;
     in-out property <float> osc-b-level: 0.55;
     in-out property <float> sub-level: 0.35;
@@ -1298,7 +1351,9 @@ export component AppWindow inherits Window {
     in-out property <float> grain-density: 0.56;
     in-out property <float> grain-position: 0.46;
     in-out property <float> grain-spray: 0.35;
+    in-out property <float> grain-frame-spray: 0.3;
     in-out property <float> grain-pitch: 0.64;
+    in-out property <float> grain-scatter: 0.1;
     in-out property <float> grain-window: 0;
     in-out property <bool> frozen: false;
 
@@ -1311,10 +1366,14 @@ export component AppWindow inherits Window {
     in property <[string]> osc-a-skirts: Placeholder.sweep-skirts;
     in property <string> osc-a-trace: "";
     in property <int> osc-a-frames: 49;
+    in property <string> osc-a-table-name: "";
+    in property <string> osc-a-table-note: "";
     in property <[string]> osc-b-lines: Placeholder.vowel-lines;
     in property <[string]> osc-b-skirts: Placeholder.vowel-skirts;
     in property <string> osc-b-trace: "";
     in property <int> osc-b-frames: 49;
+    in property <string> osc-b-table-name: "";
+    in property <string> osc-b-table-note: "";
     in property <float> meter-left: 0.66;
     in property <float> meter-right: 0.58;
     in property <float> meter-hold: 0;
@@ -1441,9 +1500,13 @@ export component AppWindow inherits Window {
         // ── Sections ─────────────────────────────────────────
         Oscillator {
             x: 16px; y: 64px;
+            slot: 0;
             title: "OSC A";
             table-names: root.table-names;
             table <=> root.osc-a-table;
+            table-source <=> root.osc-a-table-source;
+            table-name: root.osc-a-table-name;
+            table-note: root.osc-a-table-note;
             lines: root.osc-a-lines;
             skirts: root.osc-a-skirts;
             trace: root.osc-a-trace;
@@ -1457,6 +1520,7 @@ export component AppWindow inherits Window {
             side-label: "SUB";
             side-level <=> root.sub-level;
             table-param: Control.osc-a-table;
+            table-source-param: Control.osc-a-table-source;
             mode <=> root.osc-a-mode;
             mode-param: Control.osc-a-mode;
             position-param: Control.osc-a-position;
@@ -1468,9 +1532,13 @@ export component AppWindow inherits Window {
         }
         Oscillator {
             x: 556px; y: 64px;
+            slot: 1;
             title: "OSC B";
             table-names: root.table-names;
             table <=> root.osc-b-table;
+            table-source <=> root.osc-b-table-source;
+            table-name: root.osc-b-table-name;
+            table-note: root.osc-b-table-note;
             lines: root.osc-b-lines;
             skirts: root.osc-b-skirts;
             trace: root.osc-b-trace;
@@ -1484,6 +1552,7 @@ export component AppWindow inherits Window {
             side-label: "NOISE";
             side-level <=> root.noise-level;
             table-param: Control.osc-b-table;
+            table-source-param: Control.osc-b-table-source;
             mode <=> root.osc-b-mode;
             mode-param: Control.osc-b-mode;
             position-param: Control.osc-b-position;
@@ -1503,7 +1572,9 @@ export component AppWindow inherits Window {
             density <=> root.grain-density;
             grain-position <=> root.grain-position;
             spray <=> root.grain-spray;
+            frame-spray <=> root.grain-frame-spray;
             pitch <=> root.grain-pitch;
+            scatter <=> root.grain-scatter;
             window <=> root.grain-window;
             frozen <=> root.frozen;
             wave: root.grain-wave;
