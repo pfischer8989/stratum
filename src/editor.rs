@@ -4,12 +4,17 @@
 //!
 //! A knob drag reaches the host as a normal parameter gesture: begin when the
 //! knob is grabbed, a value for each move, end when it is let go. A click on a
-//! key (a filter type or routing, an oscillator's mode, a grain source, a
-//! voice mode), a table stepper key, an oscillator's warp mode name (which
-//! steps it on to the next mode), the LFO screen (which steps its shape), a
-//! power LED or FREEZE is one whole gesture. Host automation, presets and
-//! state loads move the controls: each frame the editor copies every wired
-//! parameter's value from the host to its control.
+//! key (a filter type or routing, an oscillator's mode or table source, a
+//! grain source, a voice mode), a table stepper key, an oscillator's warp mode
+//! name (which steps it on to the next mode), the LFO screen (which steps its
+//! shape), a power LED or FREEZE is one whole gesture. Host automation,
+//! presets and state loads move the controls: each frame the editor copies
+//! every wired parameter's value from the host to its control.
+//!
+//! Each oscillator's LOAD key asks the system for a WAV file
+//! (`src/file_chooser.rs`) and imports it as the slot's wavetable on a thread
+//! of its own (`StratumParams::load_table`); once it has imported, the slot's
+//! Table Source switches to Imported.
 //!
 //! The ENV and LFO sections each show one of three at a time, the envelope or
 //! the LFO their keys pick: the knobs drive and show that one's parameters.
@@ -27,12 +32,12 @@
 //! it.
 //!
 //! Each frame the editor also draws what the screens and the meter show
-//! ([`Screens`]): the oscillator screens from the factory tables
-//! (`src/displays.rs`), only when the table or position changed; the grain
-//! screen from the source the GRAIN section's slot reads and the grains the
-//! audio thread hands over (`src/grain_view.rs`); and the MASTER meter from
-//! the output peak the audio thread hands over (`src/meter.rs`). The filter
-//! screens draw their own responses, and the LFO screen its shape, in
+//! ([`Screens`]): the oscillator screens from each slot's factory or imported
+//! table (`src/displays.rs`), only when the table or position changed; the
+//! grain screen from the source the GRAIN section's slot reads and the grains
+//! the audio thread hands over (`src/grain_view.rs`); and the MASTER meter
+//! from the output peak the audio thread hands over (`src/meter.rs`). The
+//! filter screens draw their own responses, and the LFO screen its shape, in
 //! `ui/main.slint`.
 
 use std::path::Path;
@@ -53,6 +58,7 @@ use crate::meter::Ballistics;
 use crate::mod_matrix::{ModSource, MOD_SLOTS, TARGETS};
 use crate::modulation::LfoShape;
 use crate::sample::{LoadError, Sample};
+use crate::table_import::{ImportError, Imported};
 use crate::warp::WarpMode;
 use crate::{StratumParams as Params, StratumParamsParamId as P};
 
@@ -71,9 +77,11 @@ fn param(control: Control) -> Option<P> {
     Some(match control {
         Control::Unwired => return None,
         Control::OscATable => P::OscATable,
+        Control::OscATableSource => P::OscATableSource,
         Control::OscAPosition => P::OscAPosition,
         Control::OscALevel => P::OscALevel,
         Control::OscBTable => P::OscBTable,
+        Control::OscBTableSource => P::OscBTableSource,
         Control::OscBPosition => P::OscBPosition,
         Control::OscBLevel => P::OscBLevel,
         Control::OscAWarpMode => P::OscAWarpMode,
@@ -105,8 +113,12 @@ fn param(control: Control) -> Option<P> {
         Control::GrainBPosition => P::GranBPosition,
         Control::GrainASpray => P::GranASpray,
         Control::GrainBSpray => P::GranBSpray,
+        Control::GrainAFrameSpray => P::GranAFrameSpray,
+        Control::GrainBFrameSpray => P::GranBFrameSpray,
         Control::GrainAPitch => P::GranAPitch,
         Control::GrainBPitch => P::GranBPitch,
+        Control::GrainAScatter => P::GranAScatter,
+        Control::GrainBScatter => P::GranBScatter,
         Control::GrainAWindow => P::GranAWindow,
         Control::GrainBWindow => P::GranBWindow,
         Control::GrainAFreeze => P::GranAFreeze,
@@ -338,22 +350,26 @@ fn sync_mod_slots(ctx: &PluginContext, shown: &ModelRc<ModRow>) {
     }
 }
 
-/// One oscillator slot's parameters, as the GRAIN section shows them.
+/// One oscillator slot's parameters, as the oscillator and GRAIN sections show
+/// them.
 #[derive(Clone, Copy)]
 struct Slot {
     name: &'static str,
     table: P,
+    table_source: P,
     mode: P,
     source: P,
     size: P,
     density: P,
     position: P,
     spray: P,
-    /// No knob drives it yet; the screen shows how far it scatters grains.
     frame_spray: P,
     pitch: P,
+    scatter: P,
     window: P,
     freeze: P,
+    /// The key that picks the slot's table source.
+    table_source_key: Control,
     /// The key that picks the slot's grain source.
     source_key: Control,
 }
@@ -363,6 +379,7 @@ const SLOTS: [Slot; 2] = [
     Slot {
         name: "OSC A",
         table: P::OscATable,
+        table_source: P::OscATableSource,
         mode: P::GranAMode,
         source: P::GranASource,
         size: P::GranASize,
@@ -371,13 +388,16 @@ const SLOTS: [Slot; 2] = [
         spray: P::GranASpray,
         frame_spray: P::GranAFrameSpray,
         pitch: P::GranAPitch,
+        scatter: P::GranAScatter,
         window: P::GranAWindow,
         freeze: P::GranAFreeze,
+        table_source_key: Control::OscATableSource,
         source_key: Control::GrainASource,
     },
     Slot {
         name: "OSC B",
         table: P::OscBTable,
+        table_source: P::OscBTableSource,
         mode: P::GranBMode,
         source: P::GranBSource,
         size: P::GranBSize,
@@ -386,8 +406,10 @@ const SLOTS: [Slot; 2] = [
         spray: P::GranBSpray,
         frame_spray: P::GranBFrameSpray,
         pitch: P::GranBPitch,
+        scatter: P::GranBScatter,
         window: P::GranBWindow,
         freeze: P::GranBFreeze,
+        table_source_key: Control::OscBTableSource,
         source_key: Control::GrainBSource,
     },
 ];
@@ -476,12 +498,13 @@ impl Host {
     }
 }
 
-// ── Loading a sample ─────────────────────────────────────────────
+// ── Loading a sample or importing a wavetable ────────────────────
 
-/// How long the grain screen says why a sample did not load.
+/// How long a screen says why a sample or wavetable did not load.
 const FAILED_SHOWN: Duration = Duration::from_secs(8);
 
-/// Where a sample load the LOAD key started has got to, for one slot.
+/// Where a sample load or wavetable import a LOAD key started has got to, for
+/// one slot.
 #[derive(Clone, Debug, Default, PartialEq)]
 enum Load {
     #[default]
@@ -490,17 +513,19 @@ enum Load {
     Choosing,
     /// The file with this name is being read and decoded.
     Loading(String),
-    /// It loaded: the editor sets the slot's grains to read it, once.
+    /// It loaded: the editor switches the slot to read it, once.
     Loaded,
     /// It did not load, for this reason, at this time.
     Failed(String, Instant),
 }
 
-/// Each slot's load, shared by the editor and the thread a load runs on. It
-/// outlives the window, so a load carries on when the editor closes.
+/// Each slot's sample load and wavetable import, shared by the editor and the
+/// thread a load runs on. It outlives the window, so a load carries on when
+/// the editor closes.
 #[derive(Debug, Default)]
 struct Loads {
-    slots: [Load; 2],
+    samples: [Load; 2],
+    tables: [Load; 2],
     /// Whether a chooser is open or a load running: one at a time.
     busy: bool,
 }
@@ -511,9 +536,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Closes the editor's file chooser, if one is open, when the editor goes,
 /// so the LOAD thread waiting on it ends without loading. A thread already
-/// decoding a sample still runs to its end: that, like any detached plugin
-/// thread, is unsafe only if the host unloads the plugin's binary while it
-/// runs.
+/// decoding a sample or building a wavetable still runs to its end: that,
+/// like any detached plugin thread, is unsafe only if the host unloads the
+/// plugin's binary while it runs.
 struct CloseChooser(Arc<Open>);
 
 impl CloseChooser {
@@ -528,8 +553,8 @@ impl Drop for CloseChooser {
     }
 }
 
-/// The LOAD key, for slot `slot`: asks the user for a WAV file with
-/// `chooser` and loads it into the slot, on a thread of its own, unless a
+/// The GRAIN section's LOAD key, for slot `slot`: asks the user for a WAV file
+/// with `chooser` and loads it into the slot, on a thread of its own, unless a
 /// load is under way.
 fn start_load(params: &Arc<Params>, loads: &Arc<Mutex<Loads>>, chooser: &Arc<Open>, slot: usize) {
     {
@@ -538,20 +563,48 @@ fn start_load(params: &Arc<Params>, loads: &Arc<Mutex<Loads>>, chooser: &Arc<Ope
             return;
         }
         shared.busy = true;
-        shared.slots[slot] = Load::Choosing;
+        shared.samples[slot] = Load::Choosing;
     }
     let (params, worker, chooser) = (Arc::clone(params), Arc::clone(loads), Arc::clone(chooser));
     let spawned = std::thread::Builder::new().name("stratum-sample-choose".into()).spawn(move || {
         let title = format!("Load a WAV sample into {}", if slot == 0 { "Osc A" } else { "Osc B" });
         let chosen = file_chooser::choose_wav(&title, &chooser);
-        let load = load_chosen(&params, slot, chosen, |name| lock(&worker).slots[slot] = Load::Loading(name));
+        let load = load_chosen(&params, slot, chosen, |name| lock(&worker).samples[slot] = Load::Loading(name));
         let mut shared = lock(&worker);
-        shared.slots[slot] = load;
+        shared.samples[slot] = load;
         shared.busy = false;
     });
     if spawned.is_err() {
         let mut shared = lock(loads);
-        shared.slots[slot] = Load::Failed("NO FILE CHOOSER".into(), Instant::now());
+        shared.samples[slot] = Load::Failed("NO FILE CHOOSER".into(), Instant::now());
+        shared.busy = false;
+    }
+}
+
+/// Each oscillator's LOAD key, for slot `slot`: asks the user for a WAV file
+/// with `chooser` and imports it as the slot's wavetable, on a thread of its
+/// own, unless a chooser or load is under way.
+fn start_table_import(params: &Arc<Params>, loads: &Arc<Mutex<Loads>>, chooser: &Arc<Open>, slot: usize) {
+    {
+        let mut shared = lock(loads);
+        if shared.busy {
+            return;
+        }
+        shared.busy = true;
+        shared.tables[slot] = Load::Choosing;
+    }
+    let (params, worker, chooser) = (Arc::clone(params), Arc::clone(loads), Arc::clone(chooser));
+    let spawned = std::thread::Builder::new().name("stratum-table-choose".into()).spawn(move || {
+        let title = format!("Import a WAV wavetable into {}", if slot == 0 { "Osc A" } else { "Osc B" });
+        let chosen = file_chooser::choose_wav(&title, &chooser);
+        let load = import_chosen(&params, slot, chosen, |name| lock(&worker).tables[slot] = Load::Loading(name));
+        let mut shared = lock(&worker);
+        shared.tables[slot] = load;
+        shared.busy = false;
+    });
+    if spawned.is_err() {
+        let mut shared = lock(loads);
+        shared.tables[slot] = Load::Failed("NO FILE CHOOSER".into(), Instant::now());
         shared.busy = false;
     }
 }
@@ -576,20 +629,60 @@ fn load_chosen(params: &Arc<Params>, slot: usize, chosen: Chosen, loading: impl 
     }
 }
 
+/// Imports what the user chose as slot `slot`'s wavetable, telling `loading`
+/// the file's name first, and waits for it: what the oscillator screen says
+/// next.
+fn import_chosen(params: &Arc<Params>, slot: usize, chosen: Chosen, loading: impl FnOnce(String)) -> Load {
+    let failed = |why: String| Load::Failed(why, Instant::now());
+    match chosen {
+        Chosen::File(path) => {
+            loading(sample_name(&path));
+            match Params::load_table(params, slot, path).map(std::thread::JoinHandle::join) {
+                Ok(Ok(Ok(_))) => Load::Loaded,
+                Ok(Ok(Err(ImportError::Io(_)))) => failed("COULD NOT READ THE FILE".into()),
+                Ok(Ok(Err(ImportError::Wav(why)))) => failed(why.to_string().to_uppercase()),
+                Ok(Ok(Err(ImportError::TooShort { .. }))) => failed("TOO SHORT (UNDER 2048 SAMPLES)".into()),
+                Ok(Err(_)) | Err(_) => failed("THE IMPORTER STOPPED".into()),
+            }
+        }
+        Chosen::Nothing => Load::Idle,
+        Chosen::NoChooser => failed("NO FILE CHOOSER (ZENITY OR KDIALOG)".into()),
+        Chosen::Failed(why) => failed(why.to_uppercase()),
+    }
+}
+
 /// Once a sample has loaded into a slot, sets the slot's grains to read it,
 /// as one whole gesture, if they read its table.
 fn read_loaded_samples(host: &Host, loads: &Mutex<Loads>) {
     for (i, slot) in SLOTS.iter().enumerate() {
         let loaded = {
             let mut shared = lock(loads);
-            let loaded = shared.slots[i] == Load::Loaded;
+            let loaded = shared.samples[i] == Load::Loaded;
             if loaded {
-                shared.slots[i] = Load::Idle;
+                shared.samples[i] = Load::Idle;
             }
             loaded
         };
         if loaded && host.plain(slot.source) < 0.5 {
             host.choose(slot.source_key, 1);
+        }
+    }
+}
+
+/// Once a wavetable has imported into a slot, sets the slot's Table Source to
+/// Imported, as one whole gesture, if it is on Factory.
+fn read_loaded_tables(host: &Host, loads: &Mutex<Loads>) {
+    for (i, slot) in SLOTS.iter().enumerate() {
+        let loaded = {
+            let mut shared = lock(loads);
+            let loaded = shared.tables[i] == Load::Loaded;
+            if loaded {
+                shared.tables[i] = Load::Idle;
+            }
+            loaded
+        };
+        if loaded && host.plain(slot.table_source) < 0.5 {
+            host.choose(slot.table_source_key, 1);
         }
     }
 }
@@ -629,15 +722,29 @@ struct Screens {
     last_frame: Option<Instant>,
 }
 
+/// Which wavetable an oscillator screen shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShownTable {
+    /// A factory table, by its index.
+    Factory(usize),
+    /// An imported table, by its ID.
+    Imported(u32),
+}
+
 /// The table and position an oscillator screen shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Drawn {
-    table: usize,
+    table: ShownTable,
     position: f32,
 }
 
 /// How far a position moves before its screen is drawn again.
 const POSITION_STEP: f32 = 1.0e-4;
+
+/// The most characters an oscillator screen gives its table name (beside the
+/// frame counter) and its bottom status line (beside "3D 2D SPEC").
+const TABLE_NAME_CHARS: usize = 44;
+const TABLE_NOTE_CHARS: usize = 50;
 
 /// What an oscillator screen is redrawn with.
 #[derive(Debug, Default, PartialEq)]
@@ -648,20 +755,63 @@ struct Redraw {
     trace: Option<String>,
 }
 
+/// An imported table's name as the faceplate shows it, in capitals.
+fn imported_display_name(imported: &Imported) -> String {
+    let name = imported.name().trim();
+    if name.is_empty() { "IMPORTED TABLE".to_owned() } else { name.to_uppercase() }
+}
+
+/// The table name an oscillator screen shows: the imported table's name when
+/// `table_source` is Imported (`> 0`) and one is loaded, or the factory
+/// table's name otherwise.
+fn osc_table_name(table: i32, table_source: i32, imported: Option<&Imported>) -> String {
+    if let Some(imported) = imported.filter(|imp| table_source > 0 && imp.table().is_some()) {
+        return fit(&imported_display_name(imported), TABLE_NAME_CHARS);
+    }
+    let names = TableChoice::variant_names();
+    let index = usize::try_from(table).unwrap_or(0).min(names.len() - 1);
+    names[index].to_uppercase()
+}
+
+/// The bottom-left status line on an oscillator screen while importing a WAV
+/// wavetable: choosing a file, importing it, or saying why it did not import.
+fn table_note(load: &Load, now: Instant) -> String {
+    let note = match load {
+        Load::Choosing => "CHOOSING A WAV FILE…".to_owned(),
+        Load::Loading(name) => format!("IMPORTING {name}…"),
+        Load::Failed(why, at) if now.saturating_duration_since(*at) < FAILED_SHOWN => {
+            format!("NOT IMPORTED: {why}")
+        }
+        _ => String::new(),
+    };
+    let line: String = note.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    fit(&line, TABLE_NOTE_CHARS)
+}
+
 /// What an oscillator screen should be redrawn with, now that it is to show
-/// `table` (a choice index, kept to the factory tables) at `position`: the
-/// stack when the table changed, and the trace when the table or the
-/// position changed. `drawn` is what it shows, and is updated.
-fn redraw(drawn: &mut Option<Drawn>, table: i32, position: f32) -> Redraw {
+/// either `imported` (when `table_source > 0` and an imported table is loaded)
+/// or factory `table` (a choice index, kept to the factory tables), at
+/// `position`: the stack when the table changed, and the trace when the table
+/// or the position changed. `drawn` is what it shows, and is updated.
+fn redraw(
+    drawn: &mut Option<Drawn>,
+    table: i32,
+    table_source: i32,
+    imported: Option<&Imported>,
+    position: f32,
+) -> Redraw {
     let tables = factory_tables();
-    let table = usize::try_from(table).unwrap_or(0).min(tables.len() - 1);
-    let wavetable = &tables[table];
-    let new_table = drawn.is_none_or(|d| d.table != table);
+    let factory = usize::try_from(table).unwrap_or(0).min(tables.len() - 1);
+    let (shown, wavetable) = match imported.filter(|_| table_source > 0).and_then(|imp| Some((imp.id(), imp.table()?))) {
+        Some((id, wavetable)) => (ShownTable::Imported(id), wavetable),
+        None => (ShownTable::Factory(factory), &tables[factory]),
+    };
+    let new_table = drawn.is_none_or(|d| d.table != shown);
     let moved = drawn.is_some_and(|d| (d.position - position).abs() > POSITION_STEP);
     if !new_table && !moved {
         return Redraw::default();
     }
-    *drawn = Some(Drawn { table, position });
+    *drawn = Some(Drawn { table: shown, position });
     let frames = i32::try_from(wavetable.frames()).unwrap_or(i32::MAX);
     Redraw {
         stack: new_table.then(|| (displays::stack(wavetable), frames)),
@@ -701,15 +851,17 @@ struct GrainScreen {
 enum Source {
     /// A factory table, by its index.
     Table(usize),
+    /// An imported table, by its ID.
+    ImportedTable(u32),
     /// A loaded sample, by its ID.
     Sample(u32),
 }
 
 /// The most characters the grain screen's top line gives the source's name,
-/// beside the grain count, and its bottom line: its 246 px at 6 px a
+/// beside the grain count, and its bottom line: its 238 px at 6 px a
 /// character, less the margins.
-const NAME_CHARS: usize = 26;
-const NOTE_CHARS: usize = 37;
+const NAME_CHARS: usize = 25;
+const NOTE_CHARS: usize = 36;
 
 /// What the GRAIN section's slot is set to, for the grain screen.
 struct Showing {
@@ -773,8 +925,10 @@ struct GrainShown {
     granular: bool,
     /// The source its picture is drawn from.
     source: Source,
-    /// The sample its grains read, if they read one; else they read `table`.
+    /// The sample its grains read, if they read one.
     sample: Option<Arc<Sample>>,
+    /// The imported table its grains read, if they read one; else `table`.
+    imported_table: Option<Arc<Imported>>,
     table: usize,
     /// The source's name, fitted to the screen.
     name: String,
@@ -788,9 +942,12 @@ struct GrainShown {
 impl GrainShown {
     /// The source's picture.
     fn wave(&self) -> String {
-        match &self.sample {
-            Some(sample) => displays::grain_sample(sample.samples()),
-            None => displays::grain_table(&factory_tables()[self.table]),
+        if let Some(sample) = &self.sample {
+            displays::grain_sample(sample.samples())
+        } else if let Some(table) = self.imported_table.as_ref().and_then(|imported| imported.table()) {
+            displays::grain_table(table)
+        } else {
+            displays::grain_table(&factory_tables()[self.table])
         }
     }
 }
@@ -817,9 +974,23 @@ fn grain_shown(
         sample: sample.as_ref().map(|sample| sample_name(sample.path())),
     };
     let reading = sample.filter(|_| showing.wants_sample);
-    let name = match (&reading, &showing.sample) {
-        (Some(_), Some(name)) => fit(name, NAME_CHARS),
+    let wants_imported = plain(keys.table_source) >= 0.5;
+    let imported_table = if reading.is_none() && wants_imported {
+        params.tables.current(slot).filter(|imported| imported.table().is_some())
+    } else {
+        None
+    };
+    let name = match (&reading, &showing.sample, &imported_table) {
+        (Some(_), Some(name), _) => fit(name, NAME_CHARS),
+        (None, _, Some(imported)) => fit(&imported_display_name(imported), NAME_CHARS),
         _ => TableChoice::variant_names()[table].to_uppercase(),
+    };
+    let source = if let Some(sample) = &reading {
+        Source::Sample(sample.id())
+    } else if let Some(imported) = &imported_table {
+        Source::ImportedTable(imported.id())
+    } else {
+        Source::Table(table)
     };
     let picture = if live { *picture } else { GrainPicture::EMPTY };
     #[allow(clippy::cast_possible_truncation)]
@@ -828,9 +999,10 @@ fn grain_shown(
     let size = params.get_normalized(keys.size.id()).unwrap_or(0.0) as f32;
     GrainShown {
         granular: showing.granular,
-        source: reading.as_ref().map_or(Source::Table(table), |sample| Source::Sample(sample.id())),
+        source,
         note: grain_note(slot, &showing, load, now),
         sample: reading,
+        imported_table,
         table,
         name,
         spread,
@@ -885,8 +1057,18 @@ fn draw_grains(ui: &AppWindow, params: &Params, screen: &mut GrainScreen, slot: 
 }
 
 /// Draw both oscillator screens and the MASTER meter for this frame.
-fn draw(ui: &AppWindow, params: &Params, screens: &mut Screens) {
-    let Redraw { stack, trace } = redraw(&mut screens.osc_a, ui.get_osc_a_table(), ui.get_osc_a_position());
+fn draw(ui: &AppWindow, params: &Params, screens: &mut Screens, table_loads: &[Load; 2]) {
+    let now = Instant::now();
+    let imported_a = params.tables.current(0);
+    let table_a = ui.get_osc_a_table();
+    let source_a = ui.get_osc_a_table_source();
+    let Redraw { stack, trace } = redraw(
+        &mut screens.osc_a,
+        table_a,
+        source_a,
+        imported_a.as_deref(),
+        ui.get_osc_a_position(),
+    );
     if let Some((stack, frames)) = stack {
         ui.set_osc_a_lines(strings(stack.lines));
         ui.set_osc_a_skirts(strings(stack.skirts));
@@ -895,7 +1077,25 @@ fn draw(ui: &AppWindow, params: &Params, screens: &mut Screens) {
     if let Some(trace) = trace {
         ui.set_osc_a_trace(trace.into());
     }
-    let Redraw { stack, trace } = redraw(&mut screens.osc_b, ui.get_osc_b_table(), ui.get_osc_b_position());
+    let name_a = osc_table_name(table_a, source_a, imported_a.as_deref());
+    if ui.get_osc_a_table_name().as_str() != name_a {
+        ui.set_osc_a_table_name(name_a.into());
+    }
+    let note_a = table_note(&table_loads[0], now);
+    if ui.get_osc_a_table_note().as_str() != note_a {
+        ui.set_osc_a_table_note(note_a.into());
+    }
+
+    let imported_b = params.tables.current(1);
+    let table_b = ui.get_osc_b_table();
+    let source_b = ui.get_osc_b_table_source();
+    let Redraw { stack, trace } = redraw(
+        &mut screens.osc_b,
+        table_b,
+        source_b,
+        imported_b.as_deref(),
+        ui.get_osc_b_position(),
+    );
     if let Some((stack, frames)) = stack {
         ui.set_osc_b_lines(strings(stack.lines));
         ui.set_osc_b_skirts(strings(stack.skirts));
@@ -904,9 +1104,16 @@ fn draw(ui: &AppWindow, params: &Params, screens: &mut Screens) {
     if let Some(trace) = trace {
         ui.set_osc_b_trace(trace.into());
     }
+    let name_b = osc_table_name(table_b, source_b, imported_b.as_deref());
+    if ui.get_osc_b_table_name().as_str() != name_b {
+        ui.set_osc_b_table_name(name_b.into());
+    }
+    let note_b = table_note(&table_loads[1], now);
+    if ui.get_osc_b_table_note().as_str() != note_b {
+        ui.set_osc_b_table_note(note_b.into());
+    }
 
     // The output is the same on both channels, so both show the one peak.
-    let now = Instant::now();
     let seconds = screens.last_frame.map(|last| now.duration_since(last).as_secs_f32());
     screens.last_frame = Some(now);
     let peak = params.meter.take();
@@ -1017,6 +1224,10 @@ pub fn create_editor(params: Arc<Params>) -> Option<Box<dyn Editor>> {
                     let (params, loads, chooser) = (Arc::clone(&loader_params), Arc::clone(&loads), closer.chooser());
                     move |slot| start_load(&params, &loads, &chooser, grain_slot(slot))
                 });
+                ui.global::<TableImport>().on_load({
+                    let (params, loads, chooser) = (Arc::clone(&loader_params), Arc::clone(&loads), closer.chooser());
+                    move |slot| start_table_import(&params, &loads, &chooser, grain_slot(slot))
+                });
 
                 ui
             },
@@ -1024,6 +1235,7 @@ pub fn create_editor(params: Arc<Params>) -> Option<Box<dyn Editor>> {
                 frame_counter.fetch_add(1, Ordering::Relaxed);
 
                 sync_choice(ctx, P::OscATable, ui.get_osc_a_table(), |v| ui.set_osc_a_table(v));
+                sync_choice(ctx, P::OscATableSource, ui.get_osc_a_table_source(), |v| ui.set_osc_a_table_source(v));
                 sync_choice(ctx, P::GranAMode, ui.get_osc_a_mode(), |v| ui.set_osc_a_mode(v));
                 sync_knob(ctx, P::OscAPosition, ui.get_osc_a_position(), |v| ui.set_osc_a_position(v));
                 sync_choice(ctx, P::OscAWarpMode, ui.get_osc_a_warp_mode(), |v| ui.set_osc_a_warp_mode(v));
@@ -1031,6 +1243,7 @@ pub fn create_editor(params: Arc<Params>) -> Option<Box<dyn Editor>> {
                 sync_knob(ctx, P::OscAUnison, ui.get_osc_a_unison(), |v| ui.set_osc_a_unison(v));
                 sync_knob(ctx, P::OscALevel, ui.get_osc_a_level(), |v| ui.set_osc_a_level(v));
                 sync_choice(ctx, P::OscBTable, ui.get_osc_b_table(), |v| ui.set_osc_b_table(v));
+                sync_choice(ctx, P::OscBTableSource, ui.get_osc_b_table_source(), |v| ui.set_osc_b_table_source(v));
                 sync_choice(ctx, P::GranBMode, ui.get_osc_b_mode(), |v| ui.set_osc_b_mode(v));
                 sync_knob(ctx, P::OscBPosition, ui.get_osc_b_position(), |v| ui.set_osc_b_position(v));
                 sync_choice(ctx, P::OscBWarpMode, ui.get_osc_b_warp_mode(), |v| ui.set_osc_b_warp_mode(v));
@@ -1094,15 +1307,22 @@ pub fn create_editor(params: Arc<Params>) -> Option<Box<dyn Editor>> {
                 sync_knob(ctx, keys.density, ui.get_grain_density(), |v| ui.set_grain_density(v));
                 sync_knob(ctx, keys.position, ui.get_grain_position(), |v| ui.set_grain_position(v));
                 sync_knob(ctx, keys.spray, ui.get_grain_spray(), |v| ui.set_grain_spray(v));
+                sync_knob(ctx, keys.frame_spray, ui.get_grain_frame_spray(), |v| ui.set_grain_frame_spray(v));
                 sync_knob(ctx, keys.pitch, ui.get_grain_pitch(), |v| ui.set_grain_pitch(v));
+                sync_knob(ctx, keys.scatter, ui.get_grain_scatter(), |v| ui.set_grain_scatter(v));
                 sync_knob(ctx, keys.window, ui.get_grain_window(), |v| ui.set_grain_window(v));
                 sync_switch(ctx, keys.freeze, ui.get_frozen(), |v| ui.set_frozen(v));
 
-                read_loaded_samples(&Host { ctx: ctx.clone() }, &frame_loads);
-                let load = lock(&frame_loads).slots[slot].clone();
+                let host = Host { ctx: ctx.clone() };
+                read_loaded_samples(&host, &frame_loads);
+                read_loaded_tables(&host, &frame_loads);
+                let (sample_load, table_loads) = {
+                    let shared = lock(&frame_loads);
+                    (shared.samples[slot].clone(), shared.tables.clone())
+                };
                 let mut screens = screens.lock().unwrap_or_else(PoisonError::into_inner);
-                draw(ui, &params, &mut screens);
-                draw_grains(ui, &params, &mut screens.grain, slot, &load);
+                draw(ui, &params, &mut screens, &table_loads);
+                draw_grains(ui, &params, &mut screens.grain, slot, &sample_load);
                 let _ = Params::restore_samples_in_background(&params);
             },
         )
@@ -1310,25 +1530,30 @@ mod wiring_tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        destination_of, drop_source, fit, grain_base, grain_bells, grain_note, grain_slot, load_chosen, mod_param,
-        mod_row, param, picked, read_loaded_samples, redraw, sample_name, sync_choice, sync_knob, sync_switch,
-        warp_names, Control, Drawn, Host, Load, Loads, Params, Redraw, Showing, AMOUNT, DESTINATION,
-        DESTINATION_NAMES, DROPPED_AMOUNT, ENVELOPES, LFOS, P, SLOTS, SOURCE, SOURCE_NAMES,
+        destination_of, drop_source, fit, grain_base, grain_bells, grain_note, grain_shown, grain_slot, import_chosen,
+        load_chosen, mod_param, mod_row, osc_table_name, param, picked, read_loaded_samples, read_loaded_tables,
+        redraw, sample_name, sync_choice, sync_knob, sync_switch, table_note, warp_names, Control, Drawn, Host, Load,
+        Loads, Params, Redraw, Showing, ShownTable, Source, AMOUNT, DESTINATION, DESTINATION_NAMES, DROPPED_AMOUNT,
+        ENVELOPES, LFOS, NOTE_CHARS, P, SLOTS, SOURCE, SOURCE_NAMES, TABLE_NOTE_CHARS,
     };
     use crate::displays;
     use crate::factory_tables::factory_tables;
-    use crate::mod_matrix::{ModDestination, ModSource, MOD_SLOTS};
     use crate::file_chooser::Chosen;
-    use crate::grain_view::Shown;
+    use crate::grain_view::{GrainPicture, Shown};
+    use crate::mod_matrix::{ModDestination, ModSource, MOD_SLOTS};
+    use crate::table_import::make::harmonics_wav;
     use crate::wav::make::{mono, wav, Store};
+    use crate::wavetable::FRAME_LEN;
     use aura::prelude::*;
 
     /// Every control `ui/widgets.slint` names, but `unwired`.
-    const CONTROLS: [Control; 81] = [
+    const CONTROLS: [Control; 87] = [
         Control::OscATable,
+        Control::OscATableSource,
         Control::OscAPosition,
         Control::OscALevel,
         Control::OscBTable,
+        Control::OscBTableSource,
         Control::OscBPosition,
         Control::OscBLevel,
         Control::OscAWarpMode,
@@ -1360,8 +1585,12 @@ mod wiring_tests {
         Control::GrainBPosition,
         Control::GrainASpray,
         Control::GrainBSpray,
+        Control::GrainAFrameSpray,
+        Control::GrainBFrameSpray,
         Control::GrainAPitch,
         Control::GrainBPitch,
+        Control::GrainAScatter,
+        Control::GrainBScatter,
         Control::GrainAWindow,
         Control::GrainBWindow,
         Control::GrainAFreeze,
@@ -1475,16 +1704,11 @@ mod wiring_tests {
         assert_eq!(wired.len(), count, "two controls drive one parameter");
         assert!(param(Control::Unwired).is_none());
 
-        // Every parameter has a control on the faceplate, bar each slot's
-        // Frame Spray and Pitch Scatter: the GRAIN section has no room for
-        // their knobs without changing its layout, and where they go is
-        // Paul's call. Its screen shows how far frame spray scatters grains.
-        // Nor does each slot's Table Source, which chooses an imported table,
-        // and the import itself.
+        // Every parameter has a control on the faceplate.
         let mut unwired: Vec<u32> =
             Params::default().param_infos().iter().map(|info| info.id).filter(|id| !wired.contains(id)).collect();
         unwired.sort_unstable();
-        assert_eq!(unwired, [101, 151, 250, 255, 270, 275], "the parameters no control drives");
+        assert!(unwired.is_empty(), "the parameters no control drives: {unwired:?}");
     }
 
     /// The ENV and LFO sections' keys pick ENV 1 (the amp envelope), 2 or 3
@@ -1688,9 +1912,20 @@ mod wiring_tests {
 
         // The knobs a slot can move, and some it cannot.
         assert_eq!(destination_of(Control::OscAPosition), Some(1));
+        assert_eq!(destination_of(Control::GrainAFrameSpray), Some(11));
+        assert_eq!(destination_of(Control::GrainAScatter), Some(13));
+        assert_eq!(destination_of(Control::GrainBFrameSpray), Some(18));
+        assert_eq!(destination_of(Control::GrainBScatter), Some(20));
         assert_eq!(destination_of(Control::Filter2Cutoff), Some(24));
         assert_eq!(destination_of(Control::Lfo3Depth), Some(46));
-        for control in [Control::Level, Control::OscAUnison, Control::Macro1, Control::ReverbMix, Control::Unwired] {
+        for control in [
+            Control::Level,
+            Control::OscAUnison,
+            Control::OscATableSource,
+            Control::Macro1,
+            Control::ReverbMix,
+            Control::Unwired,
+        ] {
             assert_eq!(destination_of(control), None, "{control:?}");
         }
 
@@ -1752,7 +1987,9 @@ mod wiring_tests {
             (Control::GrainADensity, Control::GrainBDensity),
             (Control::GrainAPosition, Control::GrainBPosition),
             (Control::GrainASpray, Control::GrainBSpray),
+            (Control::GrainAFrameSpray, Control::GrainBFrameSpray),
             (Control::GrainAPitch, Control::GrainBPitch),
+            (Control::GrainAScatter, Control::GrainBScatter),
             (Control::GrainAWindow, Control::GrainBWindow),
             (Control::GrainAFreeze, Control::GrainBFreeze),
         ];
@@ -1764,15 +2001,43 @@ mod wiring_tests {
         }
         let [a, b] = SLOTS;
         assert_eq!(
-            [a.mode, a.source, a.size, a.density, a.position, a.spray, a.pitch, a.window, a.freeze].map(|p| p.id()),
-            [200, 201, 210, 220, 230, 240, 260, 280, 290]
+            [
+                a.mode,
+                a.source,
+                a.size,
+                a.density,
+                a.position,
+                a.spray,
+                a.frame_spray,
+                a.pitch,
+                a.scatter,
+                a.window,
+                a.freeze,
+            ]
+            .map(|p| p.id()),
+            [200, 201, 210, 220, 230, 240, 250, 260, 270, 280, 290]
         );
         assert_eq!(
-            [b.mode, b.source, b.size, b.density, b.position, b.spray, b.pitch, b.window, b.freeze].map(|p| p.id()),
-            [205, 206, 215, 225, 235, 245, 265, 285, 295]
+            [
+                b.mode,
+                b.source,
+                b.size,
+                b.density,
+                b.position,
+                b.spray,
+                b.frame_spray,
+                b.pitch,
+                b.scatter,
+                b.window,
+                b.freeze,
+            ]
+            .map(|p| p.id()),
+            [205, 206, 215, 225, 235, 245, 255, 265, 275, 285, 295]
         );
         assert_eq!([a.table, b.table].map(|p| p.id()), [100, 150]);
-        assert_eq!([a.frame_spray, b.frame_spray].map(|p| p.id()), [250, 255]);
+        assert_eq!([a.table_source, b.table_source].map(|p| p.id()), [101, 151]);
+        let table_keys = [a.table_source_key, b.table_source_key].map(|key| param(key).map(|p| p.id()));
+        assert_eq!(table_keys, [Some(101), Some(151)]);
         let keys = [a.source_key, b.source_key].map(|key| param(key).map(|p| p.id()));
         assert_eq!(keys, [Some(201), Some(206)]);
     }
@@ -1824,6 +2089,8 @@ mod wiring_tests {
                 P::GranBPosition,
                 P::GranASpray,
                 P::GranBSpray,
+                P::GranAFrameSpray,
+                P::GranBFrameSpray,
                 P::OscAWarpAmount,
                 P::OscBWarpAmount,
                 P::Filt2Resonance,
@@ -1892,6 +2159,12 @@ mod wiring_tests {
                 let st = range(p).denormalize(position);
                 assert!((st - (position * 48.0 - 24.0)).abs() < 1e-9, "{p:?} at {position}: {st} st");
             }
+            // SCATTER: 1200 * value * value cents (skewed 0 to 1200, factor 0.5).
+            for p in [P::GranAScatter, P::GranBScatter] {
+                let cents = range(p).denormalize(position);
+                let shown = 1200.0 * position * position;
+                assert!((cents - shown).abs() < 1e-6, "{p:?} at {position}: {cents} ct, shown {shown}");
+            }
             // WINDOW: shapes[round(value * 3)], in the parameter's order.
             for p in [P::GranAWindow, P::GranBWindow] {
                 assert_eq!(range(p).denormalize(position), (position * 3.0).round(), "{p:?} at {position}");
@@ -1910,6 +2183,7 @@ mod wiring_tests {
             ["Sine", "Triangle", "Saw Up", "Saw Down", "Square", "Sample and Hold"]
         );
         assert_eq!(crate::synth::VoiceMode::variant_names(), ["Poly", "Mono", "Legato"]);
+        assert_eq!(crate::synth::TableSource::variant_names(), ["Factory", "Imported"]);
         assert_eq!(crate::filter::FilterRouting::variant_names(), ["Series", "Parallel"]);
     }
 
@@ -2168,28 +2442,89 @@ mod wiring_tests {
     fn a_screen_is_redrawn_only_when_it_changes() {
         let tables = factory_tables();
         let mut drawn = None;
-        let first = redraw(&mut drawn, 0, 0.0);
+        let first = redraw(&mut drawn, 0, 0, None, 0.0);
         assert_eq!(first.stack, Some((displays::stack(&tables[0]), 49)));
         assert_eq!(first.trace, Some(displays::trace(&tables[0], 0.0)));
-        assert_eq!(drawn, Some(Drawn { table: 0, position: 0.0 }));
+        assert_eq!(drawn, Some(Drawn { table: ShownTable::Factory(0), position: 0.0 }));
 
-        assert_eq!(redraw(&mut drawn, 0, 0.0), Redraw::default());
-        assert_eq!(redraw(&mut drawn, 0, 0.000_05), Redraw::default());
+        assert_eq!(redraw(&mut drawn, 0, 0, None, 0.0), Redraw::default());
+        assert_eq!(redraw(&mut drawn, 0, 0, None, 0.000_05), Redraw::default());
 
-        let moved = redraw(&mut drawn, 0, 0.5);
+        let moved = redraw(&mut drawn, 0, 0, None, 0.5);
         assert_eq!(moved.stack, None);
         assert_eq!(moved.trace, Some(displays::trace(&tables[0], 0.5)));
 
-        let stepped = redraw(&mut drawn, 13, 0.5);
+        let stepped = redraw(&mut drawn, 13, 0, None, 0.5);
         assert_eq!(stepped.stack, Some((displays::stack(&tables[13]), 49)));
         assert_eq!(stepped.trace, Some(displays::trace(&tables[13], 0.5)));
 
         // A table index out of range is kept to the factory tables.
-        let past = redraw(&mut drawn, 99, 0.5);
-        assert_eq!(drawn, Some(Drawn { table: 15, position: 0.5 }));
+        let past = redraw(&mut drawn, 99, 0, None, 0.5);
+        assert_eq!(drawn, Some(Drawn { table: ShownTable::Factory(15), position: 0.5 }));
         assert_eq!(past.stack, Some((displays::stack(&tables[15]), 49)));
-        redraw(&mut drawn, -1, 0.5);
-        assert_eq!(drawn, Some(Drawn { table: 0, position: 0.5 }));
+        redraw(&mut drawn, -1, 0, None, 0.5);
+        assert_eq!(drawn, Some(Drawn { table: ShownTable::Factory(0), position: 0.5 }));
+    }
+
+    /// An oscillator screen shows the imported table when Table Source is
+    /// Imported and a table is loaded, and the factory table otherwise.
+    #[test]
+    fn an_oscillator_screen_shows_the_imported_table_when_selected() {
+        let tables = factory_tables();
+        let params = Params::default();
+        let mut drawn = None;
+        let now = Instant::now();
+
+        // Imported selected with no table loaded: falls back to the factory table.
+        let fallback = redraw(&mut drawn, 2, 1, None, 0.25);
+        assert_eq!(fallback.stack, Some((displays::stack(&tables[2]), 49)));
+        assert_eq!(drawn, Some(Drawn { table: ShownTable::Factory(2), position: 0.25 }));
+        assert_eq!(osc_table_name(2, 1, None), "HOLLOW HARMONICS");
+        assert_eq!(table_note(&Load::Idle, now), "");
+
+        // Import a 3-frame table into Osc A.
+        params
+            .load_table_bytes(0, &harmonics_wav(&[1, 3, 5], 0.5), std::path::Path::new("Custom wave.wav"))
+            .expect("the table imports");
+        let first = params.tables.current(0).expect("an imported table");
+        let first_wt = first.table().expect("a wavetable");
+
+        // Factory selected while an imported table is loaded: still shows factory.
+        assert_eq!(redraw(&mut drawn, 2, 0, Some(first.as_ref()), 0.25), Redraw::default());
+        assert_eq!(osc_table_name(2, 0, Some(first.as_ref())), "HOLLOW HARMONICS");
+
+        // Switch to Imported: draws the imported table's stack, trace and frame count.
+        let shown = redraw(&mut drawn, 2, 1, Some(first.as_ref()), 0.5);
+        assert_eq!(shown.stack, Some((displays::stack(first_wt), 3)));
+        assert_eq!(shown.trace, Some(displays::trace(first_wt, 0.5)));
+        assert_eq!(drawn, Some(Drawn { table: ShownTable::Imported(first.id()), position: 0.5 }));
+        assert_eq!(osc_table_name(2, 1, Some(first.as_ref())), "CUSTOM WAVE.WAV");
+
+        // Re-importing another table redraws because its ID changed.
+        params
+            .load_table_bytes(0, &harmonics_wav(&[2, 4], 0.7), std::path::Path::new("Second.wav"))
+            .expect("the second table imports");
+        let second = params.tables.current(0).expect("the second table");
+        let second_wt = second.table().expect("a wavetable");
+        let replaced = redraw(&mut drawn, 2, 1, Some(second.as_ref()), 0.5);
+        assert_eq!(replaced.stack, Some((displays::stack(second_wt), 2)));
+        assert_eq!(drawn, Some(Drawn { table: ShownTable::Imported(second.id()), position: 0.5 }));
+        assert_eq!(osc_table_name(2, 1, Some(second.as_ref())), "SECOND.WAV");
+
+        // Clearing the imported table falls back to the factory table.
+        params.tables.clear(0);
+        let cleared = redraw(&mut drawn, 2, 1, params.tables.current(0).as_deref(), 0.5);
+        assert_eq!(cleared.stack, Some((displays::stack(&tables[2]), 49)));
+        assert_eq!(drawn, Some(Drawn { table: ShownTable::Factory(2), position: 0.5 }));
+
+        // Import status notes: choosing, loading, failed (then cleared after 8s).
+        assert_eq!(table_note(&Load::Choosing, now), "CHOOSING A WAV FILE…");
+        assert_eq!(table_note(&Load::Loading("WT.WAV".into()), now), "IMPORTING WT.WAV…");
+        let failed = Load::Failed("NOT A WAV FILE".into(), now);
+        assert_eq!(table_note(&failed, now), "NOT IMPORTED: NOT A WAV FILE");
+        assert_eq!(table_note(&failed, now + Duration::from_secs(9)), "");
+        let long = Load::Loading("A VERY LONG WAVETABLE FILE NAME THAT MUST BE FITTED.WAV".into());
+        assert_eq!(table_note(&long, now).chars().count(), TABLE_NOTE_CHARS);
     }
 
     #[test]
@@ -2249,10 +2584,10 @@ mod wiring_tests {
 
         let recorder = Arc::new(Recorder::default());
         let host = Host { ctx: PluginContext::new(params.clone()).with_bridge(recorder.clone()) };
-        let loads = Mutex::new(Loads { slots: [Load::Idle, load], busy: false });
+        let loads = Mutex::new(Loads { samples: [Load::Idle, load], tables: [Load::Idle, Load::Idle], busy: false });
         read_loaded_samples(&host, &loads);
         assert_eq!(recorder.take(), [Sent::Begin(206), Sent::Value(206, 1.0), Sent::End(206)]);
-        assert_eq!(loads.lock().expect("loads").slots, [Load::Idle, Load::Idle]);
+        assert_eq!(loads.lock().expect("loads").samples, [Load::Idle, Load::Idle]);
         // Only once.
         read_loaded_samples(&host, &loads);
         assert!(recorder.take().is_empty());
@@ -2260,10 +2595,95 @@ mod wiring_tests {
         // A slot that reads its sample already is left as it is.
         params.set_plain(P::GranASource.id(), 1.0);
         let host = Host { ctx: PluginContext::new(params.clone()).with_bridge(recorder.clone()) };
-        let loads = Mutex::new(Loads { slots: [Load::Loaded, Load::Idle], busy: false });
+        let loads = Mutex::new(Loads { samples: [Load::Loaded, Load::Idle], tables: [Load::Idle, Load::Idle], busy: false });
         read_loaded_samples(&host, &loads);
         assert!(recorder.take().is_empty());
         std::fs::remove_dir_all(&dir).expect("cleaned up");
+    }
+
+    /// A chosen WAV file imports as a slot's wavetable and switches its Table
+    /// Source to Imported as one gesture; bad or short files say why and
+    /// leave the slot unchanged.
+    #[test]
+    fn a_chosen_wavetable_imports_and_switches_table_source() {
+        let dir = std::env::temp_dir().join(format!("stratum-table-editor-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        let path = dir.join("Glass table.wav");
+        std::fs::write(&path, harmonics_wav(&[1, 3, 5], 0.5)).expect("a written wavetable");
+
+        let params = Arc::new(Params::default());
+        let mut told = None;
+        let load = import_chosen(&params, 0, Chosen::File(path.clone()), |name| told = Some(name));
+        assert_eq!(load, Load::Loaded);
+        assert_eq!(told.as_deref(), Some("GLASS TABLE.WAV"));
+        assert_eq!(params.tables.current(0).expect("an imported table").name(), "Glass table.wav");
+        assert!(params.tables.current(1).is_none());
+
+        let recorder = Arc::new(Recorder::default());
+        let host = Host { ctx: PluginContext::new(params.clone()).with_bridge(recorder.clone()) };
+        let loads = Mutex::new(Loads { samples: [Load::Idle, Load::Idle], tables: [load, Load::Idle], busy: false });
+        read_loaded_tables(&host, &loads);
+        assert_eq!(recorder.take(), [Sent::Begin(101), Sent::Value(101, 1.0), Sent::End(101)]);
+        assert_eq!(loads.lock().expect("loads").tables, [Load::Idle, Load::Idle]);
+        // Only once.
+        read_loaded_tables(&host, &loads);
+        assert!(recorder.take().is_empty());
+
+        // A slot already on Imported is left as it is.
+        params.set_plain(P::OscBTableSource.id(), 1.0);
+        let host = Host { ctx: PluginContext::new(params.clone()).with_bridge(recorder.clone()) };
+        let loads = Mutex::new(Loads { samples: [Load::Idle, Load::Idle], tables: [Load::Idle, Load::Loaded], busy: false });
+        read_loaded_tables(&host, &loads);
+        assert!(recorder.take().is_empty());
+
+        // Closing the chooser or picking bad/short files keeps the slot as it was.
+        let failed = |load: Load| match load {
+            Load::Failed(why, _) => why,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(import_chosen(&params, 1, Chosen::Nothing, |_| {}), Load::Idle);
+        assert_eq!(
+            failed(import_chosen(&params, 1, Chosen::NoChooser, |_| {})),
+            "NO FILE CHOOSER (ZENITY OR KDIALOG)"
+        );
+        assert_eq!(failed(import_chosen(&params, 1, Chosen::Failed("no display".into()), |_| {})), "NO DISPLAY");
+        assert_eq!(
+            failed(import_chosen(&params, 1, Chosen::File(dir.join("missing.wav")), |_| {})),
+            "COULD NOT READ THE FILE"
+        );
+        let short = dir.join("short.wav");
+        std::fs::write(&short, wav(Store::I16, 48_000, &mono(&[0.5; FRAME_LEN - 1]))).expect("short wav");
+        assert_eq!(failed(import_chosen(&params, 1, Chosen::File(short), |_| {})), "TOO SHORT (UNDER 2048 SAMPLES)");
+        let text = dir.join("notes.wav");
+        std::fs::write(&text, "not a wav").expect("text file");
+        assert_eq!(failed(import_chosen(&params, 1, Chosen::File(text), |_| {})), "NOT A WAV FILE");
+        assert!(params.tables.current(1).is_none());
+
+        std::fs::remove_dir_all(&dir).expect("cleaned up");
+    }
+
+    /// When a slot's grains read its table and Table Source is Imported with
+    /// an imported table loaded, the grain screen draws that imported table.
+    #[test]
+    fn the_grain_screen_shows_an_imported_table_when_reading_the_table() {
+        let params = Params::default();
+        params
+            .load_table_bytes(0, &harmonics_wav(&[1, 5, 9], 0.6), std::path::Path::new("Glass.wav"))
+            .expect("the table imports");
+        let imported = params.tables.current(0).expect("an imported table");
+        let wt = imported.table().expect("a wavetable");
+
+        // Factory selected: grain screen shows factory table.
+        let factory = grain_shown(&params, 0, &GrainPicture::EMPTY, false, &Load::Idle, Instant::now());
+        assert_eq!(factory.source, Source::Table(0));
+        assert_eq!(factory.name, "SINE TO SQUARE");
+
+        // Imported selected: grain screen shows imported table.
+        params.set_plain(P::OscATableSource.id(), 1.0);
+        let shown = grain_shown(&params, 0, &GrainPicture::EMPTY, false, &Load::Idle, Instant::now());
+        assert_eq!(shown.source, Source::ImportedTable(imported.id()));
+        assert_eq!(shown.name, "GLASS.WAV");
+        assert_eq!(shown.wave(), displays::grain_table(wt));
     }
 
     /// Closing the chooser changes nothing; a file that does not load says
@@ -2326,7 +2746,7 @@ mod wiring_tests {
         // The failure is shown for a while, then the screen goes back.
         assert_eq!(grain_note(0, &quiet, &failed, now + Duration::from_secs(9)), "");
         let long = Load::Loading("A VERY LONG SAMPLE NAME INDEED.WAV".into());
-        assert_eq!(grain_note(0, &quiet, &long, now).chars().count(), 37);
+        assert_eq!(grain_note(0, &quiet, &long, now).chars().count(), NOTE_CHARS);
         // Why a chooser could not start is said whole.
         let params = Arc::new(Params::default());
         for (why, said) in [
@@ -2374,18 +2794,24 @@ mod wiring_tests {
 #[cfg(test)]
 mod faceplate_states {
     use std::fmt::Write as _;
+    use std::path::Path;
     use std::time::Instant;
 
     use aura::params::Params as _;
     use aura::prelude::{NoteEvent, ParamEnum};
 
-    use super::{grain_shown, mod_row, Grain, Load, ModRow, ENVELOPES, LFOS, P, SLOTS};
+    use super::{
+        fit, grain_shown, imported_display_name, mod_row, Grain, Load, ModRow, ENVELOPES, LFOS, P, SLOTS,
+        TABLE_NAME_CHARS,
+    };
     use crate::displays;
     use crate::factory_tables::{factory_tables, TableChoice};
     use crate::meter::ladder_position;
     use crate::mod_matrix::{ModDestination, ModSource, MOD_SLOTS};
+    use crate::table_import::Imported;
     use crate::test_support::render;
     use crate::wav::make::{mono, wav, Store};
+    use crate::wavetable::FRAME_LEN;
     use crate::StratumParams;
 
     enum Value {
@@ -2450,7 +2876,7 @@ mod faceplate_states {
         values.iter().map(|&(key, n)| (key.to_owned(), Value::Number(n))).collect()
     }
 
-    /// An oscillator screen (`osc` is "a" or "b") showing `table` at
+    /// An oscillator screen (`osc` is "a" or "b") showing factory `table` at
     /// `position`, as the editor draws it.
     fn oscillator(osc: &str, table: TableChoice, position: f32) -> Vec<(String, Value)> {
         let index = table.to_index();
@@ -2459,6 +2885,7 @@ mod faceplate_states {
         #[allow(clippy::cast_precision_loss)]
         let numbers = [
             ("table", index as f32),
+            ("table-source", 0.0),
             ("position", position),
             ("frames", wavetable.frames() as f32),
         ];
@@ -2467,6 +2894,38 @@ mod faceplate_states {
         values.push((format!("osc-{osc}-lines"), Value::Texts(stack.lines)));
         values.push((format!("osc-{osc}-skirts"), Value::Texts(stack.skirts)));
         values.push((format!("osc-{osc}-trace"), Value::Text(displays::trace(wavetable, position))));
+        values.push((format!("osc-{osc}-table-name"), Value::Text(String::new())));
+        values.push((format!("osc-{osc}-table-note"), Value::Text(String::new())));
+        values
+    }
+
+    /// An oscillator screen (`osc` is "a" or "b") showing `imported` at
+    /// `position`, with Table Source on Imported, as the editor draws it.
+    fn oscillator_imported(
+        osc: &str,
+        factory: TableChoice,
+        imported: &Imported,
+        position: f32,
+    ) -> Vec<(String, Value)> {
+        let wavetable = imported.table().expect("an imported wavetable");
+        let stack = displays::stack(wavetable);
+        #[allow(clippy::cast_precision_loss)]
+        let numbers = [
+            ("table", factory.to_index() as f32),
+            ("table-source", 1.0),
+            ("position", position),
+            ("frames", wavetable.frames() as f32),
+        ];
+        let mut values: Vec<(String, Value)> =
+            numbers.into_iter().map(|(key, n)| (format!("osc-{osc}-{key}"), Value::Number(n))).collect();
+        values.push((format!("osc-{osc}-lines"), Value::Texts(stack.lines)));
+        values.push((format!("osc-{osc}-skirts"), Value::Texts(stack.skirts)));
+        values.push((format!("osc-{osc}-trace"), Value::Text(displays::trace(wavetable, position))));
+        values.push((
+            format!("osc-{osc}-table-name"),
+            Value::Text(fit(&imported_display_name(imported), TABLE_NAME_CHARS)),
+        ));
+        values.push((format!("osc-{osc}-table-note"), Value::Text(String::new())));
         values
     }
 
@@ -2569,7 +3028,9 @@ mod faceplate_states {
             ("grain-density", knob(keys.density)),
             ("grain-position", knob(keys.position)),
             ("grain-spray", knob(keys.spray)),
+            ("grain-frame-spray", knob(keys.frame_spray)),
             ("grain-pitch", knob(keys.pitch)),
+            ("grain-scatter", knob(keys.scatter)),
             ("grain-window", knob(keys.window)),
             ("grain-head", shown.head),
             ("grain-spread", shown.spread),
@@ -2618,6 +3079,28 @@ mod faceplate_states {
             })
             .collect();
         wav(Store::I16, 48_000, &mono(&samples))
+    }
+
+    /// A 16-frame custom wavetable, generated in code for the imported-table
+    /// faceplate state: morphs from a warm fundamental to bright bell-like
+    /// harmonics.
+    #[allow(clippy::cast_precision_loss)]
+    fn imported_wavetable() -> Vec<u8> {
+        let frames = 16usize;
+        let mut samples = Vec::with_capacity(frames * FRAME_LEN);
+        for frame in 0..frames {
+            let morph = frame as f32 / (frames - 1) as f32;
+            for i in 0..FRAME_LEN {
+                let phase = std::f32::consts::TAU * i as f32 / FRAME_LEN as f32;
+                let wave = 0.55 * phase.sin()
+                    + (0.25 * (1.0 - morph) + 0.1) * (2.0 * phase).sin()
+                    + (0.3 * morph) * (3.0 * phase).sin()
+                    + (0.22 * morph) * (5.0 * phase).sin()
+                    + (0.16 * morph * morph) * (7.0 * phase).sin();
+                samples.push(wave.clamp(-1.0, 1.0));
+            }
+        }
+        wav(Store::F32, 48_000, &mono(&samples))
     }
 
     fn states() -> Vec<(&'static str, Vec<(String, Value)>)> {
@@ -2701,9 +3184,10 @@ mod faceplate_states {
         filter.extend(grain_section(&both, 1, &[], 256));
 
         // Osc A as a cloud of grains from Vowel Walk, frame spray scattering
-        // them across the frames, a three-note chord playing.
+        // them across the frames and pitch scatter detuning them, a three-note
+        // chord playing.
         let params = StratumParams::default();
-        for (id, value) in [(200, 1.0), (210, 60.0), (220, 60.0), (230, 0.3), (250, 0.45), (280, 1.0)] {
+        for (id, value) in [(200, 1.0), (210, 60.0), (220, 60.0), (230, 0.3), (250, 0.45), (270, 25.0), (280, 1.0)] {
             params.set_plain(id, value);
         }
         params.set_plain(P::OscATable.id(), f64::from(u32::try_from(TableChoice::VowelWalk.to_index()).expect("a table")));
@@ -2826,6 +3310,48 @@ mod faceplate_states {
         modulation.extend(modulation_and_effects(&modulated, 1, 1));
         modulation.extend(grain_section(&modulated, 0, &[], 256));
 
+        // Imported wavetable on Osc A (16 frames) with Table Source = Imported
+        // and GRAIN reading Osc A's imported table with Frame Spray and Pitch
+        // Scatter turned up; Osc B on Factory.
+        let imported_params = with_tables(TableChoice::SineToSquare, TableChoice::StruckBell);
+        imported_params
+            .load_table_bytes(0, &imported_wavetable(), Path::new("Harmonic glass.wav"))
+            .expect("the wavetable imports");
+        for (p, value) in [
+            (P::OscATableSource, 1.0),
+            (P::OscAPosition, 0.4),
+            (P::OscBLevel, 0.45),
+            (P::GranAMode, 1.0),
+            (P::GranASize, 70.0),
+            (P::GranADensity, 55.0),
+            (P::GranAPosition, 0.35),
+            (P::GranAFrameSpray, 0.55),
+            (P::GranAScatter, 60.0),
+        ] {
+            imported_params.set_plain(p.id(), value);
+        }
+        let imported_a = imported_params.tables.current(0).expect("Osc A's imported table");
+        let mut imported_table = vec![("table-names".to_owned(), Value::Texts(super::table_names()))];
+        imported_table.extend(oscillator_imported("a", TableChoice::SineToSquare, &imported_a, 0.4));
+        imported_table.extend(oscillator("b", TableChoice::StruckBell, 0.3));
+        imported_table.extend(numbers(&[
+            ("osc-a-mode", 1.0),
+            ("osc-b-mode", 0.0),
+            ("osc-a-level", 0.8),
+            ("osc-b-level", 0.45),
+            ("sub-level", 0.0),
+            ("noise-level", 0.0),
+            ("filter-1-type", 0.0),
+            ("filter-1-cutoff", 0.85),
+            ("filter-1-resonance", 0.15),
+            ("filter-1-drive", 0.0),
+            ("level", 0.8),
+        ]));
+        imported_table.extend(meter(-18.0, -14.0));
+        imported_table.extend(warp_and_unison(&imported_params));
+        imported_table.extend(modulation_and_effects(&imported_params, 0, 0));
+        imported_table.extend(grain_section(&imported_params, 0, &chord(&[52, 59, 64]), 24_000));
+
         vec![
             ("live-new-instance", new_instance),
             ("live-tables", tables),
@@ -2833,15 +3359,17 @@ mod faceplate_states {
             ("live-granular", granular),
             ("live-sample-frozen", sample),
             ("live-modulation", modulation),
+            ("live-imported-table", imported_table),
         ]
     }
 
     /// The states show what they say: the grains the engine handed over are
-    /// on the grain screens.
+    /// on the grain screens, and the imported-table state shows its imported
+    /// wavetable.
     #[test]
     fn the_grain_states_show_live_grains() {
         let states = states();
-        for name in ["live-granular", "live-sample-frozen"] {
+        for name in ["live-granular", "live-sample-frozen", "live-imported-table"] {
             let (_, values) = states.iter().find(|(n, _)| *n == name).expect("the state");
             let grains = values.iter().find_map(|(key, value)| match (key.as_str(), value) {
                 ("grains", Value::Grains(grains)) => Some(grains.len()),
@@ -2854,6 +3382,12 @@ mod faceplate_states {
             });
             assert!(head.is_some_and(|h| (0.0..=1.0).contains(&h)), "{name}: head {head:?}");
         }
+        let (_, imported) = states.iter().find(|(n, _)| *n == "live-imported-table").expect("imported state");
+        let name = imported.iter().find_map(|(key, value)| match (key.as_str(), value) {
+            ("osc-a-table-name", Value::Text(text)) => Some(text.as_str()),
+            _ => None,
+        });
+        assert_eq!(name, Some("HARMONIC GLASS.WAV"));
     }
 
     #[test]

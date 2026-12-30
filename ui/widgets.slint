@@ -47,9 +47,11 @@ export global StratumTheme {
 export enum Control {
     unwired,
     osc-a-table,
+    osc-a-table-source,
     osc-a-position,
     osc-a-level,
     osc-b-table,
+    osc-b-table-source,
     osc-b-position,
     osc-b-level,
     filter-1-type,
@@ -85,8 +87,12 @@ export enum Control {
     grain-b-position,
     grain-a-spray,
     grain-b-spray,
+    grain-a-frame-spray,
+    grain-b-frame-spray,
     grain-a-pitch,
     grain-b-pitch,
+    grain-a-scatter,
+    grain-b-scatter,
     grain-a-window,
     grain-b-window,
     grain-a-freeze,
@@ -153,6 +159,12 @@ export global Gestures {
 // The GRAIN section's LOAD key: src/editor.rs asks the system for a WAV file
 // and loads it into the slot, 0 for Osc A and 1 for Osc B.
 export global SampleLoad {
+    callback load(int);
+}
+
+// Each oscillator's LOAD key: src/editor.rs asks the system for a WAV file
+// and imports it as the slot's wavetable, 0 for Osc A and 1 for Osc B.
+export global TableImport {
     callback load(int);
 }
 

@@ -55,8 +55,10 @@ The faceplate is black and grey machined metal lit by red LEDs, drawn in Slint
 regenerates it.
 
 It carries the Osc A and Osc B panels, each with a screen that draws its table
-as a stack of frames with the current wave lit, and its Table, Position, Warp,
-Unison and Level controls, and Sub and Noise beside them. Below are the GRAIN
+as a stack of frames with the current wave lit, its Table, FACTORY and
+IMPORTED table source keys, a LOAD key that imports a WAV file as its
+wavetable, and Position, Warp, Unison and Level controls, and Sub and Noise
+beside them. Below are the GRAIN
 section, whose screen shows the grains sounding now over the table or sample
 they read; FILTER 1 and FILTER 2, whose screens draw each filter's response;
 the ENV and LFO sections; the MOD MATRIX, where a source key can be dragged

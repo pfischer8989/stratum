@@ -66,10 +66,11 @@ cat > "$states/new-instance.json" <<'JSON'
   "voice-mode": 0, "mod-slots": [],
   "level": 0.8, "meter-left": 0, "meter-right": 0, "meter-hold": 0,
   "osc-a-mode": 0, "osc-b-mode": 0,
+  "osc-a-table-source": 0, "osc-b-table-source": 0,
   "osc-a-warp-mode": 0, "osc-a-warp": 0, "osc-a-unison": 0,
   "osc-b-warp-mode": 0, "osc-b-warp": 0, "osc-b-unison": 0,
   "grain-slot": 0, "grain-source": 0, "grain-size": 0.6505, "grain-density": 0.5654,
-  "grain-position": 0, "grain-spray": 0, "grain-pitch": 0.5, "grain-window": 0, "frozen": false,
+  "grain-position": 0, "grain-spray": 0, "grain-frame-spray": 0, "grain-pitch": 0.5, "grain-scatter": 0, "grain-window": 0, "frozen": false,
   "grain-granular": false, "grains": [], "grain-head": -1, "grain-spread": 0, "grain-count": 0,
   "grain-source-name": "SINE TO SQUARE", "grain-note": "OSC A IS IN WAVETABLE MODE"
 }
@@ -83,7 +84,18 @@ JSON
 cat > "$states/granular-keys.json" <<'JSON'
 {
   "osc-a-mode": 1, "osc-b-mode": 1, "grain-slot": 0, "grain-source": 1, "frozen": true,
+  "grain-frame-spray": 0.45, "grain-scatter": 0.25,
   "grain-source-name": "GLASS SWELL.WAV", "grain-note": "LOADING GLASS SWELL.WAV…"
+}
+JSON
+
+# Imported wavetable controls: Osc A set to IMPORTED with a custom table name
+# and frame count, Osc B set to IMPORTED with no table loaded (showing its
+# factory table).
+cat > "$states/imported-table.json" <<'JSON'
+{
+  "osc-a-table-source": 1, "osc-a-table-name": "HARMONIC GLASS.WAV", "osc-a-frames": 16,
+  "osc-b-table-source": 1
 }
 JSON
 
@@ -154,7 +166,7 @@ for state in fresh frozen; do
   done
 done
 
-for state in new-instance meter-filter granular-keys warp-unison modulation effects; do
+for state in new-instance meter-filter granular-keys imported-table warp-unison modulation effects; do
   SLINT_SCALE_FACTOR=1 "$viewer" -I "$fonts" --style fluent \
     --load-data "$states/$state.json" \
     --screenshot "$out/faceplate-$state.png" \

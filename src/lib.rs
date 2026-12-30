@@ -62,8 +62,9 @@ mod sample;
 mod saved_sample;
 mod spectral;
 mod synth;
-// Some of the bank's ways in are for the tests, and for the faceplate, which
-// has no control for imports yet.
+// Each oscillator's LOAD key imports a wavetable through
+// `StratumParams::load_table`; some of the bank's other ways in are for the
+// tests.
 #[cfg_attr(not(test), allow(dead_code))]
 mod table_import;
 // The whole plugin played through its CLAP entry, as a host plays it.
